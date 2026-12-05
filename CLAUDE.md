@@ -57,7 +57,7 @@ Runtime needs `mpv` and `yt-dlp` on every platform. New source files must be add
 - **Backend** (`backend.cpp`): the radio queue and all networking.
   - Playlist entries come from `yt-dlp --flat-playlist -J` (`m_fetch`).
   - Radio mixes and search call YouTube Music's internal `youtubei/v1/next` and `/search` endpoints directly over `QNetworkAccessManager`.
-  - Each track's stream URL comes from `yt-dlp -g` (`m_resolve`), which is then handed to mpv.
+  - Each track's stream URL comes from `yt-dlp -g` (`m_resolve`), which is then handed to mpv. Links for the next few tracks (`kPrefetch`), the current one and the history are kept in `m_streams`, so skips and `previous()` start at once. A track with no link yet waits for `m_resolve` (`m_awaitingStream`; a resolve for another track is killed) rather than loading the watch page, whose ytdl_hook would run a second yt-dlp alongside; the watch page is only the fallback for a failed resolve or an expired link.
   - Queue logic: each playlist song takes a turn as the seed, then a few tracks from its mix follow. `m_seen` stops anything except playlist songs from repeating. Searching a song sets chain mode (`m_chain`), where the radio follows mix after mix from that one seed.
   - `m_history` holds the last 20 tracks for `previous()`, which puts the current one back at the head of the queue. `m_disliked` (video ids, the `disliked` setting) keeps a track out of every radio; picking it by hand in `playSong` takes that back.
   - `playNext` saves the track and mode under `last/` and the destructor its position; `resume()` (called from `main.cpp` unless a `drift://` link came) plays it again at launch and seeks on mpv's first `time-pos`.
