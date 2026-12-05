@@ -138,3 +138,20 @@ fn queue_edges() {
     }
     assert_eq!(radio.cycle(), 1);
 }
+
+#[test]
+fn chain_start_and_going_back() {
+    // A searched song starts its own chain and leads the queue once.
+    let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(3));
+    let song = Track::new("s", "Song", "");
+    radio.set_seeds(vec![song.clone()]);
+    radio.set_chain_seed(song.clone());
+    assert_eq!(radio.chain_seed().id, "s");
+    assert!(radio.queue_seed(&song));
+    radio.add_radio(&song, &[Track::new("a", "A", ""), Track::new("s", "Song", "")]);
+    assert_eq!(radio.queue().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["s", "a"]);
+    // Going back puts the track playing at the head again.
+    let first = radio.pop_next().unwrap_or_default();
+    radio.push_front(first);
+    assert_eq!(radio.queue()[0].id, "s");
+}

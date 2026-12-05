@@ -15,6 +15,8 @@ state machine is ported and tested here but the app still runs the C++ one.
 - `drift-core/`: the crate plus a `drift-core` CLI (`parity`, `bench`, `unicode`).
 - `drift-ffi/`: the C ABI (`include/drift_core.h`), unit-tested through its
   C signatures, and under Miri where simd-json allows.
+- `drift-egui/`: a prototype of the window in egui on drift-core, and what
+  it costs in memory against the Qt one (its README).
 - `drift_rust.pri`: the qmake side, included by `drift.pro` and
   `tests/drift_tests.pro`.
 - `parity/legacy/`: a driver that links the untouched `src/backend.cpp`

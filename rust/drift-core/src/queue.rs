@@ -171,6 +171,36 @@ impl<R: RandomSource> RadioQueue<R> {
         update
     }
 
+    /// Starts a chain from `seed`: the next mix to follow is its own.
+    pub fn set_chain_seed(&mut self, seed: Track) {
+        self.chain_seed = seed;
+    }
+
+    /// Queues a seed itself ahead of its mix, unless it was seen or is
+    /// disliked (a disliked seed still leads its mix). True if it was queued.
+    ///
+    /// ```
+    /// use drift_core::{Mode, RadioQueue, SplitMix64, Track};
+    /// let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(1));
+    /// let song = Track::new("a", "Song", "");
+    /// assert!(radio.queue_seed(&song));
+    /// assert!(!radio.queue_seed(&song));
+    /// radio.dislike("b");
+    /// assert!(!radio.queue_seed(&Track::new("b", "Other", "")));
+    /// ```
+    pub fn queue_seed(&mut self, seed: &Track) -> bool {
+        if self.disliked.contains(&seed.id) || !self.seen.insert(song_key(seed)) {
+            return false;
+        }
+        self.queue.push_back(seed.clone());
+        true
+    }
+
+    /// Puts a track back at the head of the queue, as going back does with the one playing.
+    pub fn push_front(&mut self, track: Track) {
+        self.queue.push_front(track);
+    }
+
     /// Takes the next track to play off the queue.
     pub fn pop_next(&mut self) -> Option<Track> {
         self.queue.pop_front()
