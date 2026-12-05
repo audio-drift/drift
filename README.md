@@ -11,6 +11,11 @@ Or type a song name instead of a link: Drift searches YouTube Music, and the
 song you pick starts an endless radio of similar songs that keeps moving from
 one related mix to the next.
 
+Or press G (Moods and genres) and pick one of YouTube Music's moods or genres,
+such as Chill, Workout or Rock: songs from a few of its curated playlists take
+turns, each followed by a couple of tracks from its radio, so the stream stays
+in the mood.
+
 Audio plays through `mpv` with video off and a small buffer, and `yt-dlp`
 reads the playlist, so the whole thing stays around 200 MB.
 
@@ -26,7 +31,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
 | Ctrl+L | Search or change playlist |
-| Esc | Close search results, leave the field |
+| G | Moods and genres |
+| Esc | Close search results or moods and genres, leave the field |
 | ? | Show shortcuts |
 | Q | Quit |
 

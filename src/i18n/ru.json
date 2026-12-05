@@ -57,5 +57,12 @@
   "Drift %1 is ready to install": "Drift %1 готов к установке",
   "Drift %1 is out": "Вышел Drift %1",
   "Restart and update": "Перезапустить и обновить",
-  "Download the update": "Скачать обновление"
+  "Download the update": "Скачать обновление",
+  "Moods and genres": "Настроения и жанры",
+  "Loading moods and genres…": "Загружаю настроения и жанры…",
+  "Couldn't load moods and genres: %1": "Не удалось загрузить настроения и жанры: %1",
+  "YouTube Music returned no moods or genres.": "YouTube Music не вернул ни настроений, ни жанров.",
+  "Loading %1…": "Загружаю «%1»…",
+  "Couldn't load %1: %2": "Не удалось загрузить «%1»: %2",
+  "%1 has no playable tracks.": "В «%1» нет доступных треков."
 }

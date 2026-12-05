@@ -142,6 +142,9 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend(findTool("yt-dlp"), findTool("mpv"));
+    // Moods and genres are named in the window's language.
+    backend.setLanguage(translator.language());
+    QObject::connect(&translator, &Translator::changed, &backend, [&] { backend.setLanguage(translator.language()); });
     Discord discord(&backend);
 
     // Closing the window while music plays keeps it playing in the background;

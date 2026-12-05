@@ -92,6 +92,44 @@ private slots:
         QVERIFY(!tracks[0].fromPlaylist);
     }
 
+    void parsesMoodsAndGenres()
+    {
+        const auto genres = Backend::parseGenres(R"json({"contents": {"sectionListRenderer": {"contents": [
+            {"gridRenderer": {"header": {"gridHeaderRenderer": {"title": {"runs": [{"text": "Moods & moments"}]}}}, "items": [
+                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Chill"}]},
+                    "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "chill"}}}},
+                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Broken"}]}, "clickCommand": {}}}
+            ]}},
+            {"gridRenderer": {"header": {"gridHeaderRenderer": {"title": {"runs": [{"text": "Genres"}]}}}, "items": [
+                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Rock"}]},
+                    "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "rock"}}}}
+            ]}}
+        ]}}})json");
+        QCOMPARE(genres.size(), 2);
+        QCOMPARE(genres[0].title, QString("Chill"));
+        QCOMPARE(genres[0].params, QString("chill"));
+        QCOMPARE(genres[0].section, QString("Moods & moments"));
+        QCOMPARE(genres[1].title, QString("Rock"));
+        QCOMPARE(genres[1].section, QString("Genres"));
+    }
+
+    void parsesGenrePlaylists()
+    {
+        const auto ids = Backend::parseGenrePlaylists(R"json({"contents": [
+            {"musicCarouselShelfRenderer": {"contents": [
+                {"musicTwoRowItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDCLAK5uy_one"}}}},
+                {"musicTwoRowItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_album"}}}}
+            ]}},
+            {"gridRenderer": {"items": [
+                {"musicTwoRowItemRenderer": {"title": {"runs": [{"text": "Two",
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDCLAK5uy_two"}}}]}}},
+                {"musicTwoRowItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "VLRDCLAK5uy_one"}}}},
+                {"musicTwoRowItemRenderer": {}}
+            ]}}
+        ]})json");
+        QCOMPARE(ids, QStringList({"RDCLAK5uy_one", "RDCLAK5uy_two"}));
+    }
+
     void tellsLinksFromSearches()
     {
         QVERIFY(Backend::isLink(" https://music.youtube.com/playlist?list=PLx "));
@@ -611,6 +649,59 @@ private slots:
         QCOMPARE(backend.queue().size(), 5);
         backend.addRadio(seed, mix);
         QCOMPARE(backend.queue().size(), 10);
+    }
+
+    void genreRadioReturnsToItsSongsSooner()
+    {
+        QTcpServer proxy;
+        int requests = 0;
+        failNetwork(proxy, requests);
+        Backend backend("/nonexistent/yt-dlp", "/nonexistent/mpv");
+        backend.startGenre({"Chill", "chill"});
+        QCOMPARE(backend.genre(), QString("Chill"));
+        QCOMPARE(backend.status(), QString("Loading Chill…"));
+        QTRY_VERIFY(backend.error().contains("Chill"));
+        QVERIFY(backend.status().isEmpty());
+        QCOMPARE(requests, 1);
+        // Play tries the genre again rather than an old playlist.
+        backend.togglePause();
+        QTRY_COMPARE(requests, 2);
+        QCOMPARE(backend.genre(), QString("Chill"));
+
+        const Track seed{"s", "Seed", "A"};
+        QList<Track> mix;
+        for (int i = 0; i < 5; ++i)
+            mix.append(Track{QString("m%1").arg(i), QString("Mix %1").arg(i), "C"});
+        backend.setSeeds({seed});
+        backend.addRadio(seed, mix);
+        QCOMPARE(backend.queue().size(), 2);
+
+        // A playlist or a song leaves the genre behind.
+        backend.playId("abcdefghijk");
+        QVERIFY(backend.genre().isEmpty());
+    }
+
+    void resumesAGenreStream()
+    {
+        QTcpServer proxy;
+        int requests = 0;
+        failNetwork(proxy, requests);
+        QSettings().setValue("playlistUrl", "https://music.youtube.com/playlist?list=PLx");
+        QSettings().setValue("last/track", QStringList{"a", "Song A", "X"});
+        QSettings().setValue("last/chain", false);
+        QSettings().setValue("last/genre", QStringList{"Chill", "chill"});
+        Backend backend("/nonexistent/yt-dlp", "/nonexistent/mpv");
+        backend.resume();
+        // The track plays at once, the genre loads behind it.
+        QCOMPARE(backend.current().value("id").toString(), QString("a"));
+        QCOMPARE(backend.genre(), QString("Chill"));
+        QCOMPARE(QSettings().value("last/genre").toStringList(), QStringList({"Chill", "chill"}));
+        QTRY_COMPARE(requests, 1);
+
+        // A song's radio forgets it.
+        backend.playId("abcdefghijk");
+        QTRY_COMPARE(backend.current().value("id").toString(), QString("abcdefghijk"));
+        QVERIFY(!QSettings().contains("last/genre"));
     }
 
     void themeFallsBack()

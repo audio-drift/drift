@@ -22,6 +22,13 @@ struct Track {
     QVariantMap toMap() const;
 };
 
+// A mood or genre from YouTube Music's "Moods & genres", as its browse page lists it.
+struct Genre {
+    QString title;
+    QString params; // opens its page of curated playlists
+    QString section; // "Moods & moments" or "Genres", in YouTube Music's words
+};
+
 // Endless radio from a playlist: each song from the playlist takes a turn as
 // the seed, followed by a few tracks from YouTube's own radio mix for it, so
 // the stream stays close to the playlist's taste and never runs out.
@@ -38,6 +45,8 @@ class Backend : public QObject {
     Q_PROPERTY(int duration READ duration NOTIFY durationChanged)
     Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
     Q_PROPERTY(bool normalize READ normalize WRITE setNormalize NOTIFY normalizeChanged)
+    Q_PROPERTY(QVariantList genres READ genres NOTIFY genresChanged)
+    Q_PROPERTY(QString genre READ genre NOTIFY genreChanged)
 
 public:
     explicit Backend(const QString &ytdlp = "yt-dlp", const QString &mpv = "mpv", QObject *parent = nullptr);
@@ -57,6 +66,12 @@ public:
     // Evens out the loudness between tracks, which YouTube leaves to its own player.
     void setNormalize(bool normalize);
     bool hasPrevious() const { return !m_history.isEmpty(); }
+    // The catalog's sections, each {title, genres: [{title, index}]}, index being playGenre's.
+    QVariantList genres() const;
+    // The mood or genre the radio plays, empty for a playlist or a song.
+    QString genre() const { return m_genre.title; }
+    // The language YouTube Music names the moods and genres in.
+    void setLanguage(const QString &language);
 
     // A playlist link starts its radio; anything else searches for songs.
     Q_INVOKABLE void submit(const QString &text);
@@ -65,6 +80,12 @@ public:
     Q_INVOKABLE void clearResults();
     // Endless radio of songs like this search result.
     Q_INVOKABLE void playSimilar(int index);
+    // Fetches the moods and genres once; the window asks when it first shows them.
+    Q_INVOKABLE void loadGenres();
+    // Endless radio of a mood or genre: songs from its curated playlists lead, a few from their mixes follow.
+    Q_INVOKABLE void playGenre(int index);
+    // By value: a retry passes the genre playing, which starting over clears.
+    void startGenre(Genre genre);
     // The same radio for a track known only by its id, as a drift:// link gives it.
     void playId(const QString &id);
     // Plays the track the last run ended on, from where it stopped, and its radio after it.
@@ -85,6 +106,9 @@ public:
     static QList<Track> parseEntries(const QByteArray &json);
     static QList<Track> parseRadio(const QByteArray &json);
     static QList<Track> parseSearch(const QByteArray &json);
+    static QList<Genre> parseGenres(const QByteArray &json);
+    // The ids of the curated playlists on a mood or genre's page.
+    static QStringList parseGenrePlaylists(const QByteArray &json);
     Q_INVOKABLE static bool isLink(const QString &text);
     static QString songKey(const Track &track);
     // The video id in a drift://play/<id> link, or nothing for anything else.
@@ -106,6 +130,8 @@ signals:
     void durationChanged();
     void volumeChanged();
     void normalizeChanged();
+    void genresChanged();
+    void genreChanged();
 
 private:
     void playlistLoaded(int code, QProcess::ExitStatus status);
@@ -114,6 +140,10 @@ private:
     void reset();
     void refill();
     void fetchMix(const Track &seed);
+    void genrePageLoaded();
+    void fetchGenrePlaylist();
+    void genrePlaylistLoaded();
+    void genreSeedsLoaded();
     void abortMix();
     void queueChanged();
     void playNext();
@@ -129,7 +159,13 @@ private:
     QProcess m_fetch;
     bool m_loadingPlaylist = false;
     QNetworkAccessManager m_network;
-    QPointer<QNetworkReply> m_mixReply, m_searchReply;
+    QPointer<QNetworkReply> m_mixReply, m_searchReply, m_genresReply, m_genreReply;
+    QList<Genre> m_genres;
+    QString m_language;
+    // The mood or genre playing, its playlists still to read and the songs read so far.
+    Genre m_genre;
+    QStringList m_genrePlaylists;
+    QList<Track> m_genreSeeds;
     QList<Track> m_results;
     QProcess m_resolve;
     QString m_resolvingId;
