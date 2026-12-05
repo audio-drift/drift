@@ -1,0 +1,44 @@
+//! The parsers of [`crate::parse`] on simd-json: SIMD structural scanning
+//! into a borrowed DOM whose strings point into the input buffer.
+//!
+//! Same input, same output, as the serde_json entry points (the test suite
+//! and the parity harness check both); this is the faster path.
+//!
+//! ```
+//! let json = br#"{"entries": [{"id": "a1", "title": "Song", "duration": 200}]}"#;
+//! assert_eq!(drift_core::simd::parse_entries(json), drift_core::parse_entries(json));
+//! ```
+
+use crate::document::with_simd;
+use crate::model::{Genre, Playlist, Track};
+use crate::parse;
+
+/// [`crate::parse_entries`] on simd-json.
+pub fn parse_entries(json: &[u8]) -> Vec<Track> {
+    with_simd(json, |root| parse::entries_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_radio`] on simd-json.
+pub fn parse_radio(json: &[u8]) -> Vec<Track> {
+    with_simd(json, |root| parse::radio_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_search`] on simd-json.
+pub fn parse_search(json: &[u8]) -> Vec<Track> {
+    with_simd(json, |root| parse::search_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_genres`] on simd-json.
+pub fn parse_genres(json: &[u8]) -> Vec<Genre> {
+    with_simd(json, |root| parse::genres_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_playlists`] on simd-json.
+pub fn parse_playlists(json: &[u8]) -> Vec<Playlist> {
+    with_simd(json, |root| parse::playlists_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_genre_playlists`] on simd-json.
+pub fn parse_genre_playlists(json: &[u8]) -> Vec<String> {
+    parse_playlists(json).into_iter().map(|p| p.id).collect()
+}

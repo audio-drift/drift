@@ -75,6 +75,8 @@ Runtime needs `mpv` and `yt-dlp` on every platform. New source files must be add
 - **Theme** follows Omarchy: the accent comes from `~/.local/state/omarchy/current`, watched with QFileSystemWatcher, and window rounding from `hyprctl -j getoption decoration:rounding`.
 - **Translator** is a custom QTranslator that reads flat JSON catalogs in `src/i18n/<omarchy-lang>.json` (English source text → translation; plural strings map to CLDR-category objects). The language comes from `~/.config/omarchy/language` (system locale on Windows). Changing it calls `engine.retranslate()`, so keep plain `qsTr()` in QML and `tr()` in C++, and add new strings to every catalog (`en.json`, `ru.json`).
 
+`rust/` holds `drift-core`, a safe-Rust port of the backend's pure radio core (parsers, `songKey`, links, `mergeGenres`, the seed/queue logic), checked against `backend.cpp` by a seeded A/B harness (`rust/README.md`). The app doesn't use it yet; a change to those functions in `backend.cpp` should be mirrored there, or the harness will flag it.
+
 `theme.cpp`/`translator.cpp` are shared with the sibling app `../dymo` (theme is identical; the translator differs only by the Windows fallback), so keep fixes in sync.
 
 ## Release
