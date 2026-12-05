@@ -17,6 +17,13 @@ ApplicationWindow {
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
+    // A raised button without its shadow. Material draws the shadow with a shader in a layer
+    // under the button, and the software renderer (main.cpp) draws no shaders, so the
+    // button's whole background went with it.
+    component SolidButton: Button {
+        Component.onCompleted: background.layer.enabled = false
+    }
+
     property bool helpVisible: false
     // Single-key shortcuts step aside while typing or picking a result.
     readonly property bool keys: !urlField.activeFocus && !resultsView.activeFocus
@@ -125,7 +132,7 @@ ApplicationWindow {
                     onAccepted: win.submit()
                     Keys.onDownPressed: if (win.searching) resultsView.forceActiveFocus()
                 }
-                Button {
+                SolidButton {
                     text: backend.isLink(urlField.text) ? qsTr("Start radio") : qsTr("Search")
                     Material.background: theme.accent
                     Material.foreground: theme.accentForeground
@@ -272,7 +279,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 12
 
-                Button {
+                SolidButton {
                     Layout.preferredWidth: 120
                     text: backend.playing ? qsTr("Pause") : qsTr("Play")
                     Material.background: theme.accent
@@ -281,7 +288,7 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     onClicked: backend.togglePause()
                 }
-                Button {
+                SolidButton {
                     text: qsTr("Next")
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
@@ -392,7 +399,7 @@ ApplicationWindow {
 
                                 Repeater {
                                     model: section.modelData.genres
-                                    delegate: Button {
+                                    delegate: SolidButton {
                                         required property var modelData
                                         // "R&B & soul": a button reads a lone & as a mnemonic.
                                         text: modelData.title.replace(/&/g, "&&")
