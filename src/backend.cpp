@@ -31,6 +31,8 @@ const QStringList kRegions{"US"};
 // YouTube Music's search filters for playlists it made and for users' playlists.
 constexpr char kFeaturedPlaylists[] = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
 constexpr char kCommunityPlaylists[] = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
+// Both kinds at once, for the window's list.
+constexpr char kAllPlaylists[] = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
 // Genres YouTube Music's catalog doesn't have, played from a search for their playlists.
 struct MoreGenre {
     const char *title; // translated
@@ -118,6 +120,12 @@ void collectRenderers(const QJsonValue &value, const QString &type, QList<QJsonO
             for (const auto &child : object)
                 collectRenderers(child, type, found);
     }
+}
+
+// The text of a search row's column: 0 its title, 1 its details.
+QString flexColumn(const QJsonObject &renderer, int i) {
+    return runs(renderer.value("flexColumns").toArray().at(i).toObject()
+                    .value("musicResponsiveListItemFlexColumnRenderer").toObject().value("text"));
 }
 
 int seconds(const QString &clock) {
@@ -244,6 +252,13 @@ QVariantList Backend::results() const {
     return list;
 }
 
+QVariantList Backend::playlists() const {
+    QVariantList list;
+    for (const auto &playlist : m_playlists)
+        list.append(QVariantMap{{"id", playlist.id}, {"title", playlist.title}, {"details", playlist.details}});
+    return list;
+}
+
 QVariantList Backend::genres() const {
     QList<std::pair<QString, QVariantList>> sections;
     for (int i = 0; i < m_genres.size(); ++i) {
@@ -320,8 +335,7 @@ QList<Track> Backend::parseSearch(const QByteArray &json) {
     collectRenderers(QJsonDocument::fromJson(json).object(), "musicResponsiveListItemRenderer", renderers);
     QList<Track> tracks;
     for (const auto &renderer : std::as_const(renderers)) {
-        const auto columns = renderer.value("flexColumns").toArray();
-        auto column = [&](int i) { return runs(columns.at(i).toObject().value("musicResponsiveListItemFlexColumnRenderer").toObject().value("text")); };
+        auto column = [&](int i) { return flexColumn(renderer, i); };
         Track track;
         track.id = renderer.value("playlistItemData").toObject().value("videoId").toString();
         track.title = column(0);
@@ -357,24 +371,43 @@ QList<Genre> Backend::parseGenres(const QByteArray &json) {
     return genres;
 }
 
-QStringList Backend::parseGenrePlaylists(const QByteArray &json) {
+QList<Playlist> Backend::parsePlaylists(const QByteArray &json) {
     // A genre's page has cards, a search has rows; both link to the playlist's page.
     const QJsonObject root = QJsonDocument::fromJson(json).object();
-    QList<QJsonObject> items;
-    collectRenderers(root, "musicTwoRowItemRenderer", items);
-    collectRenderers(root, "musicResponsiveListItemRenderer", items);
+    QList<QJsonObject> cards, rows;
+    collectRenderers(root, "musicTwoRowItemRenderer", cards);
+    collectRenderers(root, "musicResponsiveListItemRenderer", rows);
     auto browseId = [](const QJsonValue &endpoint) {
         return endpoint.toObject().value("browseEndpoint").toObject().value("browseId").toString();
     };
-    QStringList ids;
-    for (const auto &item : std::as_const(items)) {
-        QString id = browseId(item.value("navigationEndpoint"));
-        if (id.isEmpty())
-            id = browseId(item.value("title").toObject().value("runs").toArray().at(0).toObject().value("navigationEndpoint"));
-        // A playlist's page is "VL" and its id; albums and artists share the shelves.
-        if (id.startsWith("VL") && id.size() > 2 && !ids.contains(id.mid(2)))
-            ids.append(id.mid(2));
+    QList<Playlist> playlists;
+    auto add = [&](const QString &page, const QString &title, const QString &details) {
+        // A playlist's page is "VL" and its id; albums, artists and songs share the shelves.
+        const QString id = page.mid(2);
+        const auto same = [&](const Playlist &other) { return other.id == id; };
+        if (page.startsWith("VL") && !id.isEmpty() && std::none_of(playlists.cbegin(), playlists.cend(), same))
+            playlists.append({id, title, details});
+    };
+    for (const auto &card : std::as_const(cards)) {
+        QString page = browseId(card.value("navigationEndpoint"));
+        if (page.isEmpty())
+            page = browseId(card.value("title").toObject().value("runs").toArray().at(0).toObject().value("navigationEndpoint"));
+        add(page, runs(card.value("title")), runs(card.value("subtitle")));
     }
+    for (const auto &row : std::as_const(rows)) {
+        // "Playlist • Phonk Wave • 1.2M views": the kind says nothing in a list of playlists.
+        QStringList details = flexColumn(row, 1).split(QString::fromUtf8(" • "), Qt::SkipEmptyParts);
+        if (!details.isEmpty() && details.first() == "Playlist")
+            details.removeFirst();
+        add(browseId(row.value("navigationEndpoint")), flexColumn(row, 0), details.join(QString::fromUtf8(" • ")));
+    }
+    return playlists;
+}
+
+QStringList Backend::parseGenrePlaylists(const QByteArray &json) {
+    QStringList ids;
+    for (const auto &playlist : parsePlaylists(json))
+        ids.append(playlist.id);
     return ids;
 }
 
@@ -506,17 +539,23 @@ void Backend::search(const QString &input) {
     const QString query = input.trimmed();
     if (query.isEmpty())
         return;
-    if (m_searchReply) {
-        m_searchReply->disconnect(this);
-        m_searchReply->abort();
-        m_searchReply->deleteLater();
-    }
+    drop(m_searchReply, this);
+    drop(m_playlistSearchReply, this);
     setError({});
     setStatus(tr("Searching…"));
+    // Songs and playlists come in separately; the old search's of either mustn't sit beside the new one's.
+    m_query = query;
+    m_results.clear();
+    m_playlists.clear();
+    // Said once both are in.
+    auto nothingFound = [this] {
+        if (!m_searchReply && !m_playlistSearchReply && m_results.isEmpty() && m_playlists.isEmpty())
+            setStatus(tr("Nothing found."));
+    };
     // The "params" value is YouTube Music's own "Songs" filter.
     m_searchReply = m_network.post(musicRequest("search"),
                                    musicBody({{"query", query}, {"params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}}));
-    connect(m_searchReply, &QNetworkReply::finished, this, [this, query] {
+    connect(m_searchReply, &QNetworkReply::finished, this, [this, nothingFound] {
         QNetworkReply *reply = std::exchange(m_searchReply, nullptr);
         reply->deleteLater();
         setStatus({});
@@ -524,16 +563,27 @@ void Backend::search(const QString &input) {
             setError(tr("Couldn't search YouTube Music: %1").arg(reply->errorString()));
             return;
         }
-        m_query = query;
         m_results = parseSearch(reply->readAll());
-        if (m_results.isEmpty())
-            setStatus(tr("Nothing found."));
+        nothingFound();
+        emit resultsChanged();
+    });
+    m_playlistSearchReply = m_network.post(musicRequest("search"), musicBody({{"query", query}, {"params", kAllPlaylists}}));
+    connect(m_playlistSearchReply, &QNetworkReply::finished, this, [this, nothingFound] {
+        QNetworkReply *reply = std::exchange(m_playlistSearchReply, nullptr);
+        reply->deleteLater();
+        // The songs' search says what went wrong; the playlists are an extra.
+        if (reply->error() == QNetworkReply::NoError)
+            m_playlists = parsePlaylists(reply->readAll());
+        nothingFound();
         emit resultsChanged();
     });
 }
 
 void Backend::clearResults() {
+    // Playlists still on their way would bring the results back after a song was picked.
+    drop(m_playlistSearchReply, this);
     m_results.clear();
+    m_playlists.clear();
     emit resultsChanged();
 }
 
@@ -581,17 +631,22 @@ void Backend::playGenre(int index) {
     if (index >= 0 && index < m_genres.size())
         startGenre(m_genres.at(index));
     else if (const int more = index - int(m_genres.size()); more >= 0 && more < int(std::size(kMoreGenres)))
-        startGenre({tr(kMoreGenres[more].title), {}, {}, kMoreGenres[more].query, {}});
+        startGenre({tr(kMoreGenres[more].title), {}, {}, kMoreGenres[more].query, {}, {}});
 }
 
 void Backend::playQuery(const QString &input) {
     const QString query = input.trimmed();
     if (!query.isEmpty())
-        startGenre({query.left(1).toUpper() + query.mid(1), {}, {}, query, {}});
+        startGenre({query.left(1).toUpper() + query.mid(1), {}, {}, query, {}, {}});
+}
+
+void Backend::playPlaylist(int index) {
+    if (index >= 0 && index < m_playlists.size())
+        startGenre({m_playlists.at(index).title, {}, {}, {}, {}, m_playlists.at(index).id});
 }
 
 void Backend::startGenre(Genre genre) {
-    if (genre.title.isEmpty() || (genre.params.isEmpty() && genre.query.isEmpty()))
+    if (genre.title.isEmpty() || (genre.params.isEmpty() && genre.query.isEmpty() && genre.playlist.isEmpty()))
         return;
     // Like a playlist, the current track keeps playing until the genre's songs are ready.
     clearResults();
@@ -599,6 +654,11 @@ void Backend::startGenre(Genre genre) {
     m_genre = genre;
     emit genreChanged();
     setStatus(tr("Loading %1…").arg(genre.title));
+    if (!genre.playlist.isEmpty()) {
+        m_genrePlaylists = {genre.playlist};
+        fetchGenrePlaylist();
+        return;
+    }
     if (!genre.params.isEmpty())
         m_genreReply = m_network.post(musicRequest("browse"),
                                       musicBody({{"browseId", "FEmusic_moods_and_genres_category"}, {"params", genre.params}},
@@ -697,8 +757,8 @@ void Backend::resume() {
     const Track track{saved.at(0), saved.at(1), saved.at(2), 0, settings.value("last/fromPlaylist").toBool()};
     const int position = settings.value("last/position").toInt();
     const QStringList savedGenre = settings.value("last/genre").toStringList();
-    const Genre genre{savedGenre.value(0), savedGenre.value(1), {}, savedGenre.value(2), savedGenre.value(3)};
-    const bool hasGenre = !genre.title.isEmpty() && !(genre.params.isEmpty() && genre.query.isEmpty());
+    const Genre genre{savedGenre.value(0), savedGenre.value(1), {}, savedGenre.value(2), savedGenre.value(3), savedGenre.value(4)};
+    const bool hasGenre = !genre.title.isEmpty() && !(genre.params.isEmpty() && genre.query.isEmpty() && genre.playlist.isEmpty());
     const bool chain = settings.value("last/chain", true).toBool();
     if (chain || (!hasGenre && m_playlistUrl.isEmpty())) {
         playSong(track);
@@ -827,7 +887,7 @@ void Backend::playNext() {
     if (m_genre.title.isEmpty())
         settings.remove("last/genre");
     else
-        settings.setValue("last/genre", QStringList{m_genre.title, m_genre.params, m_genre.query, m_genre.region});
+        settings.setValue("last/genre", QStringList{m_genre.title, m_genre.params, m_genre.query, m_genre.region, m_genre.playlist});
     settings.setValue("last/position", 0);
     loadCurrent();
 

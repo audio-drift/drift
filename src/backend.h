@@ -29,6 +29,14 @@ struct Genre {
     QString section; // "Moods & moments" or "Genres", in YouTube Music's words
     QString query; // or: searched for, its playlists found that way
     QString region; // the country whose catalog listed it ("gl"); empty for the one YouTube Music picks
+    QString playlist; // or: one playlist picked from a search, its id
+};
+
+// A playlist found by searching, as the window lists it.
+struct Playlist {
+    QString id;
+    QString title;
+    QString details; // "Phonk Wave • 1.2M views"
 };
 
 // Endless radio from a playlist: each song from the playlist takes a turn as
@@ -50,6 +58,7 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList genres READ genres NOTIFY genresChanged)
     Q_PROPERTY(bool loadingGenres READ loadingGenres NOTIFY genresChanged)
     Q_PROPERTY(QString query READ query NOTIFY resultsChanged)
+    Q_PROPERTY(QVariantList playlists READ playlists NOTIFY resultsChanged)
     Q_PROPERTY(QString genre READ genre NOTIFY genreChanged)
 
 public:
@@ -63,6 +72,8 @@ public:
     QVariantMap current() const { return m_current.toMap(); }
     QVariantList upcoming() const;
     QVariantList results() const;
+    // The playlists the search found alongside its songs.
+    QVariantList playlists() const;
     int position() const { return m_position; }
     int duration() const { return m_duration; }
     int volume() const { return m_volume; }
@@ -92,6 +103,8 @@ public:
     Q_INVOKABLE void loadGenres();
     // Any genre at all, as a search for its playlists: "phonk", "city pop".
     Q_INVOKABLE void playQuery(const QString &query);
+    // Radio from one playlist the search found: its songs lead, as a genre's do.
+    Q_INVOKABLE void playPlaylist(int index);
     // Endless radio of a mood or genre: songs from its curated playlists lead, a few from their mixes follow.
     Q_INVOKABLE void playGenre(int index);
     // By value: a retry passes the genre playing, which starting over clears.
@@ -117,7 +130,8 @@ public:
     static QList<Track> parseRadio(const QByteArray &json);
     static QList<Track> parseSearch(const QByteArray &json);
     static QList<Genre> parseGenres(const QByteArray &json);
-    // The ids of the playlists on a mood or genre's page, or in a search for playlists.
+    // The playlists on a mood or genre's page, or in a search for playlists.
+    static QList<Playlist> parsePlaylists(const QByteArray &json);
     static QStringList parseGenrePlaylists(const QByteArray &json);
     // Adds another region's genres to a catalog, each into its own section, skipping the ones it has.
     static void mergeGenres(QList<Genre> &catalog, const QList<Genre> &genres, const QString &region);
@@ -172,7 +186,7 @@ private:
     QProcess m_fetch;
     bool m_loadingPlaylist = false;
     QNetworkAccessManager m_network;
-    QPointer<QNetworkReply> m_mixReply, m_searchReply, m_genresReply, m_genreReply;
+    QPointer<QNetworkReply> m_mixReply, m_searchReply, m_playlistSearchReply, m_genresReply, m_genreReply;
     QList<Genre> m_genres;
     // Regions whose catalogs are still to load, and the genres loaded so far.
     QStringList m_catalogRegions;
@@ -184,6 +198,7 @@ private:
     QStringList m_genrePlaylists;
     QList<Track> m_genreSeeds;
     QList<Track> m_results;
+    QList<Playlist> m_playlists;
     QProcess m_resolve;
     QString m_resolvingId;
     // Set when the process is killed for a track that's wanted sooner; its result means nothing.

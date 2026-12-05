@@ -27,7 +27,9 @@ ApplicationWindow {
     property bool helpVisible: false
     // Single-key shortcuts step aside while typing or picking a result.
     readonly property bool keys: !urlField.activeFocus && !resultsView.activeFocus
-    readonly property bool searching: backend.results.length > 0
+    readonly property bool searching: backend.results.length > 0 || backend.playlists.length > 0
+    // A search finds songs and playlists, each under its own tab.
+    readonly property bool showingPlaylists: resultsTabs.currentIndex === 1
     // The moods and genres take Up next's place, as search results do.
     property bool browsing: false
 
@@ -39,6 +41,7 @@ ApplicationWindow {
     function submit() {
         if (backend.isLink(urlField.text))
             content.forceActiveFocus()
+        resultsTabs.currentIndex = 0
         backend.submit(urlField.text)
     }
 
@@ -57,15 +60,23 @@ ApplicationWindow {
     }
 
     function playResult(index) {
-        backend.playSimilar(index)
+        if (win.showingPlaylists)
+            backend.playPlaylist(index)
+        else
+            backend.playSimilar(index)
         content.forceActiveFocus()
     }
 
     Connections {
         target: backend
+        // Songs and playlists arrive one after the other; the second mustn't move the pick.
         function onResultsChanged() {
-            if (backend.results.length > 0) {
-                win.browsing = false
+            if (!win.searching)
+                return
+            win.browsing = false
+            if (!win.showingPlaylists && backend.results.length === 0)
+                resultsTabs.currentIndex = 1
+            if (!resultsView.activeFocus) {
                 resultsView.currentIndex = 0
                 resultsView.forceActiveFocus()
             }
@@ -306,16 +317,26 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 12
 
-                Label {
-                    Layout.fillWidth: true
-                    text: qsTr("Pick a song to play endless radio like it")
-                    font.pixelSize: 13
-                    opacity: 0.6
-                    elide: Text.ElideRight
+                TabBar {
+                    id: resultsTabs
+                    background: null
+
+                    TabButton {
+                        width: implicitWidth
+                        text: qsTr("Songs")
+                        focusPolicy: Qt.NoFocus
+                    }
+                    TabButton {
+                        width: implicitWidth
+                        text: qsTr("Playlists")
+                        focusPolicy: Qt.NoFocus
+                    }
                 }
-                // Any word can be a genre: its playlists lead the radio, as a mood's do.
+                Item { Layout.fillWidth: true }
+                // The three playlists that match best, together, as one of the moods and genres.
                 Button {
-                    text: qsTr("Play “%1” as a genre").arg(backend.query).replace(/&/g, "&&")
+                    visible: win.showingPlaylists
+                    text: qsTr("Radio from all of them")
                     flat: true
                     highlighted: true
                     focusPolicy: Qt.NoFocus
@@ -327,13 +348,23 @@ ApplicationWindow {
                 }
             }
 
+            Label {
+                visible: win.searching
+                Layout.fillWidth: true
+                text: win.showingPlaylists ? qsTr("Pick a playlist: its songs take turns, each followed by a couple like it")
+                                           : qsTr("Pick a song to play endless radio like it")
+                font.pixelSize: 13
+                opacity: 0.6
+                elide: Text.ElideRight
+            }
+
             ListView {
                 id: resultsView
                 visible: win.searching
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                model: backend.results
+                model: win.showingPlaylists ? backend.playlists : backend.results
                 boundsBehavior: Flickable.StopAtBounds
                 highlightMoveDuration: 0
                 highlight: Rectangle {
@@ -343,6 +374,8 @@ ApplicationWindow {
                 Keys.onReturnPressed: win.playResult(currentIndex)
                 Keys.onEnterPressed: win.playResult(currentIndex)
                 Keys.onUpPressed: currentIndex > 0 ? decrementCurrentIndex() : urlField.forceActiveFocus()
+                Keys.onLeftPressed: resultsTabs.currentIndex = 0
+                Keys.onRightPressed: resultsTabs.currentIndex = 1
 
                 delegate: Item {
                     required property var modelData
@@ -363,7 +396,9 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
-                            text: modelData.title + "  ·  " + modelData.artist
+                            // A song's artist, or a playlist's author and views.
+                            readonly property string details: modelData.artist ?? modelData.details ?? ""
+                            text: details ? modelData.title + "  ·  " + details : modelData.title
                             elide: Text.ElideRight
                         }
                         Label {
@@ -429,7 +464,7 @@ ApplicationWindow {
 
                     Label {
                         Layout.fillWidth: true
-                        text: qsTr("Any other genre: search for it and pick “Play as a genre”.")
+                        text: qsTr("Any other genre: search for it and open Playlists.")
                         wrapMode: Text.Wrap
                         font.pixelSize: 13
                         opacity: 0.5

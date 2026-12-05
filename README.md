@@ -16,8 +16,10 @@ such as Chill, Workout or Rock: songs from a few of its curated playlists take
 turns, each followed by a couple of tracks from its radio, so the stream stays
 in the mood. The list joins the catalog for where you are with the US one, and
 adds genres YouTube Music doesn't list, such as phonk, shoegaze and city pop.
-Any other genre works too: search for it and pick "Play as a genre", and its
-playlists on YouTube Music lead the radio.
+A search finds playlists as well as songs: under Playlists (← → switch), pick
+one and its songs lead the radio, or play "Radio from all of them" for the
+three that match best, which makes any word, such as soundcloud or 90s
+eurodance, a genre of its own.
 
 Audio plays through `mpv` with video off and a small buffer, and `yt-dlp`
 reads the playlist, so the whole thing stays around 200 MB.
