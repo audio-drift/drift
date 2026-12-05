@@ -136,7 +136,9 @@ ApplicationWindow {
                 }
                 Button {
                     text: qsTr("Moods and genres")
-                    flat: !win.browsing
+                    // Always flat: a raised Material button is wider, and the field beside it would jump.
+                    flat: true
+                    highlighted: win.browsing
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
                     onClicked: win.browse(!win.browsing)
