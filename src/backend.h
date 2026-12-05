@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QDeadlineTimer>
+#include <QHash>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QObject>
@@ -115,7 +117,9 @@ private:
     void abortMix();
     void queueChanged();
     void playNext();
+    void loadCurrent();
     void resolveNext();
+    void streamResolved(const QString &id, const QString &url);
     void trackEnded(bool failed);
     void setStatus(const QString &status);
     void setError(const QString &error, bool clearsOnPlay = false);
@@ -128,7 +132,17 @@ private:
     QPointer<QNetworkReply> m_mixReply, m_searchReply;
     QList<Track> m_results;
     QProcess m_resolve;
-    QString m_resolvingId, m_streamId, m_streamUrl;
+    QString m_resolvingId;
+    // Set when the process is killed for a track that's wanted sooner; its result means nothing.
+    bool m_resolveKilled = false;
+    struct Stream {
+        QString url; // empty: yt-dlp failed, mpv tries the watch page itself
+        QDeadlineTimer expiry;
+    };
+    // Stream links resolved ahead of time, for the next tracks, the current one and those P goes back to.
+    QHash<QString, Stream> m_streams;
+    // The current track waits for m_resolve instead of starting mpv's own yt-dlp.
+    bool m_awaitingStream = false;
 
     QString m_playlistUrl, m_status, m_error;
     bool m_errorClearsOnPlay = false;

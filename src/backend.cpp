@@ -10,6 +10,7 @@
 #include <QSettings>
 #include <QTimer>
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace {
@@ -24,6 +25,10 @@ constexpr int kChainPerSeed = 10;
 constexpr int kMaxFailures = 3;
 // Tracks P can walk back through.
 constexpr int kHistory = 20;
+// Upcoming tracks whose stream links are resolved ahead, so skipping through them starts each at once.
+constexpr int kPrefetch = 3;
+// YouTube's stream links expire after about six hours; a skip still finds an old one alive.
+constexpr std::chrono::hours kStreamLife{2};
 // Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
 // loudnorm levels better but costs mpv 50 MB and a resample to 192 kHz; this costs 17 MB.
 constexpr char kNormalize[] = "dynaudnorm=r=0.15";
@@ -117,10 +122,16 @@ Backend::Backend(const QString &ytdlp, const QString &mpv, QObject *parent)
 
     connect(&m_resolve, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         const QString url = QString::fromUtf8(m_resolve.readAllStandardOutput()).section('\n', 0, 0).trimmed();
-        // A failed track is marked tried too, or resolveNext would start yt-dlp for it again at once.
-        m_streamId = m_resolvingId;
-        m_streamUrl = code == 0 && status == QProcess::NormalExit && url.startsWith("http") ? url : QString();
-        resolveNext();
+        const QString id = std::exchange(m_resolvingId, {});
+        if (std::exchange(m_resolveKilled, false))
+            resolveNext();
+        else
+            streamResolved(id, code == 0 && status == QProcess::NormalExit && url.startsWith("http") ? url : QString());
+    });
+    connect(&m_resolve, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        // No finished signal follows a failed start; without this a waiting track would never play.
+        if (error == QProcess::FailedToStart)
+            streamResolved(std::exchange(m_resolvingId, {}), {});
     });
 
     connect(&m_mpv, &Mpv::failed, this, [this](const QString &message) { setError(message); });
@@ -527,12 +538,7 @@ void Backend::playNext() {
     settings.setValue("last/fromPlaylist", m_current.fromPlaylist);
     settings.setValue("last/chain", m_chain);
     settings.setValue("last/position", 0);
-    // A stream resolved ahead of time starts at once; otherwise mpv asks
-    // yt-dlp itself, which takes a couple of seconds.
-    m_loadedStream = m_streamId == m_current.id && !m_streamUrl.isEmpty();
-    m_mpv.load(m_loadedStream ? m_streamUrl : watchUrl(m_current.id));
-    m_streamId.clear();
-    m_streamUrl.clear();
+    loadCurrent();
 
     m_position = 0;
     m_duration = int(m_current.duration);
@@ -546,20 +552,71 @@ void Backend::playNext() {
     resolveNext();
 }
 
+void Backend::loadCurrent() {
+    m_awaitingStream = false;
+    const auto stream = m_streams.constFind(m_current.id);
+    if (stream != m_streams.cend() && (stream->url.isEmpty() || !stream->expiry.hasExpired())) {
+        // A resolved stream starts at once; a track yt-dlp failed on gets mpv's own try at its page.
+        m_loadedStream = !stream->url.isEmpty();
+        m_mpv.load(m_loadedStream ? stream->url : watchUrl(m_current.id));
+        return;
+    }
+    // mpv would run a yt-dlp of its own on the watch page, as slow as ours and alongside it
+    // when ours is already on this track, so the track waits for ours instead.
+    m_streams.remove(m_current.id);
+    m_awaitingStream = true;
+    m_loadedStream = false;
+    m_mpv.command({"stop"});
+    m_mpv.command({"set_property", "pause", false});
+    if (m_resolve.state() != QProcess::NotRunning && m_resolvingId != m_current.id) {
+        m_resolveKilled = true;
+        m_resolve.kill();
+    }
+}
+
+void Backend::streamResolved(const QString &id, const QString &url) {
+    // A failed track is kept too, or resolveNext would start yt-dlp for it again at once.
+    if (!id.isEmpty())
+        m_streams.insert(id, {url, QDeadlineTimer(kStreamLife)});
+    if (m_awaitingStream && id == m_current.id)
+        loadCurrent();
+    resolveNext();
+}
+
 void Backend::resolveNext() {
-    if (m_queue.isEmpty() || m_resolve.state() != QProcess::NotRunning || m_streamId == m_queue.first().id)
+    if (m_resolve.state() != QProcess::NotRunning)
         return;
-    // Until a watch URL plays, mpv's own yt-dlp is running; a second one at once doubles the peak memory.
-    if (!m_current.id.isEmpty() && !m_loadedStream && m_position == 0)
-        return;
-    m_resolvingId = m_queue.first().id;
-    m_resolve.start(m_ytdlp, {"-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "--", watchUrl(m_resolvingId)});
+    QString id;
+    if (m_awaitingStream) {
+        id = m_current.id;
+    } else {
+        // Until a watch URL plays, mpv's own yt-dlp is running; a second one at once doubles the peak memory.
+        if (!m_current.id.isEmpty() && !m_loadedStream && m_position == 0)
+            return;
+        // Only links a skip or P can still reach are worth keeping.
+        for (auto it = m_streams.begin(); it != m_streams.end();) {
+            const auto reachable = [&](const Track &track) { return track.id == it.key(); };
+            const bool keep = !it->expiry.hasExpired()
+                && (it.key() == m_current.id || std::any_of(m_queue.cbegin(), m_queue.cend(), reachable)
+                    || std::any_of(m_history.cbegin(), m_history.cend(), reachable));
+            it = keep ? std::next(it) : m_streams.erase(it);
+        }
+        for (int i = 0; i < std::min(kPrefetch, int(m_queue.size())) && id.isEmpty(); ++i) {
+            if (!m_streams.contains(m_queue.at(i).id))
+                id = m_queue.at(i).id;
+        }
+        if (id.isEmpty())
+            return;
+    }
+    m_resolvingId = id;
+    m_resolve.start(m_ytdlp, {"-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "--", watchUrl(id)});
 }
 
 void Backend::trackEnded(bool failed) {
     if (failed && m_loadedStream) {
         // A resolved stream link expires after a few hours; try the page instead.
         m_loadedStream = false;
+        m_streams.remove(m_current.id);
         m_mpv.load(watchUrl(m_current.id));
         return;
     }
@@ -649,7 +706,10 @@ void Backend::seek(int seconds) {
 }
 
 void Backend::seekTo(int seconds) {
-    if (!m_current.id.isEmpty())
+    // A track still waiting for its stream has nothing to seek in yet; it starts there instead.
+    if (m_awaitingStream)
+        m_resumeAt = seconds;
+    else if (!m_current.id.isEmpty())
         m_mpv.command({"seek", seconds, "absolute"});
 }
 

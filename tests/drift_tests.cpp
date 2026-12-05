@@ -534,6 +534,52 @@ private slots:
         QTRY_COMPARE(lines(log), 1);
     }
 
+    void skippingLoadsOnlyResolvedStreams()
+    {
+        if (QStandardPaths::findExecutable("python3").isEmpty())
+            QSKIP("needs python3 for the fake mpv");
+        QTemporaryDir dir;
+        const QString resolves = dir.filePath("resolves"), loads = dir.filePath("loads");
+        // Takes a moment per track, like the real one, and answers with a stream link named after it.
+        const QString ytdlp = script(dir.filePath("yt-dlp"),
+            "#!/bin/sh\nfor a; do last=$a; done\nid=${last##*=}\necho $id >> '" + resolves.toUtf8() + "'\n"
+            "sleep 0.3\necho https://stream/$id\n");
+        const QString mpv = script(dir.filePath("mpv"), "#!/usr/bin/env python3\n"
+            "import json, socket, sys\n"
+            "path = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--input-ipc-server=')][0]\n"
+            "server = socket.socket(socket.AF_UNIX); server.bind(path); server.listen(1)\n"
+            "conn, _ = server.accept()\n"
+            "for line in conn.makefile('rb'):\n"
+            "    command = json.loads(line).get('command', [''])\n"
+            "    if command[0] == 'loadfile':\n"
+            "        open('" + loads.toUtf8() + "', 'a').write(command[1] + '\\n')\n"
+            "        conn.sendall(b'{\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":1.5}\\n')\n");
+        QTcpServer proxy;
+        int requests = 0;
+        failNetwork(proxy, requests);
+        auto file = [](const QString &path) { QFile f(path); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+
+        Backend backend(ytdlp, mpv);
+        const Track seed{"s", "Seed", "A"};
+        backend.setSeeds({seed});
+        backend.addRadio(seed, {{"t1", "One", "C"}, {"t2", "Two", "C"}, {"t3", "Three", "C"}, {"t4", "Four", "C"},
+                                {"t5", "Five", "C"}});
+        // Skipped before their streams are found: mpv never gets a watch page to run its own yt-dlp on.
+        backend.togglePause();
+        backend.next();
+        backend.next();
+        QCOMPARE(backend.current().value("id").toString(), QString("t3"));
+        QTRY_COMPARE(file(loads), QByteArray("https://stream/t3\n"));
+        // The next tracks are resolved while it plays, so skipping to them needs no yt-dlp.
+        QTRY_VERIFY(file(resolves).contains("t5"));
+        QTest::qWait(500);
+        backend.next();
+        backend.next();
+        QTRY_COMPARE(file(loads), QByteArray("https://stream/t3\nhttps://stream/t4\nhttps://stream/t5\n"));
+        QCOMPARE(file(resolves).count("t4"), 1);
+        QCOMPARE(file(resolves).count("t5"), 1);
+    }
+
     void mixLookupWaitsAfterFailure()
     {
         QTemporaryDir dir;
