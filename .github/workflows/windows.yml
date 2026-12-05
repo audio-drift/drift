@@ -209,6 +209,44 @@ jobs:
           compression-level: 0
           path: Drift-macos.dmg
 
+  # The egui prototype (rust/drift-egui), bundled like the zip with mpv and yt-dlp
+  # beside it, plus measure.ps1 to compare it with Drift. Only on a run started by hand.
+  egui-prototype:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build
+        run: cargo build --release --locked -p drift-egui --manifest-path rust/Cargo.toml
+
+      - name: Bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dist = "dist/drift-egui"
+          New-Item -ItemType Directory $dist | Out-Null
+          Copy-Item rust/target/release/drift-egui.exe, rust/drift-egui/measure.ps1 $dist
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile "$dist/yt-dlp.exe"
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-x86_64-2*.7z' --dir mpv
+          7z e (Get-ChildItem mpv/*.7z | Select-Object -First 1).FullName "-o$dist" mpv.exe
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-egui-windows-x64
+          path: dist
+
   # One publish after the builds, so the parallel jobs don't race to create the release.
   release:
     if: startsWith(github.ref, 'refs/tags/')

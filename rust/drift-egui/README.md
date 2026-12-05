@@ -19,7 +19,7 @@ cargo run --release -p drift-egui -- --play <file or URL>  # one thing in mpv, o
 # --hide-after <seconds> hides the window, --no-system-fonts skips the font fallback
 ```
 
-The Windows build (the `egui prototype` workflow) comes with mpv.exe,
+The Windows build (the `egui-prototype` job of the Release workflow, run by hand) comes with mpv.exe,
 yt-dlp.exe and `measure.ps1`, which compares it with a running Drift.
 
 ## Measured on Linux
