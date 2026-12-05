@@ -1,4 +1,5 @@
 /build/
+/target/
 /drift-core/target/
 /drift-core/pgo-data/
 /parity/probe/probe

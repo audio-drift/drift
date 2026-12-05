@@ -40,7 +40,7 @@ pub mod simd;
 pub mod text;
 pub mod walk;
 
-pub use genres::merge_genres;
+pub use genres::{MergeSlot, merge_genres, merge_plan};
 pub use model::{Genre, Playlist, Track};
 pub use parse::{parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio, parse_search};
 pub use queue::{AddRadio, Mode, RadioQueue};

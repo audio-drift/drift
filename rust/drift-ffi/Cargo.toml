@@ -1,0 +1,14 @@
+[package]
+name = "drift-ffi"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "C ABI over drift-core, linked into the Qt app as a static library."
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+drift-core = { path = "../drift-core" }

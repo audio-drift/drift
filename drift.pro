@@ -56,5 +56,9 @@ macx {
     LIBS += -framework MediaPlayer -framework AppKit
 }
 
+# Rust: the radio core's parsers and text functions from rust/drift-core.
+win32: CONFIG += drift_rust
+drift_rust: include(rust/drift_rust.pri)
+
 DISTFILES += \
     TODO.md

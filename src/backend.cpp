@@ -101,6 +101,7 @@ void drop(QPointer<QNetworkReply> &reply, QObject *receiver) {
     reply = nullptr;
 }
 
+#ifndef DRIFT_RUST_CORE // only the parsers below use these
 QString runs(const QJsonValue &text) {
     QString joined;
     for (const auto &run : text.toObject().value("runs").toArray())
@@ -134,6 +135,7 @@ int seconds(const QString &clock) {
         total = total * 60 + part.toInt();
     return total;
 }
+#endif
 
 QString lastLine(const QByteArray &output) {
     const auto lines = QString::fromUtf8(output).trimmed().split('\n');
@@ -290,6 +292,7 @@ void Backend::setLanguage(const QString &language) {
         loadGenres();
 }
 
+#ifndef DRIFT_RUST_CORE // rustcore.cpp has these on rust/drift-core
 QList<Track> Backend::parseEntries(const QByteArray &json) {
     QList<Track> tracks;
     static const QRegularExpression topic(" - Topic$");
@@ -447,6 +450,7 @@ QString Backend::linkId(const QString &link) {
                                             QRegularExpression::CaseInsensitiveOption);
     return pattern.match(link.trimmed()).captured(1);
 }
+#endif // DRIFT_RUST_CORE
 
 void Backend::setSeeds(const QList<Track> &seeds) {
     m_seeds = seeds;

@@ -54,6 +54,16 @@ jobs:
 
       - run: echo "$env:GITHUB_WORKSPACE\Qt\6.8.3\msvc2022_64\bin" >> $env:GITHUB_PATH
 
+      # drift.exe links rust/drift-ffi: rust/drift_rust.pri has nmake run cargo before the link.
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
       - name: Build
         shell: cmd
         run: |
