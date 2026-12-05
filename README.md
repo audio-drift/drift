@@ -14,7 +14,10 @@ one related mix to the next.
 Or press G (Moods and genres) and pick one of YouTube Music's moods or genres,
 such as Chill, Workout or Rock: songs from a few of its curated playlists take
 turns, each followed by a couple of tracks from its radio, so the stream stays
-in the mood.
+in the mood. The list joins the catalog for where you are with the US one, and
+adds genres YouTube Music doesn't list, such as phonk, shoegaze and city pop.
+Any other genre works too: search for it and pick "Play as a genre", and its
+playlists on YouTube Music lead the radio.
 
 Audio plays through `mpv` with video off and a small buffer, and `yt-dlp`
 reads the playlist, so the whole thing stays around 200 MB.

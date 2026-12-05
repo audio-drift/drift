@@ -70,11 +70,6 @@ ApplicationWindow {
                 resultsView.forceActiveFocus()
             }
         }
-        // Named in the old language; a language change drops them.
-        function onGenresChanged() {
-            if (win.browsing && backend.genres.length === 0)
-                backend.loadGenres()
-        }
     }
 
     Shortcut { sequence: "?"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
@@ -306,11 +301,30 @@ ApplicationWindow {
                 }
             }
 
-            Label {
+            RowLayout {
                 visible: win.searching
-                text: qsTr("Pick a song to play endless radio like it")
-                font.pixelSize: 13
-                opacity: 0.6
+                Layout.fillWidth: true
+                spacing: 12
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Pick a song to play endless radio like it")
+                    font.pixelSize: 13
+                    opacity: 0.6
+                    elide: Text.ElideRight
+                }
+                // Any word can be a genre: its playlists lead the radio, as a mood's do.
+                Button {
+                    text: qsTr("Play “%1” as a genre").arg(backend.query).replace(/&/g, "&&")
+                    flat: true
+                    highlighted: true
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: {
+                        backend.playQuery(backend.query)
+                        content.forceActiveFocus()
+                    }
+                }
             }
 
             ListView {
@@ -374,7 +388,7 @@ ApplicationWindow {
                     spacing: 8
 
                     Label {
-                        visible: backend.genres.length === 0 && backend.error === ""
+                        visible: backend.loadingGenres
                         text: qsTr("Loading moods and genres…")
                         opacity: 0.5
                     }
@@ -411,6 +425,14 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Any other genre: search for it and pick “Play as a genre”.")
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 13
+                        opacity: 0.5
                     }
                 }
             }

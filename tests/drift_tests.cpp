@@ -128,6 +128,26 @@ private slots:
             ]}}
         ]})json");
         QCOMPARE(ids, QStringList({"RDCLAK5uy_one", "RDCLAK5uy_two"}));
+
+        // A search for playlists lists rows; a song among them has no playlist page.
+        const auto found = Backend::parseGenrePlaylists(R"json({"contents": [
+            {"musicResponsiveListItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "VLPLphonk"}}}},
+            {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "xtxjm7ciwmc"}}}
+        ]})json");
+        QCOMPARE(found, QStringList({"PLphonk"}));
+    }
+
+    void mergesRegionalCatalogs()
+    {
+        QList<Genre> catalog{{"Chill", "chill", "Moods"}, {"Rock", "rock", "Genres"}, {"Metal", "metal", "Genres"}};
+        Backend::mergeGenres(catalog, {{"chill", "chill-us", "Moods"}, {"Hip-hop", "hiphop", "Genres"},
+                                       {"Holiday", "holiday", "Seasonal"}}, "US");
+        QStringList titles;
+        for (const auto &genre : std::as_const(catalog))
+            titles.append(genre.title);
+        QCOMPARE(titles, QStringList({"Chill", "Rock", "Metal", "Hip-hop", "Holiday"}));
+        QVERIFY(catalog[0].region.isEmpty());
+        QCOMPARE(catalog[3].region, QString("US"));
     }
 
     void tellsLinksFromSearches()
@@ -681,6 +701,40 @@ private slots:
         QVERIFY(backend.genre().isEmpty());
     }
 
+    void moreGenresFollowTheCatalog()
+    {
+        QTcpServer proxy;
+        int requests = 0;
+        failNetwork(proxy, requests);
+        Backend backend("/nonexistent/yt-dlp", "/nonexistent/mpv");
+        // Drift's own show without the catalog, numbered from where it would end.
+        const QVariantList sections = backend.genres();
+        QCOMPARE(sections.size(), 1);
+        const QVariantMap more = sections.first().toMap();
+        QCOMPARE(more.value("title").toString(), QString("More genres"));
+        QCOMPARE(more.value("genres").toList().first().toMap().value("title").toString(), QString("Phonk"));
+        QCOMPARE(more.value("genres").toList().first().toMap().value("index").toInt(), 0);
+
+        backend.playGenre(0);
+        QCOMPARE(backend.genre(), QString("Phonk"));
+        QCOMPARE(backend.status(), QString("Loading Phonk…"));
+        QTRY_VERIFY(backend.error().contains("Phonk"));
+        QCOMPARE(requests, 1);
+
+        // Any word is a genre too.
+        backend.playQuery("  city pop ");
+        QCOMPARE(backend.genre(), QString("City pop"));
+        QTRY_COMPARE(requests, 2);
+
+        backend.loadGenres();
+        QVERIFY(backend.loadingGenres());
+        // Neither region's catalog loads: said once, and Drift's own stay.
+        QTRY_VERIFY(!backend.loadingGenres());
+        QCOMPARE(requests, 4);
+        QVERIFY(backend.error().contains("moods and genres"));
+        QCOMPARE(backend.genres().size(), 1);
+    }
+
     void resumesAGenreStream()
     {
         QTcpServer proxy;
@@ -695,13 +749,21 @@ private slots:
         // The track plays at once, the genre loads behind it.
         QCOMPARE(backend.current().value("id").toString(), QString("a"));
         QCOMPARE(backend.genre(), QString("Chill"));
-        QCOMPARE(QSettings().value("last/genre").toStringList(), QStringList({"Chill", "chill"}));
+        QCOMPARE(QSettings().value("last/genre").toStringList(), QStringList({"Chill", "chill", "", ""}));
         QTRY_COMPARE(requests, 1);
 
         // A song's radio forgets it.
         backend.playId("abcdefghijk");
         QTRY_COMPARE(backend.current().value("id").toString(), QString("abcdefghijk"));
         QVERIFY(!QSettings().contains("last/genre"));
+
+        // A searched genre comes back by its search.
+        QSettings().setValue("last/chain", false);
+        QSettings().setValue("last/genre", QStringList{"Phonk", "", "phonk", ""});
+        Backend later("/nonexistent/yt-dlp", "/nonexistent/mpv");
+        later.resume();
+        QCOMPARE(later.genre(), QString("Phonk"));
+        QCOMPARE(QSettings().value("last/genre").toStringList(), QStringList({"Phonk", "", "phonk", ""}));
     }
 
     void themeFallsBack()

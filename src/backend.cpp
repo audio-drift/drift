@@ -25,6 +25,35 @@ constexpr int kChainPerSeed = 10;
 constexpr int kGenreRadioPerSeed = 2;
 // Curated playlists of a mood or genre whose songs lead its radio; a category page has a dozen or more.
 constexpr int kGenrePlaylists = 3;
+// YouTube Music lists the moods and genres popular where the user is; these countries' are added to them.
+// The US catalog has the ones a smaller one leaves out, such as hip-hop and R&B.
+const QStringList kRegions{"US"};
+// YouTube Music's search filters for playlists it made and for users' playlists.
+constexpr char kFeaturedPlaylists[] = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
+constexpr char kCommunityPlaylists[] = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
+// Genres YouTube Music's catalog doesn't have, played from a search for their playlists.
+struct MoreGenre {
+    const char *title; // translated
+    const char *query;
+};
+constexpr MoreGenre kMoreGenres[] = {
+    {QT_TRANSLATE_NOOP("Backend", "Phonk"), "phonk"},
+    {QT_TRANSLATE_NOOP("Backend", "Synthwave"), "synthwave"},
+    {QT_TRANSLATE_NOOP("Backend", "Lo-fi"), "lofi hip hop"},
+    {QT_TRANSLATE_NOOP("Backend", "Vaporwave"), "vaporwave"},
+    {QT_TRANSLATE_NOOP("Backend", "Drum & bass"), "drum and bass"},
+    {QT_TRANSLATE_NOOP("Backend", "Techno"), "techno"},
+    {QT_TRANSLATE_NOOP("Backend", "Trip-hop"), "trip hop"},
+    {QT_TRANSLATE_NOOP("Backend", "Ambient"), "ambient"},
+    {QT_TRANSLATE_NOOP("Backend", "Shoegaze"), "shoegaze"},
+    {QT_TRANSLATE_NOOP("Backend", "Post-punk"), "post-punk"},
+    {QT_TRANSLATE_NOOP("Backend", "Emo"), "emo"},
+    {QT_TRANSLATE_NOOP("Backend", "Hyperpop"), "hyperpop"},
+    {QT_TRANSLATE_NOOP("Backend", "City pop"), "city pop"},
+    {QT_TRANSLATE_NOOP("Backend", "Bossa nova"), "bossa nova"},
+    {QT_TRANSLATE_NOOP("Backend", "Russian rock"), "русский рок"},
+    {QT_TRANSLATE_NOOP("Backend", "Russian hip-hop"), "русский рэп"},
+};
 // Consecutive failures (mix lookups, or tracks that won't play) before we say so.
 constexpr int kMaxFailures = 3;
 // Tracks P can walk back through.
@@ -52,8 +81,11 @@ QNetworkRequest musicRequest(const QString &endpoint) {
 }
 
 // "hl" is the language of the names in the answer; search and radio are parsed in English.
-QByteArray musicBody(QJsonObject body, const QString &language = "en") {
-    const QJsonObject client{{"clientName", "WEB_REMIX"}, {"clientVersion", "1.20250101.01.00"}, {"hl", language}};
+// "gl" is the country whose catalog it is; without it YouTube Music goes by the address.
+QByteArray musicBody(QJsonObject body, const QString &language = "en", const QString &region = {}) {
+    QJsonObject client{{"clientName", "WEB_REMIX"}, {"clientVersion", "1.20250101.01.00"}, {"hl", language}};
+    if (!region.isEmpty())
+        client.insert("gl", region);
     body.insert("context", QJsonObject{{"client", client}});
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
@@ -219,6 +251,10 @@ QVariantList Backend::genres() const {
             sections.append({m_genres.at(i).section, {}});
         sections.last().second.append(QVariantMap{{"title", m_genres.at(i).title}, {"index", i}});
     }
+    // Drift's own come after, numbered on from the catalog's, and show even when it won't load.
+    sections.append({tr("More genres"), {}});
+    for (int i = 0; i < int(std::size(kMoreGenres)); ++i)
+        sections.last().second.append(QVariantMap{{"title", tr(kMoreGenres[i].title)}, {"index", int(m_genres.size()) + i}});
     QVariantList list;
     for (const auto &[title, genres] : std::as_const(sections))
         list.append(QVariantMap{{"title", title}, {"genres", genres}});
@@ -229,12 +265,14 @@ void Backend::setLanguage(const QString &language) {
     if (language == m_language)
         return;
     m_language = language;
-    // The names were in the old language; the window asks again when it shows them.
+    // The names were in the old language; a catalog that was loaded, or loading, comes again in the new one.
+    const bool loaded = !m_genres.isEmpty() || m_genresReply;
     drop(m_genresReply, this);
-    if (!m_genres.isEmpty()) {
-        m_genres.clear();
-        emit genresChanged();
-    }
+    m_catalog.clear();
+    m_genres.clear();
+    emit genresChanged();
+    if (loaded)
+        loadGenres();
 }
 
 QList<Track> Backend::parseEntries(const QByteArray &json) {
@@ -320,8 +358,11 @@ QList<Genre> Backend::parseGenres(const QByteArray &json) {
 }
 
 QStringList Backend::parseGenrePlaylists(const QByteArray &json) {
+    // A genre's page has cards, a search has rows; both link to the playlist's page.
+    const QJsonObject root = QJsonDocument::fromJson(json).object();
     QList<QJsonObject> items;
-    collectRenderers(QJsonDocument::fromJson(json).object(), "musicTwoRowItemRenderer", items);
+    collectRenderers(root, "musicTwoRowItemRenderer", items);
+    collectRenderers(root, "musicResponsiveListItemRenderer", items);
     auto browseId = [](const QJsonValue &endpoint) {
         return endpoint.toObject().value("browseEndpoint").toObject().value("browseId").toString();
     };
@@ -335,6 +376,18 @@ QStringList Backend::parseGenrePlaylists(const QByteArray &json) {
             ids.append(id.mid(2));
     }
     return ids;
+}
+
+void Backend::mergeGenres(QList<Genre> &catalog, const QList<Genre> &genres, const QString &region) {
+    for (Genre genre : genres) {
+        const auto same = [&](const Genre &other) { return other.title.compare(genre.title, Qt::CaseInsensitive) == 0; };
+        if (std::any_of(catalog.cbegin(), catalog.cend(), same))
+            continue;
+        genre.region = region;
+        // After the last of its section, or a new section at the end.
+        auto at = std::find_if(catalog.crbegin(), catalog.crend(), [&](const Genre &other) { return other.section == genre.section; });
+        catalog.insert(at == catalog.crend() ? catalog.size() : catalog.crend() - at, genre);
+    }
 }
 
 bool Backend::isLink(const QString &text) {
@@ -386,7 +439,7 @@ Track Backend::nextSeed() {
 
 void Backend::addRadio(const Track &seed, const QList<Track> &mix) {
     int added = 0;
-    const int perSeed = m_chain ? kChainPerSeed : !m_genre.params.isEmpty() ? kGenreRadioPerSeed : kRadioPerSeed;
+    const int perSeed = m_chain ? kChainPerSeed : !m_genre.title.isEmpty() ? kGenreRadioPerSeed : kRadioPerSeed;
     for (const auto &track : mix) {
         if (added == perSeed)
             break;
@@ -429,7 +482,7 @@ void Backend::reset() {
     drop(m_genreReply, this);
     m_genrePlaylists.clear();
     m_genreSeeds.clear();
-    if (!std::exchange(m_genre, {}).params.isEmpty())
+    if (!std::exchange(m_genre, {}).title.isEmpty())
         emit genreChanged();
     m_seeds.clear();
     m_queue.clear();
@@ -463,7 +516,7 @@ void Backend::search(const QString &input) {
     // The "params" value is YouTube Music's own "Songs" filter.
     m_searchReply = m_network.post(musicRequest("search"),
                                    musicBody({{"query", query}, {"params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}}));
-    connect(m_searchReply, &QNetworkReply::finished, this, [this] {
+    connect(m_searchReply, &QNetworkReply::finished, this, [this, query] {
         QNetworkReply *reply = std::exchange(m_searchReply, nullptr);
         reply->deleteLater();
         setStatus({});
@@ -471,6 +524,7 @@ void Backend::search(const QString &input) {
             setError(tr("Couldn't search YouTube Music: %1").arg(reply->errorString()));
             return;
         }
+        m_query = query;
         m_results = parseSearch(reply->readAll());
         if (m_results.isEmpty())
             setStatus(tr("Nothing found."));
@@ -492,18 +546,33 @@ void Backend::playSimilar(int index) {
 void Backend::loadGenres() {
     if (!m_genres.isEmpty() || m_genresReply)
         return;
+    // The user's own region first, so its genres lead their sections.
+    m_catalogRegions = QStringList{QString()} + kRegions;
+    m_catalog.clear();
+    fetchCatalog();
+    emit genresChanged();
+}
+
+// The catalogs load one after another, and the window gets them all at once.
+void Backend::fetchCatalog() {
+    const QString region = m_catalogRegions.takeFirst();
     m_genresReply = m_network.post(musicRequest("browse"), musicBody({{"browseId", "FEmusic_moods_and_genres"}},
-                                                                     m_language.isEmpty() ? "en" : m_language));
-    connect(m_genresReply, &QNetworkReply::finished, this, [this] {
+                                                                     m_language.isEmpty() ? "en" : m_language, region));
+    connect(m_genresReply, &QNetworkReply::finished, this, [this, region] {
         QNetworkReply *reply = std::exchange(m_genresReply, nullptr);
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            setError(tr("Couldn't load moods and genres: %1").arg(reply->errorString()));
+        if (reply->error() == QNetworkReply::NoError)
+            mergeGenres(m_catalog, parseGenres(reply->readAll()), region);
+        if (!m_catalogRegions.isEmpty()) {
+            fetchCatalog();
             return;
         }
-        m_genres = parseGenres(reply->readAll());
-        if (m_genres.isEmpty())
-            setError(tr("YouTube Music returned no moods or genres."));
+        // One region that won't load leaves the others; none at all is worth saying.
+        if (m_catalog.isEmpty())
+            setError(reply->error() != QNetworkReply::NoError
+                         ? tr("Couldn't load moods and genres: %1").arg(reply->errorString())
+                         : tr("YouTube Music returned no moods or genres."));
+        m_genres = std::exchange(m_catalog, {});
         emit genresChanged();
     });
 }
@@ -511,10 +580,18 @@ void Backend::loadGenres() {
 void Backend::playGenre(int index) {
     if (index >= 0 && index < m_genres.size())
         startGenre(m_genres.at(index));
+    else if (const int more = index - int(m_genres.size()); more >= 0 && more < int(std::size(kMoreGenres)))
+        startGenre({tr(kMoreGenres[more].title), {}, {}, kMoreGenres[more].query, {}});
+}
+
+void Backend::playQuery(const QString &input) {
+    const QString query = input.trimmed();
+    if (!query.isEmpty())
+        startGenre({query.left(1).toUpper() + query.mid(1), {}, {}, query, {}});
 }
 
 void Backend::startGenre(Genre genre) {
-    if (genre.params.isEmpty())
+    if (genre.title.isEmpty() || (genre.params.isEmpty() && genre.query.isEmpty()))
         return;
     // Like a playlist, the current track keeps playing until the genre's songs are ready.
     clearResults();
@@ -522,22 +599,39 @@ void Backend::startGenre(Genre genre) {
     m_genre = genre;
     emit genreChanged();
     setStatus(tr("Loading %1…").arg(genre.title));
-    m_genreReply = m_network.post(musicRequest("browse"),
-                                  musicBody({{"browseId", "FEmusic_moods_and_genres_category"}, {"params", genre.params}}));
+    if (!genre.params.isEmpty())
+        m_genreReply = m_network.post(musicRequest("browse"),
+                                      musicBody({{"browseId", "FEmusic_moods_and_genres_category"}, {"params", genre.params}},
+                                                "en", genre.region));
+    else
+        m_genreReply = m_network.post(musicRequest("search"), musicBody({{"query", genre.query}, {"params", kFeaturedPlaylists}}));
     connect(m_genreReply, &QNetworkReply::finished, this, &Backend::genrePageLoaded);
 }
 
 void Backend::genrePageLoaded() {
     QNetworkReply *reply = std::exchange(m_genreReply, nullptr);
     reply->deleteLater();
-    if (reply->error() != QNetworkReply::NoError) {
+    const bool community = reply->property("community").toBool();
+    if (reply->error() == QNetworkReply::NoError) {
+        for (const QString &id : parseGenrePlaylists(reply->readAll()))
+            if (!m_genrePlaylists.contains(id))
+                m_genrePlaylists.append(id);
+    } else if (m_genrePlaylists.isEmpty()) {
         m_resuming = false;
         setStatus({});
         setError(tr("Couldn't load %1: %2").arg(m_genre.title, reply->errorString()));
         return;
     }
-    m_genrePlaylists = parseGenrePlaylists(reply->readAll());
-    std::shuffle(m_genrePlaylists.begin(), m_genrePlaylists.end(), *QRandomGenerator::global());
+    if (!m_genre.query.isEmpty() && !community && m_genrePlaylists.size() < kGenrePlaylists) {
+        // A niche genre has few playlists of YouTube Music's own; its listeners' fill in.
+        m_genreReply = m_network.post(musicRequest("search"), musicBody({{"query", m_genre.query}, {"params", kCommunityPlaylists}}));
+        m_genreReply->setProperty("community", true);
+        connect(m_genreReply, &QNetworkReply::finished, this, &Backend::genrePageLoaded);
+        return;
+    }
+    // A genre's page lists its playlists in no particular order, a search by how well they match.
+    if (m_genre.query.isEmpty())
+        std::shuffle(m_genrePlaylists.begin(), m_genrePlaylists.end(), *QRandomGenerator::global());
     m_genrePlaylists = m_genrePlaylists.mid(0, kGenrePlaylists);
     fetchGenrePlaylist();
 }
@@ -603,13 +697,14 @@ void Backend::resume() {
     const Track track{saved.at(0), saved.at(1), saved.at(2), 0, settings.value("last/fromPlaylist").toBool()};
     const int position = settings.value("last/position").toInt();
     const QStringList savedGenre = settings.value("last/genre").toStringList();
-    const Genre genre{savedGenre.value(0), savedGenre.value(1), {}};
+    const Genre genre{savedGenre.value(0), savedGenre.value(1), {}, savedGenre.value(2), savedGenre.value(3)};
+    const bool hasGenre = !genre.title.isEmpty() && !(genre.params.isEmpty() && genre.query.isEmpty());
     const bool chain = settings.value("last/chain", true).toBool();
-    if (chain || (genre.params.isEmpty() && m_playlistUrl.isEmpty())) {
+    if (chain || (!hasGenre && m_playlistUrl.isEmpty())) {
         playSong(track);
     } else {
         // The track plays while the playlist or genre loads, whose songs then follow it instead of cutting in.
-        if (!genre.params.isEmpty())
+        if (hasGenre)
             startGenre(genre);
         else
             start(m_playlistUrl);
@@ -729,10 +824,10 @@ void Backend::playNext() {
     settings.setValue("last/track", QStringList{m_current.id, m_current.title, m_current.artist});
     settings.setValue("last/fromPlaylist", m_current.fromPlaylist);
     settings.setValue("last/chain", m_chain);
-    if (m_genre.params.isEmpty())
+    if (m_genre.title.isEmpty())
         settings.remove("last/genre");
     else
-        settings.setValue("last/genre", QStringList{m_genre.title, m_genre.params});
+        settings.setValue("last/genre", QStringList{m_genre.title, m_genre.params, m_genre.query, m_genre.region});
     settings.setValue("last/position", 0);
     loadCurrent();
 
@@ -834,7 +929,7 @@ void Backend::togglePause() {
         m_mpv.command({"set_property", "pause", !m_paused});
     else if (!m_seeds.isEmpty())
         playNext();
-    else if (!m_genre.params.isEmpty()) {
+    else if (!m_genre.title.isEmpty()) {
         // The genre's songs failed to load; Play tries again.
         if (!m_genreReply)
             startGenre(m_genre);

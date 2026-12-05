@@ -22,11 +22,13 @@ struct Track {
     QVariantMap toMap() const;
 };
 
-// A mood or genre from YouTube Music's "Moods & genres", as its browse page lists it.
+// A mood or genre: one from YouTube Music's "Moods & genres", or any other found by searching for its playlists.
 struct Genre {
     QString title;
-    QString params; // opens its page of curated playlists
+    QString params; // opens its page of curated playlists in "Moods & genres"
     QString section; // "Moods & moments" or "Genres", in YouTube Music's words
+    QString query; // or: searched for, its playlists found that way
+    QString region; // the country whose catalog listed it ("gl"); empty for the one YouTube Music picks
 };
 
 // Endless radio from a playlist: each song from the playlist takes a turn as
@@ -46,6 +48,8 @@ class Backend : public QObject {
     Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
     Q_PROPERTY(bool normalize READ normalize WRITE setNormalize NOTIFY normalizeChanged)
     Q_PROPERTY(QVariantList genres READ genres NOTIFY genresChanged)
+    Q_PROPERTY(bool loadingGenres READ loadingGenres NOTIFY genresChanged)
+    Q_PROPERTY(QString query READ query NOTIFY resultsChanged)
     Q_PROPERTY(QString genre READ genre NOTIFY genreChanged)
 
 public:
@@ -66,8 +70,11 @@ public:
     // Evens out the loudness between tracks, which YouTube leaves to its own player.
     void setNormalize(bool normalize);
     bool hasPrevious() const { return !m_history.isEmpty(); }
-    // The catalog's sections, each {title, genres: [{title, index}]}, index being playGenre's.
+    // The catalog's sections and Drift's own last, each {title, genres: [{title, index}]}, index being playGenre's.
     QVariantList genres() const;
+    bool loadingGenres() const { return m_genresReply; }
+    // The search the results are for.
+    QString query() const { return m_query; }
     // The mood or genre the radio plays, empty for a playlist or a song.
     QString genre() const { return m_genre.title; }
     // The language YouTube Music names the moods and genres in.
@@ -80,8 +87,11 @@ public:
     Q_INVOKABLE void clearResults();
     // Endless radio of songs like this search result.
     Q_INVOKABLE void playSimilar(int index);
-    // Fetches the moods and genres once; the window asks when it first shows them.
+    // Fetches the moods and genres once, from the catalogs of the user's region and kRegions;
+    // the window asks when it first shows them.
     Q_INVOKABLE void loadGenres();
+    // Any genre at all, as a search for its playlists: "phonk", "city pop".
+    Q_INVOKABLE void playQuery(const QString &query);
     // Endless radio of a mood or genre: songs from its curated playlists lead, a few from their mixes follow.
     Q_INVOKABLE void playGenre(int index);
     // By value: a retry passes the genre playing, which starting over clears.
@@ -107,8 +117,10 @@ public:
     static QList<Track> parseRadio(const QByteArray &json);
     static QList<Track> parseSearch(const QByteArray &json);
     static QList<Genre> parseGenres(const QByteArray &json);
-    // The ids of the curated playlists on a mood or genre's page.
+    // The ids of the playlists on a mood or genre's page, or in a search for playlists.
     static QStringList parseGenrePlaylists(const QByteArray &json);
+    // Adds another region's genres to a catalog, each into its own section, skipping the ones it has.
+    static void mergeGenres(QList<Genre> &catalog, const QList<Genre> &genres, const QString &region);
     Q_INVOKABLE static bool isLink(const QString &text);
     static QString songKey(const Track &track);
     // The video id in a drift://play/<id> link, or nothing for anything else.
@@ -140,6 +152,7 @@ private:
     void reset();
     void refill();
     void fetchMix(const Track &seed);
+    void fetchCatalog();
     void genrePageLoaded();
     void fetchGenrePlaylist();
     void genrePlaylistLoaded();
@@ -161,6 +174,10 @@ private:
     QNetworkAccessManager m_network;
     QPointer<QNetworkReply> m_mixReply, m_searchReply, m_genresReply, m_genreReply;
     QList<Genre> m_genres;
+    // Regions whose catalogs are still to load, and the genres loaded so far.
+    QStringList m_catalogRegions;
+    QList<Genre> m_catalog;
+    QString m_query;
     QString m_language;
     // The mood or genre playing, its playlists still to read and the songs read so far.
     Genre m_genre;
