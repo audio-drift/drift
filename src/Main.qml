@@ -17,10 +17,21 @@ ApplicationWindow {
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
+    // A raised button without its shadow. Material draws the shadow with a shader in a layer
+    // under the button, and the software renderer (main.cpp) draws no shaders, so the
+    // button's whole background went with it.
+    component SolidButton: Button {
+        Component.onCompleted: background.layer.enabled = false
+    }
+
     property bool helpVisible: false
     // Single-key shortcuts step aside while typing or picking a result.
     readonly property bool keys: !urlField.activeFocus && !resultsView.activeFocus
-    readonly property bool searching: backend.results.length > 0
+    readonly property bool searching: backend.results.length > 0 || backend.playlists.length > 0
+    // A search finds songs and playlists, each under its own tab.
+    readonly property bool showingPlaylists: resultsTabs.currentIndex === 1
+    // The moods and genres take Up next's place, as search results do.
+    property bool browsing: false
 
     function clock(seconds) {
         const s = Math.max(0, Math.floor(seconds))
@@ -30,18 +41,42 @@ ApplicationWindow {
     function submit() {
         if (backend.isLink(urlField.text))
             content.forceActiveFocus()
+        resultsTabs.currentIndex = 0
         backend.submit(urlField.text)
     }
 
+    function browse(open) {
+        win.browsing = open
+        if (open) {
+            backend.clearResults()
+            backend.loadGenres()
+        }
+        content.forceActiveFocus()
+    }
+
+    function playGenre(index) {
+        backend.playGenre(index)
+        win.browse(false)
+    }
+
     function playResult(index) {
-        backend.playSimilar(index)
+        if (win.showingPlaylists)
+            backend.playPlaylist(index)
+        else
+            backend.playSimilar(index)
         content.forceActiveFocus()
     }
 
     Connections {
         target: backend
+        // Songs and playlists arrive one after the other; the second mustn't move the pick.
         function onResultsChanged() {
-            if (backend.results.length > 0) {
+            if (!win.searching)
+                return
+            win.browsing = false
+            if (!win.showingPlaylists && backend.results.length === 0)
+                resultsTabs.currentIndex = 1
+            if (!resultsView.activeFocus) {
                 resultsView.currentIndex = 0
                 resultsView.forceActiveFocus()
             }
@@ -59,6 +94,7 @@ ApplicationWindow {
     Shortcut { sequence: "Right"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: backend.seek(10) }
     Shortcut { sequence: "Up"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: backend.changeVolume(5) }
     Shortcut { sequence: "Down"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: backend.changeVolume(-5) }
+    Shortcut { sequence: "G"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: win.browse(!win.browsing) }
     Shortcut { sequence: "D"; enabled: win.keys; context: Qt.ApplicationShortcut; onActivated: discord.enabled = !discord.enabled }
     Shortcut { sequence: "Ctrl+L"; context: Qt.ApplicationShortcut; onActivated: { urlField.forceActiveFocus(); urlField.selectAll() } }
     Shortcut {
@@ -67,6 +103,8 @@ ApplicationWindow {
         onActivated: {
             if (win.helpVisible)
                 win.helpVisible = false
+            else if (win.browsing)
+                win.browsing = false
             else if (win.searching && !urlField.activeFocus)
                 backend.clearResults()
             content.forceActiveFocus()
@@ -100,7 +138,7 @@ ApplicationWindow {
                     onAccepted: win.submit()
                     Keys.onDownPressed: if (win.searching) resultsView.forceActiveFocus()
                 }
-                Button {
+                SolidButton {
                     text: backend.isLink(urlField.text) ? qsTr("Start radio") : qsTr("Search")
                     Material.background: theme.accent
                     Material.foreground: theme.accentForeground
@@ -108,6 +146,15 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     enabled: urlField.text.trim().length > 0
                     onClicked: win.submit()
+                }
+                Button {
+                    text: qsTr("Moods and genres")
+                    // Always flat: a raised Material button is wider, and the field beside it would jump.
+                    flat: true
+                    highlighted: win.browsing
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: win.browse(!win.browsing)
                 }
             }
 
@@ -173,7 +220,7 @@ ApplicationWindow {
 
                     Label {
                         visible: backend.current.id !== undefined
-                        text: backend.current.fromPlaylist ? qsTr("From your playlist") : qsTr("Radio")
+                        text: backend.current.fromPlaylist ? (backend.genre || qsTr("From your playlist")) : qsTr("Radio")
                         color: theme.accent
                         font.pixelSize: 13
                     }
@@ -238,7 +285,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 12
 
-                Button {
+                SolidButton {
                     Layout.preferredWidth: 120
                     text: backend.playing ? qsTr("Pause") : qsTr("Play")
                     Material.background: theme.accent
@@ -247,7 +294,7 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     onClicked: backend.togglePause()
                 }
-                Button {
+                SolidButton {
                     text: qsTr("Next")
                     focusPolicy: Qt.NoFocus
                     Material.roundedScale: theme.radius
@@ -265,11 +312,50 @@ ApplicationWindow {
                 }
             }
 
+            RowLayout {
+                visible: win.searching
+                Layout.fillWidth: true
+                spacing: 12
+
+                TabBar {
+                    id: resultsTabs
+                    background: null
+
+                    TabButton {
+                        width: implicitWidth
+                        text: qsTr("Songs")
+                        focusPolicy: Qt.NoFocus
+                    }
+                    TabButton {
+                        width: implicitWidth
+                        text: qsTr("Playlists")
+                        focusPolicy: Qt.NoFocus
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                // The three playlists that match best, together, as one of the moods and genres.
+                Button {
+                    visible: win.showingPlaylists
+                    text: qsTr("Radio from all of them")
+                    flat: true
+                    highlighted: true
+                    focusPolicy: Qt.NoFocus
+                    Material.roundedScale: theme.radius
+                    onClicked: {
+                        backend.playQuery(backend.query)
+                        content.forceActiveFocus()
+                    }
+                }
+            }
+
             Label {
                 visible: win.searching
-                text: qsTr("Pick a song to play endless radio like it")
+                Layout.fillWidth: true
+                text: win.showingPlaylists ? qsTr("Pick a playlist: its songs take turns, each followed by a couple like it")
+                                           : qsTr("Pick a song to play endless radio like it")
                 font.pixelSize: 13
                 opacity: 0.6
+                elide: Text.ElideRight
             }
 
             ListView {
@@ -278,7 +364,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                model: backend.results
+                model: win.showingPlaylists ? backend.playlists : backend.results
                 boundsBehavior: Flickable.StopAtBounds
                 highlightMoveDuration: 0
                 highlight: Rectangle {
@@ -288,6 +374,8 @@ ApplicationWindow {
                 Keys.onReturnPressed: win.playResult(currentIndex)
                 Keys.onEnterPressed: win.playResult(currentIndex)
                 Keys.onUpPressed: currentIndex > 0 ? decrementCurrentIndex() : urlField.forceActiveFocus()
+                Keys.onLeftPressed: resultsTabs.currentIndex = 0
+                Keys.onRightPressed: resultsTabs.currentIndex = 1
 
                 delegate: Item {
                     required property var modelData
@@ -308,7 +396,9 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
-                            text: modelData.title + "  ·  " + modelData.artist
+                            // A song's artist, or a playlist's author and views.
+                            readonly property string details: modelData.artist ?? modelData.details ?? ""
+                            text: details ? modelData.title + "  ·  " + details : modelData.title
                             elide: Text.ElideRight
                         }
                         Label {
@@ -320,15 +410,77 @@ ApplicationWindow {
                 }
             }
 
+            ScrollView {
+                id: genresView
+                visible: win.browsing
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+
+                ColumnLayout {
+                    width: genresView.availableWidth
+                    spacing: 8
+
+                    Label {
+                        visible: backend.loadingGenres
+                        text: qsTr("Loading moods and genres…")
+                        opacity: 0.5
+                    }
+
+                    Repeater {
+                        model: backend.genres
+                        delegate: ColumnLayout {
+                            id: section
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.bottomMargin: 8
+                            spacing: 4
+
+                            Label {
+                                text: section.modelData.title
+                                font.pixelSize: 13
+                                opacity: 0.6
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                Repeater {
+                                    model: section.modelData.genres
+                                    delegate: SolidButton {
+                                        required property var modelData
+                                        // "R&B & soul": a button reads a lone & as a mnemonic.
+                                        text: modelData.title.replace(/&/g, "&&")
+                                        highlighted: modelData.title === backend.genre
+                                        focusPolicy: Qt.NoFocus
+                                        Material.roundedScale: theme.radius
+                                        onClicked: win.playGenre(modelData.index)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Any other genre: search for it and open Playlists.")
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 13
+                        opacity: 0.5
+                    }
+                }
+            }
+
             Label {
-                visible: !win.searching && backend.upcoming.length > 0
+                visible: !win.searching && !win.browsing && backend.upcoming.length > 0
                 text: qsTr("Up next")
                 font.pixelSize: 13
                 opacity: 0.6
             }
 
             ListView {
-                visible: !win.searching
+                visible: !win.searching && !win.browsing
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -359,7 +511,7 @@ ApplicationWindow {
                         }
                         Label {
                             visible: modelData.fromPlaylist
-                            text: qsTr("playlist")
+                            text: backend.genre || qsTr("playlist")
                             color: theme.accent
                             font.pixelSize: 12
                         }
@@ -404,6 +556,7 @@ ApplicationWindow {
                             ["↑ ↓", qsTr("Volume")],
                             ["L", backend.normalize ? qsTr("Stop leveling the loudness of tracks") : qsTr("Level the loudness of tracks")],
                             ["Ctrl+L", qsTr("Search or change playlist")],
+                            ["G", qsTr("Moods and genres")],
                             ["Enter", qsTr("Search, or play the picked song")],
                             ["Esc", qsTr("Close search results")],
                             ["D", discord.enabled ? qsTr("Hide the track from Discord") : qsTr("Show the track in Discord")],
