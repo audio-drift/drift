@@ -580,7 +580,7 @@ fn unreadable_cookies_are_dropped_for_the_run() {
     // Tried again at once, without the sign-in, and the window says why.
     assert_eq!(backend.io().resolves, ["a", "a"]);
     assert_eq!(backend.io().cookies, "");
-    assert!(backend.error().contains("Chrome") && backend.error().contains("DPAPI"));
+    assert!(backend.error().contains("Chrome") && backend.error().contains("Firefox"));
     // The setting stays: the browser may work next time.
     assert_eq!(settings.lock().string("cookies"), "chrome");
 }

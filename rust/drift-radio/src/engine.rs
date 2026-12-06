@@ -1361,8 +1361,19 @@ impl<I: Io> Backend<I> {
         self.cookies_broken = true;
         self.apply_cookies();
         let browser = tools::browser_name(&self.cookies).to_owned();
-        let error =
-            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, &cause]);
+        // Chrome on Windows (127 and later) keeps its cookies from other apps with
+        // App-Bound Encryption; yt-dlp can't read them however it is run (yt-dlp#10927).
+        let error = if cause.to_lowercase().contains("dpapi") {
+            arg(
+                &self.tr(
+                    "%1 doesn't let other apps read its cookies, so the YouTube sign-in can't be taken from it. \
+                     Playing without it. Sign in to YouTube in Firefox and pick it with S.",
+                ),
+                &[&browser],
+            )
+        } else {
+            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, &cause])
+        };
         self.set_error(&error, false);
         true
     }

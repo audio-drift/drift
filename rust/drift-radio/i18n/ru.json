@@ -93,6 +93,7 @@
   "Unmute": "Включить звук",
   "%1 kbps": "%1 кбит/с",
   "Couldn't use the YouTube sign-in from %1, playing without it: %2": "Не удалось взять вход в YouTube из %1, играю без него: %2",
+  "%1 doesn't let other apps read its cookies, so the YouTube sign-in can't be taken from it. Playing without it. Sign in to YouTube in Firefox and pick it with S.": "%1 не даёт другим приложениям читать свои cookie, так что вход в YouTube из него не взять. Играю без него. Войдите в YouTube в Firefox и выберите его клавишей S.",
   "No browser found to take the YouTube sign-in from.": "Не найден браузер, из которого можно взять вход в YouTube.",
   "Not signed in to YouTube: regular quality from the next track.": "Без входа в YouTube: обычное качество со следующего трека.",
   "Signed in to YouTube through %1: Premium quality from the next track, if the account has it.": "Вход в YouTube через %1: качество Premium со следующего трека, если у аккаунта есть подписка.",
