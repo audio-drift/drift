@@ -104,7 +104,10 @@ impl Mpv {
             .spawn(move || {
                 let failure = match connect(&path) {
                     Some(stream) => {
-                        run(stream, &receive, &events);
+                        let why = run(stream, &receive, &events);
+                        if !quitting_flag.load(Ordering::Relaxed) {
+                            crate::log::note("mpv", &format!("lost mpv: {why}"));
+                        }
                         Failure::Stopped
                     }
                     None => Failure::NoConnection,
@@ -202,6 +205,10 @@ fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)
         if let Err(e) = send(reader.get_mut(), &json!({"command": ["observe_property", id + 1, name]})) {
             return e;
         }
+    }
+    // mpv's own errors come over the socket as log-message events, for drift.log.
+    if let Err(e) = send(reader.get_mut(), &json!({"command": ["request_log_messages", "error"]})) {
+        return e;
     }
     let mut request = 0u64;
     let mut playback = Playback::default();
@@ -345,7 +352,15 @@ fn read_until<R: Read>(
                     Some("error") => true,
                     _ => continue,
                 };
+                if let Some(why) = message["file_error"].as_str().filter(|_| error) {
+                    crate::log::note("mpv", &format!("couldn't play: {why}"));
+                }
                 events(Event::Ended { error });
+            }
+            Some("log-message") => {
+                let (prefix, text) =
+                    (message["prefix"].as_str().unwrap_or("mpv"), message["text"].as_str().unwrap_or(""));
+                crate::log::note("mpv", &format!("{prefix}: {}", text.trim_end()));
             }
             _ => {}
         }

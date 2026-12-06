@@ -77,6 +77,7 @@ pub fn start(engine: CommandSender, others: &Others) -> Media {
             Ok(controls) => controls,
             Err(e) => {
                 eprintln!("drift: no Windows media controls: {e}");
+                drift_radio::log::note("smtc", &format!("no Windows media controls: {e}"));
                 return;
             }
         };
@@ -176,6 +177,10 @@ fn hotkeys(engine: CommandSender) -> Option<std::thread::JoinHandle<()>> {
                 for (id, (modifiers, code, _)) in keys.iter().enumerate() {
                     if RegisterHotKey(std::ptr::null_mut(), id as i32, *modifiers, *code) == 0 {
                         eprintln!("drift: couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it");
+                        drift_radio::log::note(
+                            "smtc",
+                            &format!("couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it"),
+                        );
                     }
                 }
                 let mut message: MSG = std::mem::zeroed();
