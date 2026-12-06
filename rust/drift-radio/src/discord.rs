@@ -1,9 +1,11 @@
 //! The playing track on the user's Discord profile ("Listening to Drift"),
 //! over the local IPC socket Discord's client listens on, as `discord.cpp`
-//! does for the C++ app. Nothing here polls: Discord is looked for when a
-//! track starts or resumes, and it draws the progress bar itself from the
-//! start and end times, so a track costs one message. Changes are collected
-//! for a second into one, as Discord drops updates past 5 in 20 seconds.
+//! does for the C++ app. Clients that serve the same socket, Yapfast among
+//! them, are spoken to the same way. Discord is looked for when a track
+//! starts or resumes, and again every 30 seconds while one plays and it
+//! isn't found; it draws the progress bar itself from the start and end
+//! times, so a track costs one message. Changes are collected for a second
+//! into one, as Discord drops updates past 5 in 20 seconds.
 //!
 //! It runs on a thread of its own that hears every snapshot. A message
 //! there is a frame: an 8-byte little-endian opcode and length, then JSON.
@@ -97,7 +99,12 @@ pub fn socket_paths() -> Vec<PathBuf> {
 }
 
 /// How long Discord may take to answer before the connection is given up.
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Yapfast asks Discord's API before it answers the handshake, and again
+/// for the cover before it answers an activity, waiting up to 15 seconds each.
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How often Discord is looked for again while a track plays and it isn't there.
+const RETRY: Duration = Duration::from_secs(30);
 
 /// A connection to Discord: a Unix socket, or a named pipe on Windows.
 struct Connection(Box<dyn ReadWrite>);
@@ -238,18 +245,15 @@ impl Connection {
         self.until(|message| message["evt"] == "READY")
     }
 
-    /// Connects to Discord at the first of `paths` that answers.
-    fn find(paths: &[PathBuf]) -> Option<Self> {
-        let mut missing = 0;
+    /// Connects to Discord at the first of `paths` that answers, or says why none did.
+    fn find(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut failures = Vec::new();
         for path in paths {
             let mut connection = match Self::open(path) {
                 Ok(connection) => connection,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing += 1;
-                    continue;
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    log(&format!("{}: couldn't connect: {e}", path.display()));
+                    failures.push(format!("{}: couldn't connect: {e}", path.display()));
                     continue;
                 }
             };
@@ -258,15 +262,30 @@ impl Connection {
                     let user = &ready["data"]["user"];
                     let name = user["global_name"].as_str().or_else(|| user["username"].as_str()).unwrap_or("?");
                     log(&format!("{}: connected, signed in as {name}", path.display()));
-                    return Some(connection);
+                    return Ok(connection);
                 }
-                Err(e) => log(&format!("{}: no handshake: {e}", path.display())),
+                // Yapfast hangs up here while it's offline, or with game activity sharing off.
+                Err(e) => failures.push(format!("{}: no handshake: {e}", path.display())),
             }
         }
-        if missing == paths.len() {
-            log("Discord isn't running: no discord-ipc socket");
+        if failures.is_empty() {
+            failures.push("Discord isn't running: no discord-ipc socket".into());
         }
-        None
+        Err(failures.join("\n"))
+    }
+
+    /// Shows `activity` as [`set_activity`](Self::set_activity) does, but if
+    /// Discord refuses it, tries once more without the cover: Yapfast refuses
+    /// the whole activity when Discord's media proxy won't take the image.
+    fn show(&mut self, activity: Value, nonce: &str) -> std::io::Result<Value> {
+        let mut bare = activity.clone();
+        let had_cover = bare.as_object_mut().is_some_and(|object| object.remove("assets").is_some());
+        let reply = self.set_activity(activity, nonce)?;
+        if reply["evt"] != "ERROR" || !had_cover {
+            return Ok(reply);
+        }
+        log(&format!("Discord refused the activity with its cover ({}), trying without", reply["data"]["message"]));
+        self.set_activity(bare, &format!("{nonce}-bare"))
     }
 
     /// Shows `activity`, or clears it if null; returns Discord's reply.
@@ -340,16 +359,22 @@ impl Discord {
                 match message {
                     None => {
                         due = None;
-                        presence.update(enabled);
+                        if presence.update(enabled) {
+                            due = Some(Instant::now() + RETRY);
+                        }
                     }
                     Some(Message::Snapshot(view)) => {
                         if presence.heard(&view) && due.is_none() {
                             due = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
-                    Some(Message::Enabled) => presence.update(enabled),
+                    Some(Message::Enabled) => {
+                        if presence.update(enabled) && due.is_none() {
+                            due = Some(Instant::now() + RETRY);
+                        }
+                    }
                     Some(Message::Quit) => {
-                        presence.update(false);
+                        let _ = presence.update(false);
                         return;
                     }
                 }
@@ -393,6 +418,8 @@ struct Presence {
     shown: Option<(i64, Instant)>,
     /// Discord took an activity on this connection; logged once.
     confirmed: bool,
+    /// Why Discord wasn't found last time, so a retry that fails the same way isn't logged again.
+    missing: String,
 }
 
 impl Presence {
@@ -406,21 +433,35 @@ impl Presence {
         self.shown.is_some_and(|(position, at)| (view.position - (position + at.elapsed().as_secs() as i64)).abs() > 2)
     }
 
-    fn update(&mut self, enabled: bool) {
+    /// Tells Discord what plays; true if it wasn't reached and should be looked for again.
+    #[must_use]
+    fn update(&mut self, enabled: bool) -> bool {
         let view = Arc::clone(&self.view);
         let show = enabled && view.playing;
         if self.connection.is_none() {
             // Only a track to show is worth looking for Discord.
             if !show {
-                return;
+                return false;
             }
-            self.connection = Connection::find(&socket_paths());
             self.shown = None;
             self.confirmed = false;
+            match Connection::find(&socket_paths()) {
+                Ok(connection) => {
+                    self.connection = Some(connection);
+                    self.missing.clear();
+                }
+                Err(why) => {
+                    if why != self.missing {
+                        log(&why);
+                        self.missing = why;
+                    }
+                    return true;
+                }
+            }
         }
-        let Some(connection) = self.connection.as_mut() else { return };
+        let Some(connection) = self.connection.as_mut() else { return false };
         if !show && self.shown.is_none() {
-            return;
+            return false;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let activity = if show {
@@ -430,7 +471,7 @@ impl Presence {
             Value::Null
         };
         let nonce = format!("{now:x}-{}", std::process::id());
-        match connection.set_activity(activity, &nonce) {
+        match connection.show(activity, &nonce) {
             Ok(reply) if reply["evt"] == "ERROR" => {
                 log(&format!("Discord refused the activity: {} {}", reply["data"]["code"], reply["data"]["message"]));
             }
@@ -444,10 +485,11 @@ impl Presence {
                 log(&format!("lost Discord: {e}"));
                 self.connection = None;
                 self.shown = None;
-                return;
+                return show;
             }
         }
         self.shown = show.then(|| (view.position, Instant::now()));
+        false
     }
 }
 
@@ -535,5 +577,52 @@ mod tests {
         assert!(drift.hello().is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(discord);
+    }
+
+    /// A Discord that, like Yapfast without the media proxy, refuses every
+    /// activity with a cover, and the bare ones too if `refuse_bare`; returns what it was sent.
+    #[cfg(unix)]
+    fn refusing(mut discord: Connection, refuse_bare: bool) -> thread::JoinHandle<Vec<Value>> {
+        thread::spawn(move || {
+            let mut sent = Vec::new();
+            while let Ok((FRAME, set)) = discord.receive() {
+                let activity = set["args"]["activity"].clone();
+                let refuse = activity.get("assets").is_some() || refuse_bare;
+                let reply = if refuse {
+                    json!({"cmd": "SET_ACTIVITY", "evt": "ERROR", "nonce": set["nonce"],
+                        "data": {"code": 4000, "message": "Discord didn't take the image's address"}})
+                } else {
+                    json!({"cmd": "SET_ACTIVITY", "evt": null, "nonce": set["nonce"], "data": activity})
+                };
+                discord.send(FRAME, &reply).unwrap();
+                sent.push(activity);
+            }
+            sent
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_cover_is_left_out() {
+        let (mut drift, discord) = pair(Duration::from_secs(5));
+        let server = refusing(discord, false);
+        let reply = drift.show(activity("pRpeEdMmmQ0", "Song", "Artist", 0, 100, 0), "a").unwrap();
+        assert!(reply["evt"].is_null(), "{reply}");
+        drop(drift);
+        let sent = server.join().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].get("assets").is_none());
+        assert_eq!(sent[1]["details"], "Song");
+        assert_eq!(sent[1]["buttons"], sent[0]["buttons"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_activity_is_tried_once_more_at_most() {
+        let (mut drift, discord) = pair(Duration::from_secs(5));
+        let server = refusing(discord, true);
+        assert_eq!(drift.show(activity("x", "Song", "", 0, 0, 0), "a").unwrap()["evt"], "ERROR");
+        drop(drift);
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 }
