@@ -6,7 +6,8 @@ arch=('x86_64' 'aarch64')
 license=('MIT')
 # winit opens Wayland's and xkbcommon's libraries itself, and X11's under an X session.
 depends=('mpv' 'yt-dlp' 'openssl' 'fontconfig' 'wayland' 'libxkbcommon')
-optdepends=('libx11: X11 sessions' 'libxcursor: X11 sessions' 'libxi: X11 sessions' 'libxkbcommon-x11: X11 sessions')
+optdepends=('libx11: X11 sessions' 'libxcursor: X11 sessions' 'libxi: X11 sessions' 'libxkbcommon-x11: X11 sessions'
+            'python-secretstorage: YouTube sign-in (S) from Chromium-based browsers')
 makedepends=('rust')
 options=('!debug' '!lto')
 source=()
