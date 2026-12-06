@@ -193,13 +193,15 @@ component IconButton inherits Rectangle {
     in property <string> icon;
     in property <string> outline;
     in property <bool> primary;
+    // A toggle that is on: drawn in the accent.
+    in property <bool> active;
     in property <bool> enabled: true;
     in property <string> tip;
     in property <string> key;
     in property <int> tip-align;
     callback clicked;
 
-    property <color> ink: !root.enabled ? #ffffff4d : root.primary ? Theme.accent-foreground : Theme.text;
+    property <color> ink: !root.enabled ? #ffffff4d : root.primary ? Theme.accent-foreground : root.active ? Theme.accent : Theme.text;
 
     width: root.primary ? 56px : 36px;
     height: 36px;
@@ -210,6 +212,8 @@ component IconButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.tip;
     accessible-enabled: root.enabled;
+    accessible-checkable: root.active;
+    accessible-checked: root.active;
 
     if root.icon != "": Path {
         width: 16px;
@@ -442,6 +446,7 @@ export component MainWindow inherits Window {
     in property <int> volume;
     in property <bool> has-previous;
     in property <bool> normalize: true;
+    in property <bool> repeat;
     // "Opus 256 kbps", and the browser yt-dlp signs in to YouTube through ("Firefox").
     in property <string> quality;
     in property <string> browser;
@@ -488,6 +493,7 @@ export component MainWindow inherits Window {
     callback change-volume(int);
     callback set-volume(int);
     callback set-normalize(bool);
+    callback set-repeat(bool);
     callback next-browser;
     callback set-discord(bool);
     callback install-update;
@@ -643,6 +649,7 @@ export component MainWindow inherits Window {
             if key == "x" { root.dislike(); return accept; }
             if key == "m" { root.toggle-mute(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
+            if key == "r" { root.set-repeat(!root.repeat); return accept; }
             if key == "g" { root.open(root.showing-genres ? Section.up-next : Section.genres); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
             if key == "s" { root.next-browser(); return accept; }
@@ -849,6 +856,14 @@ export component MainWindow inherits Window {
                             clicked => { root.next(); }
                         }
                         Rectangle { width: 8px; }
+                        IconButton {
+                            // Two arrows round a loop, with a 1 in it.
+                            outline: "M 1.5 9 L 1.5 5 Q 1.5 2.5 4 2.5 L 14 2.5 M 12 0.75 L 14 2.5 L 12 4.25 M 14.5 7 L 14.5 11 Q 14.5 13.5 12 13.5 L 2 13.5 M 4 11.75 L 2 13.5 L 4 15.25 M 6.75 6.5 L 8.5 5.5 L 8.5 10.5";
+                            active: root.repeat;
+                            tip: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track");
+                            key: "R";
+                            clicked => { root.set-repeat(!root.repeat); }
+                        }
                         IconButton {
                             // A circle struck through.
                             outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z M 3.4 3.4 L 12.6 12.6";
@@ -1131,6 +1146,10 @@ export component MainWindow inherits Window {
                         Row {
                             Label { text: "M"; color: Theme.accent; font-weight: 600; }
                             Label { text: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute"); }
+                        }
+                        Row {
+                            Label { text: "R"; color: Theme.accent; font-weight: 600; }
+                            Label { text: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track"); }
                         }
                         Row {
                             Label { text: "L"; color: Theme.accent; font-weight: 600; }

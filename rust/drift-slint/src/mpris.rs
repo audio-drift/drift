@@ -175,6 +175,17 @@ impl Player {
         map
     }
 
+    /// "Track" while the track repeats; the radio never ends, so there is no "Playlist".
+    #[zbus(property)]
+    fn loop_status(&self) -> &str {
+        if self.view().repeat { "Track" } else { "None" }
+    }
+
+    #[zbus(property)]
+    fn set_loop_status(&self, status: &str) {
+        self.engine.send(Command::SetRepeat(status == "Track"));
+    }
+
     #[zbus(property)]
     fn volume(&self) -> f64 {
         self.view().volume as f64 / 100.0
@@ -283,6 +294,9 @@ fn announce(player: &InterfaceRef<Player>, view: &Snapshot, last: &mut i64) {
         }
         if view.changed(changed::VOLUME) {
             let _ = iface.volume_changed(emitter).await;
+        }
+        if view.changed(changed::REPEAT) {
+            let _ = iface.loop_status_changed(emitter).await;
         }
         // Clients extrapolate the position, and only need telling when it jumps, which is a seek.
         if view.changed(changed::POSITION) {

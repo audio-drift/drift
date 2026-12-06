@@ -490,6 +490,22 @@ fn volume_and_leveling_are_saved() {
     assert_eq!((later.volume, later.normalize), (100, false));
 }
 
+#[test]
+fn repeat_loops_the_file_in_mpv_and_is_saved() {
+    let settings = settings();
+    let mut backend = fresh(&settings);
+    assert!(!backend.view().repeat);
+    assert!(backend.io().commands.contains(&json!(["set_property", "loop-file", "no"])));
+    backend.command(Command::SetRepeat(true));
+    assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "loop-file", "inf"])));
+    assert!(backend.take_changes() & changed::REPEAT != 0);
+    let mut later = fresh(&settings);
+    assert!(later.view().repeat);
+    assert!(later.io().commands.contains(&json!(["set_property", "loop-file", "inf"])));
+    later.command(Command::SetRepeat(false));
+    assert!(!backend_view(&settings).repeat);
+}
+
 fn backend_view(settings: &settings::Shared) -> Snapshot {
     fresh(settings).view()
 }
@@ -553,7 +569,7 @@ fn covers_of_the_next_tracks_are_ready_before_a_skip() {
 fn browsers_take_turns_and_are_saved() {
     let settings = settings();
     let mut backend = fresh(&settings);
-    assert_eq!(backend.io().commands[2], json!(["set_property", "ytdl-raw-options", ""]));
+    assert!(backend.io().commands.contains(&json!(["set_property", "ytdl-raw-options", ""])));
     backend.command(Command::NextBrowser);
     assert!(backend.error().contains("No browser"));
     backend.io().browsers = vec!["firefox".into(), "chromium".into()];
