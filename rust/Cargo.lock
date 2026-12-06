@@ -1109,6 +1109,7 @@ dependencies = [
  "sha2",
  "sys-locale",
  "ureq",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 
