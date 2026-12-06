@@ -57,6 +57,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          # Its own key misses the workspace Cargo.toml, where the release profile is.
+          key: ${{ hashFiles('rust/Cargo.toml') }}
 
       # The C runtime linked in, so drift.exe runs without the Visual C++ redistributable.
       # With --target the flag leaves the build scripts and proc macros alone.
@@ -139,6 +141,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          # Its own key misses the workspace Cargo.toml, where the release profile is.
+          key: ${{ hashFiles('rust/Cargo.toml') }}
 
       - name: Build package
         run: |
@@ -171,6 +175,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          # Its own key misses the workspace Cargo.toml, where the release profile is.
+          key: ${{ hashFiles('rust/Cargo.toml') }}
 
       # One cargo for both targets, so their builds share the runner's cores and run side by side.
       - name: Build
