@@ -1,11 +1,15 @@
-// Drift's window, as src/Main.qml lays it out: the search row, the error and
-// update lines, the track playing with its cover, the progress bar and
-// buttons, then search results, moods and genres or what's up next in the
-// space below, and the shortcuts over everything. The Rust side copies the
-// engine's snapshot into the properties below and answers the callbacks;
-// what is only the window's (the tab, the pick, browsing) lives here.
+// Drift's window, after src/Main.qml but more compact: the search row, the
+// error and update lines, the track playing with its cover and, beside it,
+// the progress bar and buttons, then tabs for Up next, moods and genres and,
+// while there are search results, their songs and playlists; the shortcuts
+// over everything. The Rust side copies the engine's snapshot into the
+// properties below and answers the callbacks; what is only the window's (the
+// tab, the pick) lives here.
 
 import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
+
+// What the tabs under the player show.
+export enum Section { up-next, genres, results }
 
 export struct SongRow {
     title: string,
@@ -80,6 +84,8 @@ component Button inherits Rectangle {
     min-width: 64px;
     preferred-width: label.preferred-width + 32px;
     height: 36px;
+    accessible-role: button;
+    accessible-label: root.text;
     border-radius: min(Theme.radius, self.height / 2);
     background: !root.enabled ? (root.flat ? transparent : Theme.control.with-alpha(0.5))
         : root.filled ? (touch.pressed ? Theme.accent.darker(0.2) : touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
@@ -107,7 +113,7 @@ component Tab inherits Rectangle {
     in property <bool> current;
     callback clicked;
 
-    preferred-width: label.preferred-width + 32px;
+    preferred-width: label.preferred-width + 28px;
     height: 40px;
     background: touch.has-hover ? #ffffff0c : transparent;
 
@@ -115,6 +121,7 @@ component Tab inherits Rectangle {
         text: root.text;
         font-weight: 500;
         color: root.current ? Theme.accent : #ffffffb3;
+        overflow: elide;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -123,6 +130,32 @@ component Tab inherits Rectangle {
         y: root.height - self.height;
         height: 2px;
         background: Theme.accent;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A flat square button with a cross, to close the search's tabs.
+component CloseButton inherits Rectangle {
+    callback clicked;
+
+    width: 32px;
+    height: 32px;
+    border-radius: min(Theme.radius, self.height / 2);
+    background: touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff12 : transparent;
+    accessible-role: button;
+
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: "M 0 0 L 10 10 M 10 0 L 0 10";
+        stroke: touch.has-hover ? Theme.text : #ffffffb3;
+        stroke-width: 1.5px;
     }
 
     touch := TouchArea {
@@ -144,13 +177,13 @@ component SeekBar inherits Rectangle {
     property <float> dragged;
     property <float> fraction: root.maximum > 0 ? clamp(root.shown / root.maximum, 0, 1) : 0;
 
-    height: 32px;
+    height: 20px;
 
     Rectangle {
         y: (root.height - self.height) / 2;
         height: 4px;
         border-radius: 2px;
-        background: root.enabled ? Theme.accent.with-alpha(0.3) : #ffffff1f;
+        background: #ffffff1f;
     }
 
     Rectangle {
@@ -224,10 +257,10 @@ export component MainWindow inherits Window {
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
-    // Moods and genres take Up next's place, as search results do.
-    in-out property <bool> browsing;
+    // The tab under the player: Up next, moods and genres, or the search's results.
+    in-out property <Section> section;
     in-out property <bool> help;
-    // 0 songs, 1 playlists.
+    // The search's tab: 0 songs, 1 playlists.
     in-out property <int> tab;
     // The result the keyboard is on.
     in-out property <int> picked;
@@ -257,6 +290,9 @@ export component MainWindow inherits Window {
     pure callback latin(string) -> string;
 
     out property <bool> searching: root.results.length > 0 || root.playlists.length > 0;
+    property <bool> showing-results: root.searching && root.section == Section.results;
+    property <bool> showing-genres: root.section == Section.genres;
+    property <bool> showing-up-next: !root.showing-results && !root.showing-genres;
     property <bool> showing-playlists: root.tab == 1;
     // Single-key shortcuts step aside while typing or picking a result.
     property <bool> keys: !field.has-focus && !results-scope.has-focus;
@@ -269,28 +305,40 @@ export component MainWindow inherits Window {
 
     function do-submit() {
         if root.is-link(field.text) {
+            root.section = Section.up-next;
             content.focus();
         }
         root.tab = 0;
         root.submit(field.text);
     }
 
-    function browse(open: bool) {
-        root.browsing = open;
-        if open {
-            root.clear-results();
+    // Up next or moods and genres; the search's results stay in their tabs.
+    function open(section: Section) {
+        if section == Section.genres {
             root.load-genres();
         }
+        root.section = section;
         content.focus();
     }
 
+    function open-results(tab: int) {
+        root.tab = tab;
+        root.section = Section.results;
+    }
+
+    function close-results() {
+        root.clear-results();
+        root.open(Section.up-next);
+    }
+
+    // What was picked starts playing, and Up next shows what follows it.
     function play-result(index: int) {
         if root.showing-playlists {
             root.play-playlist(index);
         } else {
             root.play-similar(index);
         }
-        content.focus();
+        root.open(Section.up-next);
     }
 
     function pick(index: int) {
@@ -301,9 +349,12 @@ export component MainWindow inherits Window {
     // Called once the search's songs or playlists are in; the second mustn't move the pick.
     public function results-arrived() {
         if !root.searching {
+            if root.section == Section.results {
+                root.section = Section.up-next;
+            }
             return;
         }
-        root.browsing = false;
+        root.section = Section.results;
         if !root.showing-playlists && root.results.length == 0 {
             root.tab = 1;
         }
@@ -322,7 +373,7 @@ export component MainWindow inherits Window {
     preferred-width: 720px;
     preferred-height: 560px;
     min-width: 520px;
-    min-height: 500px;
+    min-height: 440px;
     background: Theme.background;
     default-font-size: 15px;
     forward-focus: content;
@@ -338,12 +389,14 @@ export component MainWindow inherits Window {
             if event.text == Key.Escape {
                 if root.help {
                     root.help = false;
-                } else if root.browsing {
-                    root.browsing = false;
-                } else if root.searching && !field.has-focus {
-                    root.clear-results();
+                    content.focus();
+                } else if field.has-focus {
+                    content.focus();
+                } else if root.searching {
+                    root.close-results();
+                } else {
+                    root.open(Section.up-next);
                 }
-                content.focus();
                 return accept;
             }
             if event.text == Key.DownArrow && field.has-focus && root.searching {
@@ -365,7 +418,7 @@ export component MainWindow inherits Window {
             if key == "p" { root.previous(); return accept; }
             if key == "x" { root.dislike(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
-            if key == "g" { root.browse(!root.browsing); return accept; }
+            if key == "g" { root.open(root.showing-genres ? Section.up-next : Section.genres); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
             if event.text == Key.LeftArrow { root.seek(-10); return accept; }
             if event.text == Key.RightArrow { root.seek(10); return accept; }
@@ -392,12 +445,14 @@ export component MainWindow inherits Window {
                     enabled: !root.is-blank(field.text);
                     clicked => { root.do-submit(); }
                 }
+                // The shortcuts, for the mouse too.
                 Button {
-                    // Always flat: a raised button is wider, and the field beside it would jump.
                     flat: true;
-                    highlighted: root.browsing;
-                    text: Tr.tr("Moods and genres");
-                    clicked => { root.browse(!root.browsing); }
+                    min-width: 36px;
+                    max-width: 36px;
+                    text: "?";
+                    accessible-label: Tr.tr("Show shortcuts");
+                    clicked => { root.help = true; }
                 }
             }
 
@@ -422,12 +477,13 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // The track: its cover, and beside it what it is, where it is and the controls.
             HorizontalLayout {
                 spacing: 20px;
 
                 Rectangle {
-                    width: 132px;
-                    height: 132px;
+                    width: 144px;
+                    height: 144px;
                     background: Theme.card;
                     clip: true;
                     if root.has-cover: Image {
@@ -444,75 +500,129 @@ export component MainWindow inherits Window {
                 }
 
                 VerticalLayout {
-                    alignment: center;
-                    spacing: 6px;
+                    spacing: 4px;
 
-                    if root.has-track: Label {
-                        text: root.from-playlist ? (root.genre != "" ? root.genre : Tr.tr("From your playlist")) : Tr.tr("Radio");
-                        color: Theme.accent;
-                        font-size: 13px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        if root.has-track: Label {
+                            text: root.from-playlist ? (root.genre != "" ? root.genre : Tr.tr("From your playlist")) : Tr.tr("Radio");
+                            color: Theme.accent;
+                            font-size: 13px;
+                            overflow: elide;
+                        }
+                        // Loading and the like, out of the way of the title.
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.status;
+                            horizontal-alignment: right;
+                            font-size: 13px;
+                            opacity: 0.5;
+                            overflow: elide;
+                        }
                     }
                     Label {
                         text: root.track-title != "" ? root.track-title : Tr.tr("Paste a playlist link or search for a song");
-                        font-size: 22px;
+                        font-size: 20px;
                         font-weight: 600;
-                        wrap: word-wrap;
                         overflow: elide;
-                        // Two lines at most.
-                        max-height: 62px;
+                        // One line for a track (the window's title has all of it), two for the hint.
+                        wrap: root.has-track ? no-wrap : word-wrap;
+                        max-height: root.has-track ? 28px : 54px;
                     }
                     if root.artist != "": Label {
                         text: root.artist;
                         opacity: 0.7;
                         overflow: elide;
                     }
-                    if root.status != "": Label {
-                        text: root.status;
-                        opacity: 0.5;
-                        overflow: elide;
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Clock {
+                            text: root.clock(seek-bar.shown);
+                        }
+                        seek-bar := SeekBar {
+                            horizontal-stretch: 1;
+                            value: root.position;
+                            maximum: max(1, root.duration);
+                            enabled: root.duration > 0;
+                            seek(seconds) => { root.seek-to(seconds); }
+                        }
+                        Clock {
+                            text: root.clock(root.duration);
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Button {
+                            width: 112px;
+                            primary: true;
+                            enabled: root.has-track;
+                            text: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                            clicked => { root.toggle-pause(); }
+                        }
+                        Button {
+                            enabled: root.has-track;
+                            text: Tr.tr("Next");
+                            clicked => { root.next(); }
+                        }
+                        Label {
+                            horizontal-stretch: 1;
+                            text: Tr.arg("Volume %1%", root.volume);
+                            horizontal-alignment: right;
+                            opacity: 0.6;
+                            overflow: elide;
+                        }
                     }
                 }
             }
 
-            HorizontalLayout {
-                spacing: 12px;
-                Clock {
-                    text: root.clock(seek-bar.shown);
+            // Up next, moods and genres, and while there are search results, their two tabs.
+            VerticalLayout {
+                HorizontalLayout {
+                    Tab {
+                        text: Tr.tr("Up next");
+                        current: root.showing-up-next;
+                        clicked => { root.open(Section.up-next); }
+                    }
+                    Tab {
+                        text: Tr.tr("Moods and genres");
+                        current: root.showing-genres;
+                        clicked => { root.open(Section.genres); }
+                    }
+                    if root.searching: Rectangle {
+                        width: 17px;
+                        Rectangle {
+                            width: 1px;
+                            height: 18px;
+                            background: #ffffff24;
+                        }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Songs");
+                        current: root.showing-results && !root.showing-playlists;
+                        clicked => { root.open-results(0); }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Playlists");
+                        current: root.showing-results && root.showing-playlists;
+                        clicked => { root.open-results(1); }
+                    }
+                    if root.searching: VerticalLayout {
+                        alignment: center;
+                        CloseButton {
+                            accessible-label: Tr.tr("Close search results");
+                            clicked => { root.close-results(); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                seek-bar := SeekBar {
-                    horizontal-stretch: 1;
-                    value: root.position;
-                    maximum: max(1, root.duration);
-                    enabled: root.duration > 0;
-                    seek(seconds) => { root.seek-to(seconds); }
-                }
-                Clock {
-                    text: root.clock(root.duration);
-                    horizontal-alignment: right;
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 12px;
-                Button {
-                    width: 120px;
-                    primary: true;
-                    text: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
-                    clicked => { root.toggle-pause(); }
-                }
-                Button {
-                    enabled: root.has-track;
-                    text: Tr.tr("Next");
-                    clicked => { root.next(); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Label {
-                    text: Tr.arg("Volume %1%", root.volume);
-                    opacity: 0.6;
-                }
-                Label {
-                    text: Tr.tr("? for shortcuts");
-                    opacity: 0.4;
+                Rectangle {
+                    height: 1px;
+                    background: #ffffff14;
                 }
             }
 
@@ -521,22 +631,21 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
 
                 VerticalLayout {
-                    visible: root.searching;
-                    spacing: 16px;
+                    visible: root.showing-results;
+                    spacing: 8px;
 
                     HorizontalLayout {
                         spacing: 12px;
-                        Tab {
-                            text: Tr.tr("Songs");
-                            current: !root.showing-playlists;
-                            clicked => { root.tab = 0; }
+                        min-height: 36px;
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.showing-playlists
+                                ? Tr.tr("Pick a playlist: its songs take turns, each followed by a couple like it")
+                                : Tr.tr("Pick a song to play endless radio like it");
+                            font-size: 13px;
+                            opacity: 0.6;
+                            overflow: elide;
                         }
-                        Tab {
-                            text: Tr.tr("Playlists");
-                            current: root.showing-playlists;
-                            clicked => { root.tab = 1; }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
                         // The three playlists that match best, together, as one of the moods and genres.
                         if root.showing-playlists: Button {
                             flat: true;
@@ -544,18 +653,9 @@ export component MainWindow inherits Window {
                             text: Tr.tr("Radio from all of them");
                             clicked => {
                                 root.play-query(root.query);
-                                content.focus();
+                                root.open(Section.up-next);
                             }
                         }
-                    }
-
-                    Label {
-                        text: root.showing-playlists
-                            ? Tr.tr("Pick a playlist: its songs take turns, each followed by a couple like it")
-                            : Tr.tr("Pick a song to play endless radio like it");
-                        font-size: 13px;
-                        opacity: 0.6;
-                        overflow: elide;
                     }
 
                     results-scope := FocusScope {
@@ -590,6 +690,7 @@ export component MainWindow inherits Window {
                                 background: results-scope.has-focus && index == root.picked ? Theme.card
                                     : touch.has-hover ? #ffffff0a : transparent;
                                 touch := TouchArea {
+                                    mouse-cursor: pointer;
                                     clicked => { root.play-result(index); }
                                 }
                                 HorizontalLayout {
@@ -612,7 +713,7 @@ export component MainWindow inherits Window {
                 }
 
                 ScrollView {
-                    visible: root.browsing && !root.searching;
+                    visible: root.showing-genres;
                     content-width: self.visible-width;
                     content-height: genre-list.preferred-height;
 
@@ -641,7 +742,7 @@ export component MainWindow inherits Window {
                                     highlighted: genre.title == root.genre;
                                     clicked => {
                                         root.play-genre(genre.index);
-                                        root.browse(false);
+                                        root.open(Section.up-next);
                                     }
                                 }
                             }
@@ -656,42 +757,31 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
-                    visible: !root.searching && !root.browsing;
-                    spacing: 16px;
-
-                    if root.upcoming.length > 0: Label {
-                        text: Tr.tr("Up next");
-                        font-size: 13px;
-                        opacity: 0.6;
-                    }
-
-                    ListView {
-                        vertical-stretch: 1;
-                        for row[index] in root.upcoming: Rectangle {
-                            height: 36px;
-                            background: up-touch.has-hover ? #ffffff0a : transparent;
-                            up-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.play-queued(index); }
+                ListView {
+                    visible: root.showing-up-next;
+                    for row[index] in root.upcoming: Rectangle {
+                        height: 36px;
+                        background: up-touch.has-hover ? #ffffff0a : transparent;
+                        up-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.play-queued(index); }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Label {
+                                horizontal-stretch: 1;
+                                text: row.title + "  ·  " + row.artist;
+                                overflow: elide;
+                                opacity: 0.85;
                             }
-                            HorizontalLayout {
-                                spacing: 12px;
-                                Label {
-                                    horizontal-stretch: 1;
-                                    text: row.title + "  ·  " + row.artist;
-                                    overflow: elide;
-                                    opacity: 0.85;
-                                }
-                                if row.from-playlist: Label {
-                                    text: root.genre != "" ? root.genre : Tr.tr("playlist");
-                                    color: Theme.accent;
-                                    font-size: 12px;
-                                }
-                                Label {
-                                    text: row.length;
-                                    opacity: 0.5;
-                                }
+                            if row.from-playlist: Label {
+                                text: root.genre != "" ? root.genre : Tr.tr("playlist");
+                                color: Theme.accent;
+                                font-size: 12px;
+                            }
+                            Label {
+                                text: row.length;
+                                opacity: 0.5;
                             }
                         }
                     }
