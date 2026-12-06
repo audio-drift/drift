@@ -172,7 +172,7 @@ jobs:
         with:
           workspaces: rust
 
-      # One cargo for both, so the two final links (single-threaded with fat LTO) run side by side.
+      # One cargo for both targets, so their builds share the runner's cores and run side by side.
       - name: Build
         run: cargo build --release --locked -p drift-slint --target aarch64-apple-darwin --target x86_64-apple-darwin --manifest-path rust/Cargo.toml
 
