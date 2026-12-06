@@ -1,10 +1,10 @@
-//! Compiles `ui/main.slint` to Rust (`fluent-dark` styles the search field and
+//! Compiles `ui/main.slint` to Rust (`fluent` styles the search field and
 //! the lists) and, building on Windows for Windows, puts Drift's icon in the
 //! executable as resource 1, which the window and the tray load, with its name
 //! and version.
 
 fn main() {
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
     slint_build::compile_with_config("ui/main.slint", config).expect("ui/main.slint compiles");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && cfg!(windows) {

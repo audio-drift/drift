@@ -41,8 +41,47 @@ reads the playlist, so the whole thing stays around 200 MB.
 | D | Show the track in Discord, on by default |
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | B | Report a bug |
+| T | Appearance: themes and the background |
 | ? | Show shortcuts |
 | Q | Quit |
+
+## Themes and background
+
+T (or the half-filled circle beside ?) opens Appearance. Drift comes with
+eight themes: its own dark one, Light, OLED, Nord, Catppuccin Mocha, Gruvbox,
+Tokyo Night and Rosé Pine. Under them, the window's background: the theme's
+own, none, the cover of the track playing, or a picture from disk (Picture…,
+or drop one onto the window on Windows and macOS), with sliders for its blur
+and for how much the background colour dims it.
+
+A theme is a CSS file. "Open the themes folder" opens `~/.config/drift/themes`
+(`%APPDATA%\drift\themes` on Windows, `~/Library/Application Support/drift/themes`
+on macOS) with an example in it; each `.css` there is a theme, named by its
+first comment, and one named like a built-in (`nord.css`) replaces it. Drift
+reads the custom properties and `color-scheme`; what a theme leaves out comes
+from the dark theme, or the light one with `color-scheme: light`:
+
+```css
+/* Sunset */
+:root {
+  color-scheme: dark;
+  --background: #101418;
+  --surface: rgba(20, 10, 30, 0.6);   /* the cover's place, panels, the pick in a list */
+  --control: #26303a;                 /* buttons */
+  --control-hover: #313d49;
+  --text: #e8eef4;
+  --accent: #ff8a3d;                  /* auto: Omarchy's on Linux, the system's on Windows and macOS */
+  --accent-text: auto;                /* text on the accent: black or white, whichever reads */
+  --error: #ff6b6b;
+  --radius: 12px;                     /* auto: Hyprland's rounding */
+  --background-image: url("~/Pictures/sea.jpg");   /* none, cover, or url(); relative to the theme */
+  --background-blur: 24px;
+  --background-dim: 60%;
+}
+```
+
+On Linux a theme changes in the window as soon as its file is saved; on Windows
+and macOS when Appearance opens, or with Reload.
 
 ## In the background
 

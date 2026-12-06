@@ -6,7 +6,7 @@
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
 
-import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // What the tabs under the player show.
 export enum Section { up-next, genres, results }
@@ -30,22 +30,46 @@ export struct GenreButton {
     index: int,
 }
 
+// A theme on Appearance's list, with the colours its swatch is drawn in.
+export struct ThemeCard {
+    id: string,
+    name: string,
+    background: color,
+    surface: color,
+    accent: color,
+    text: color,
+}
+
 export struct GenreSection {
     title: string,
     genres: [GenreButton],
 }
 
-// Omarchy's accent and Hyprland's rounding, as theme.cpp reads them.
+// The theme's colours (drift-radio's themes.rs), with the system's accent and
+// rounding where it says auto, and the background picture.
 export global Theme {
     in property <color> accent: #ffd60a;
     in property <color> accent-foreground: black;
     in property <length> radius: 0px;
-    out property <color> background: #0e0e10;
-    out property <color> card: #1c1c20;
-    out property <color> control: #2c2c31;
-    out property <color> control-hover: #38383e;
-    out property <color> text: #ffffff;
-    out property <color> error: #ff6b6b;
+    // A light theme: the search field and the lists are drawn light too.
+    in property <bool> light;
+    in property <color> background: #0e0e10;
+    in property <color> card: #1c1c20;
+    in property <color> control: #2c2c31;
+    in property <color> control-hover: #38383e;
+    in property <color> text: #ffffff;
+    in property <color> error: #ff6b6b;
+    // The picture under the window's controls, and how much of the background colour lies over it.
+    in property <image> backdrop;
+    in property <bool> has-backdrop;
+    in-out property <float> backdrop-dim: 0.6;
+    // Shades of the text colour, so a light theme gets dark ones.
+    out property <color> hover-soft: self.text.with-alpha(0.04);
+    out property <color> hover: self.text.with-alpha(0.07);
+    out property <color> pressed: self.text.with-alpha(0.14);
+    out property <color> track: self.text.with-alpha(0.12);
+    out property <color> line: self.text.with-alpha(0.08);
+    out property <color> disabled: self.text.with-alpha(0.3);
 }
 
 // The JSON catalogs of drift-radio/i18n, through the Rust side. `revision` changes
@@ -89,13 +113,13 @@ component Button inherits Rectangle {
     border-radius: min(Theme.radius, self.height / 2);
     background: !root.enabled ? (root.flat ? transparent : Theme.control.with-alpha(0.5))
         : root.filled ? (touch.pressed ? Theme.accent.darker(0.2) : touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
-        : root.flat ? (touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff12 : transparent)
+        : root.flat ? (touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent)
         : (touch.pressed ? Theme.control-hover.brighter(0.2) : touch.has-hover ? Theme.control-hover : Theme.control);
 
     label := Text {
         text: root.text;
         font-weight: 500;
-        color: !root.enabled ? #ffffff4d : root.filled ? Theme.accent-foreground
+        color: !root.enabled ? Theme.disabled : root.filled ? Theme.accent-foreground
             : root.flat && root.highlighted ? Theme.accent : Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -115,12 +139,12 @@ component Tab inherits Rectangle {
 
     preferred-width: label.preferred-width + 28px;
     height: 40px;
-    background: touch.has-hover ? #ffffff0c : transparent;
+    background: touch.has-hover ? Theme.hover-soft : transparent;
 
     label := Text {
         text: root.text;
         font-weight: 500;
-        color: root.current ? Theme.accent : #ffffffb3;
+        color: root.current ? Theme.accent : Theme.text.with-alpha(0.7);
         overflow: elide;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -155,7 +179,7 @@ component Tip inherits Rectangle {
     height: tip-row.preferred-height;
     visible: root.shown && root.hovering && root.text != "";
     border-radius: min(Theme.radius, 6px);
-    background: #2c2c31f2;
+    background: Theme.control.with-alpha(0.95);
 
     changed hovering => {
         if !root.hovering {
@@ -201,14 +225,14 @@ component IconButton inherits Rectangle {
     in property <int> tip-align;
     callback clicked;
 
-    property <color> ink: !root.enabled ? #ffffff4d : root.primary ? Theme.accent-foreground : root.active ? Theme.accent : Theme.text;
+    property <color> ink: !root.enabled ? Theme.disabled : root.primary ? Theme.accent-foreground : root.active ? Theme.accent : Theme.text;
 
     width: root.primary ? 56px : 36px;
     height: 36px;
     border-radius: min(Theme.radius, self.height / 2);
     background: !root.enabled ? (root.primary ? Theme.control.with-alpha(0.5) : transparent)
         : root.primary ? (touch.pressed ? Theme.accent.darker(0.2) : touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
-        : (touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff12 : transparent);
+        : (touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent);
     accessible-role: button;
     accessible-label: root.tip;
     accessible-enabled: root.enabled;
@@ -297,7 +321,7 @@ component VolumeControl inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: 4px;
                 border-radius: 2px;
-                background: #ffffff1f;
+                background: Theme.track;
             }
             Rectangle {
                 x: 0;
@@ -349,7 +373,7 @@ component CloseButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: min(Theme.radius, self.height / 2);
-    background: touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff12 : transparent;
+    background: touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
     accessible-role: button;
 
     Path {
@@ -358,7 +382,7 @@ component CloseButton inherits Rectangle {
         viewbox-width: 10;
         viewbox-height: 10;
         commands: "M 0 0 L 10 10 M 10 0 L 0 10";
-        stroke: touch.has-hover ? Theme.text : #ffffffb3;
+        stroke: touch.has-hover ? Theme.text : Theme.text.with-alpha(0.7);
         stroke-width: 1.5px;
     }
 
@@ -387,7 +411,7 @@ component SeekBar inherits Rectangle {
         y: (root.height - self.height) / 2;
         height: 4px;
         border-radius: 2px;
-        background: #ffffff1f;
+        background: Theme.track;
     }
 
     Rectangle {
@@ -396,7 +420,7 @@ component SeekBar inherits Rectangle {
         width: root.width * root.fraction;
         height: 4px;
         border-radius: 2px;
-        background: root.enabled ? Theme.accent : #ffffff1f;
+        background: root.enabled ? Theme.accent : Theme.track;
     }
 
     if root.enabled: Rectangle {
@@ -421,6 +445,143 @@ component SeekBar inherits Rectangle {
             root.dragged = clamp(self.mouse-x / root.width, 0, 1) * root.maximum;
             if event.kind == PointerEventKind.up {
                 root.seek(root.dragged);
+            }
+        }
+    }
+}
+
+// A theme to pick, drawn in its own colours.
+component ThemeSwatch inherits Rectangle {
+    in property <ThemeCard> theme;
+    in property <bool> current;
+    callback clicked;
+
+    width: 132px;
+    height: 76px;
+    border-radius: min(Theme.radius, 8px);
+    background: root.theme.background;
+    border-width: root.current ? 2px : 1px;
+    border-color: root.current ? Theme.accent : touch.has-hover ? Theme.text.with-alpha(0.4) : Theme.track;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.theme.name;
+    accessible-checkable: true;
+    accessible-checked: root.current;
+
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 34px;
+        height: 34px;
+        border-radius: min(Theme.radius, 4px);
+        background: root.theme.surface;
+    }
+    Rectangle {
+        x: 54px;
+        y: 14px;
+        width: 64px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.theme.text.with-alpha(0.85);
+    }
+    Rectangle {
+        x: 54px;
+        y: 26px;
+        width: 40px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.theme.text.with-alpha(0.35);
+    }
+    Rectangle {
+        x: 54px;
+        y: 38px;
+        width: 52px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.theme.accent;
+    }
+    Text {
+        x: 10px;
+        y: root.height - self.height - 8px;
+        width: root.width - 20px;
+        text: root.theme.name;
+        color: root.theme.text;
+        font-size: 12px;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A bar from 0 to `maximum`: `moved-to` hears each step of a drag, `released` where it ends.
+component Slider inherits Rectangle {
+    in property <int> value;
+    in property <int> maximum: 100;
+    in property <string> label;
+    callback moved-to(int);
+    callback released(int);
+
+    property <int> dragged;
+    out property <int> shown: touch.pressed ? root.dragged : root.value;
+    property <float> fraction: clamp(root.shown / max(1, root.maximum), 0, 1);
+
+    height: 24px;
+    min-width: 120px;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.shown;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+
+    pure function at(x: length) -> int {
+        round(clamp(x / root.width, 0, 1) * root.maximum)
+    }
+
+    Rectangle {
+        y: (root.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+    Rectangle {
+        x: 0;
+        y: (root.height - self.height) / 2;
+        width: root.width * root.fraction;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: root.width * root.fraction - self.width / 2;
+        y: (root.height - self.height) / 2;
+        width: touch.pressed ? 18px : 14px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.accent;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button != PointerEventButton.left {
+                return;
+            }
+            root.dragged = root.at(self.mouse-x);
+            if event.kind == PointerEventKind.down {
+                root.moved-to(root.dragged);
+            }
+            if event.kind == PointerEventKind.up {
+                root.released(root.dragged);
+            }
+        }
+        moved => {
+            if self.pressed && root.at(self.mouse-x) != root.dragged {
+                root.dragged = root.at(self.mouse-x);
+                root.moved-to(root.dragged);
             }
         }
     }
@@ -465,12 +626,27 @@ export component MainWindow inherits Window {
     in property <bool> windows;
     // The last run ended in a crash that hasn't been reported or dismissed.
     in property <bool> crashed;
+    // Appearance: the themes, the one in use, and the background.
+    in property <[ThemeCard]> themes;
+    in property <string> current-theme;
+    // "theme" (the theme's own), "none", "cover" or "image".
+    in property <string> background-mode: "theme";
+    // The picture's file name, for "image".
+    in property <string> background-file;
+    // Pictures can be dropped onto the window: winit has no drops on Wayland, so not on Linux.
+    in property <bool> drops;
+    // Why the picture couldn't be shown.
+    in property <string> background-error;
+    in property <int> background-blur: 24;
+    in property <int> background-dim: 60;
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
     // The tab under the player: Up next, moods and genres, or the search's results.
     in-out property <Section> section;
     in-out property <bool> help;
+    // The Appearance panel: themes and the background.
+    in-out property <bool> appearance;
     // The search's tab: 0 songs, 1 playlists.
     in-out property <int> tab;
     // The result the keyboard is on.
@@ -500,6 +676,15 @@ export component MainWindow inherits Window {
     // An issue on GitHub, filled in, in the browser.
     callback report-bug;
     callback dismiss-crash;
+    callback pick-theme(string);
+    callback set-background(string);
+    // A picture from disk, through the system's file dialog.
+    callback choose-image;
+    callback set-blur(int);
+    callback set-dim(int);
+    callback open-themes-folder;
+    // Reads the themes folder again.
+    callback reload-themes;
     callback quit;
     pure callback is-link(string) -> bool;
     pure callback is-blank(string) -> bool;
@@ -529,6 +714,24 @@ export component MainWindow inherits Window {
         } else {
             root.set-volume(max(root.unmuted-volume, 5));
         }
+    }
+
+    function toggle-appearance() {
+        if !root.appearance {
+            root.reload-themes();
+        }
+        root.help = false;
+        root.appearance = !root.appearance;
+        content.focus();
+    }
+
+    // The search field and the lists follow the theme's light or dark.
+    property <bool> light-theme: Theme.light;
+    changed light-theme => {
+        Palette.color-scheme = root.light-theme ? ColorScheme.light : ColorScheme.dark;
+    }
+    init => {
+        Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark;
     }
 
     function do-submit() {
@@ -606,6 +809,19 @@ export component MainWindow inherits Window {
     default-font-size: 15px;
     forward-focus: content;
 
+    // The background picture, under the controls, with the background colour over it so they read.
+    if Theme.has-backdrop: Image {
+        width: 100%;
+        height: 100%;
+        source: Theme.backdrop;
+        image-fit: ImageFit.cover;
+    }
+    if Theme.has-backdrop: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.background.with-alpha(Theme.backdrop-dim);
+    }
+
     content := FocusScope {
         // Ctrl+L, Esc and Down in the search field come first, whoever has the keyboard.
         capture-key-pressed(event) => {
@@ -615,8 +831,9 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.text == Key.Escape {
-                if root.help {
+                if root.help || root.appearance {
                     root.help = false;
+                    root.appearance = false;
                     content.focus();
                 } else if field.has-focus {
                     content.focus();
@@ -654,6 +871,7 @@ export component MainWindow inherits Window {
             if key == "d" { root.set-discord(!root.discord); return accept; }
             if key == "s" { root.next-browser(); return accept; }
             if key == "b" { root.report-bug(); return accept; }
+            if key == "t" { root.toggle-appearance(); return accept; }
             if event.text == Key.LeftArrow { root.seek(-10); return accept; }
             if event.text == Key.RightArrow { root.seek(10); return accept; }
             if event.text == Key.UpArrow { root.change-volume(5); return accept; }
@@ -678,6 +896,16 @@ export component MainWindow inherits Window {
                     text: root.is-link(field.text) ? Tr.tr("Start radio") : Tr.tr("Search");
                     enabled: !root.is-blank(field.text);
                     clicked => { root.do-submit(); }
+                }
+                IconButton {
+                    // A circle, half filled.
+                    icon: "M 8 1.5 A 6.5 6.5 0 0 0 8 14.5 Z";
+                    outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z";
+                    active: root.appearance;
+                    tip: Tr.tr("Appearance");
+                    key: "T";
+                    tip-align: 1;
+                    clicked => { root.toggle-appearance(); }
                 }
                 // The shortcuts, for the mouse too.
                 Button {
@@ -903,7 +1131,7 @@ export component MainWindow inherits Window {
                         Rectangle {
                             width: 1px;
                             height: 18px;
-                            background: #ffffff24;
+                            background: Theme.pressed;
                         }
                     }
                     if root.searching: Tab {
@@ -927,7 +1155,7 @@ export component MainWindow inherits Window {
                 }
                 Rectangle {
                     height: 1px;
-                    background: #ffffff14;
+                    background: Theme.line;
                 }
             }
 
@@ -993,7 +1221,7 @@ export component MainWindow inherits Window {
                                 height: 40px;
                                 border-radius: min(4px, Theme.radius);
                                 background: results-scope.has-focus && index == root.picked ? Theme.card
-                                    : touch.has-hover ? #ffffff0a : transparent;
+                                    : touch.has-hover ? Theme.hover-soft : transparent;
                                 touch := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.play-result(index); }
@@ -1066,7 +1294,7 @@ export component MainWindow inherits Window {
                     visible: root.showing-up-next;
                     for row[index] in root.upcoming: Rectangle {
                         height: 36px;
-                        background: up-touch.has-hover ? #ffffff0a : transparent;
+                        background: up-touch.has-hover ? Theme.hover-soft : transparent;
                         up-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.play-queued(index); }
@@ -1095,7 +1323,7 @@ export component MainWindow inherits Window {
         }
 
         if root.help: Rectangle {
-            background: #0e0e10d9;
+            background: Theme.background.with-alpha(0.85);
 
             TouchArea {
                 clicked => { root.help = false; }
@@ -1190,6 +1418,10 @@ export component MainWindow inherits Window {
                             }
                         }
                         Row {
+                            Label { text: "T"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Appearance: themes and the background"); }
+                        }
+                        Row {
                             Label { text: "?"; color: Theme.accent; font-weight: 600; }
                             Label { text: Tr.tr("Show shortcuts"); }
                         }
@@ -1209,6 +1441,175 @@ export component MainWindow inherits Window {
                         if root.windows: Row {
                             Label { text: "Alt+V  Alt+B"; color: Theme.accent; font-weight: 600; }
                             Label { text: Tr.tr("Volume down or up, from anywhere"); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.appearance: Rectangle {
+            background: Theme.background.with-alpha(0.85);
+
+            TouchArea {
+                clicked => {
+                    root.appearance = false;
+                    content.focus();
+                }
+            }
+
+            appearance-card := Rectangle {
+                width: min(620px, root.width - 32px);
+                height: min(appearance-layout.preferred-height + 48px, root.height - 32px);
+                border-radius: Theme.radius;
+                background: Theme.card;
+                clip: true;
+
+                // Clicks on the panel stay on it.
+                TouchArea { }
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+                    content-height: appearance-layout.preferred-height + 48px;
+
+                    appearance-layout := VerticalLayout {
+                        x: 24px;
+                        y: 24px;
+                        width: appearance-card.width - 48px;
+                        height: self.preferred-height;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            Label {
+                                horizontal-stretch: 1;
+                                text: Tr.tr("Appearance");
+                                font-size: 18px;
+                                font-weight: 600;
+                            }
+                            CloseButton {
+                                accessible-label: Tr.tr("Close");
+                                clicked => {
+                                    root.appearance = false;
+                                    content.focus();
+                                }
+                            }
+                        }
+
+                        Label {
+                            text: Tr.tr("Theme");
+                            font-size: 13px;
+                            opacity: 0.6;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            for theme in root.themes: ThemeSwatch {
+                                theme: theme;
+                                current: theme.id == root.current-theme;
+                                clicked => { root.pick-theme(theme.id); }
+                            }
+                        }
+                        Label {
+                            text: Tr.tr("A theme is a CSS file. Copy one into the themes folder, change its colours, and it shows up here.");
+                            wrap: word-wrap;
+                            font-size: 13px;
+                            opacity: 0.6;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Button {
+                                text: Tr.tr("Open the themes folder");
+                                clicked => { root.open-themes-folder(); }
+                            }
+                            Button {
+                                flat: true;
+                                text: Tr.tr("Reload");
+                                clicked => { root.reload-themes(); }
+                            }
+                        }
+
+                        Rectangle { height: 6px; }
+                        Label {
+                            text: Tr.tr("Background");
+                            font-size: 13px;
+                            opacity: 0.6;
+                        }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            Button {
+                                text: Tr.tr("The theme's");
+                                highlighted: root.background-mode == "theme";
+                                clicked => { root.set-background("theme"); }
+                            }
+                            Button {
+                                text: Tr.tr("None");
+                                highlighted: root.background-mode == "none";
+                                clicked => { root.set-background("none"); }
+                            }
+                            Button {
+                                text: Tr.tr("Track cover");
+                                highlighted: root.background-mode == "cover";
+                                clicked => { root.set-background("cover"); }
+                            }
+                            Button {
+                                text: Tr.tr("Picture…");
+                                highlighted: root.background-mode == "image";
+                                clicked => { root.choose-image(); }
+                            }
+                        }
+                        if root.background-error != "": Label {
+                            text: root.background-error;
+                            color: Theme.error;
+                            wrap: word-wrap;
+                            font-size: 13px;
+                        }
+                        if root.background-mode == "image" && root.background-file != "": Label {
+                            text: root.background-file;
+                            overflow: elide;
+                            font-size: 13px;
+                            opacity: 0.6;
+                        }
+                        if root.drops: Label {
+                            text: Tr.tr("A picture can also be dropped onto the window.");
+                            wrap: word-wrap;
+                            font-size: 13px;
+                            opacity: 0.6;
+                        }
+                        GridLayout {
+                            spacing-horizontal: 16px;
+                            spacing-vertical: 6px;
+                            Row {
+                                Label { text: Tr.tr("Blur"); min-width: 96px; }
+                                blur-slider := Slider {
+                                    horizontal-stretch: 1;
+                                    label: Tr.tr("Blur");
+                                    value: root.background-blur;
+                                    maximum: 64;
+                                    released(value) => { root.set-blur(value); }
+                                }
+                                Label {
+                                    text: blur-slider.shown + " px";
+                                    min-width: 48px;
+                                    horizontal-alignment: right;
+                                    opacity: 0.6;
+                                }
+                            }
+                            Row {
+                                Label { text: Tr.tr("Dimming"); }
+                                dim-slider := Slider {
+                                    horizontal-stretch: 1;
+                                    label: Tr.tr("Dimming");
+                                    value: root.background-dim;
+                                    maximum: 95;
+                                    moved-to(value) => { Theme.backdrop-dim = value / 100; }
+                                    released(value) => { root.set-dim(value); }
+                                }
+                                Label {
+                                    text: dim-slider.shown + "%";
+                                    horizontal-alignment: right;
+                                    opacity: 0.6;
+                                }
+                            }
                         }
                     }
                 }
