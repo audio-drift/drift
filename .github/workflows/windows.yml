@@ -9,7 +9,24 @@ on:
     # so without it every release compiles every crate again.
     branches: [master]
     tags: ['v*']
+    # Only what goes into the build. Tags are built whatever changed: GitHub doesn't
+    # apply path filters to them. src/ is the Qt app, apart from the catalogs drift-radio
+    # builds in; rust/drift-slint/build.rs takes the icon from pkgbuild/.
+    paths:
+      - rust/**
+      - src/i18n/**
+      - pkgbuild/**
+      - windows/**
+      - macos/**
+      - LICENSE
+      - README.md
+      - .github/workflows/windows.yml
   workflow_dispatch:
+
+# A newer push to the same branch makes the older run pointless; a release is never cut short.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -109,15 +126,27 @@ jobs:
   arch:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
+    env:
+      # Out of builder's home so rust-cache, which runs as root, finds the registry.
+      CARGO_HOME: /github/home/cargo
     steps:
       - uses: actions/checkout@v4
 
+      # Before rust-cache: its key is the rustc that pacman installs.
+      - name: Packages
+        run: pacman -Syu --noconfirm --needed rust openssl fontconfig
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
       - name: Build package
         run: |
-          pacman -Syu --noconfirm --needed rust openssl fontconfig
           useradd -m builder
-          chown -R builder .
+          mkdir -p "$CARGO_HOME"
+          chown -R builder . "$CARGO_HOME"
           # makepkg refuses to run as root; runtime depends (mpv, yt-dlp) aren't needed to build.
+          # su keeps CARGO_HOME, and makepkg passes it on to cargo.
           su builder -c 'cd pkgbuild && makepkg -f --nodeps --noconfirm'
 
       - uses: actions/upload-artifact@v4
@@ -143,11 +172,9 @@ jobs:
         with:
           workspaces: rust
 
+      # One cargo for both, so the two final links (single-threaded with fat LTO) run side by side.
       - name: Build
-        run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p drift-slint --target "$target" --manifest-path rust/Cargo.toml
-          done
+        run: cargo build --release --locked -p drift-slint --target aarch64-apple-darwin --target x86_64-apple-darwin --manifest-path rust/Cargo.toml
 
       - name: Bundle
         run: |
