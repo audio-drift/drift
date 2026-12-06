@@ -2,7 +2,9 @@
 
 All of Drift, `Main.qml` and what `main.cpp` sets up around it, in Rust:
 the window in Slint's own markup (`ui/main.slint`), the rest in
-`../drift-radio`. It is not shipped yet; the Qt app is still the release.
+`../drift-radio`. This is what the releases ship, as `drift` (`drift.exe`,
+`Drift.app`), in place of the Qt app it was ported from; its first run takes
+over the Qt app's settings, and a Qt Drift updates itself to it.
 
 - **The radio** (`drift-radio/src/engine.rs`): a port of `backend.cpp` on a
   thread of its own: playlists through yt-dlp, mixes, search with its
@@ -23,7 +25,7 @@ the window in Slint's own markup (`ui/main.slint`), the rest in
   launch, the tray or MPRIS's Raise. On macOS it is minimized instead, since
   winit gives no Dock click to bring a closed one back.
 - **Around it**: one instance at a time and `drift://play/<id>` links
-  (`instance.rs`; its own socket name while the Qt app exists), Discord Rich
+  (`instance.rs`; on macOS `links.rs`, as Apple events), Discord Rich
   Presence and the updater (`drift-radio`), MPRIS on Linux (`mpris.rs`,
   zbus), on Windows the tray, SMTC, the global hotkeys, the installer's
   mutex and the `drift://` scheme (`tray.rs`, `smtc.rs`), on macOS Now
@@ -45,13 +47,10 @@ cargo run --release -p drift-slint -- --play <file or URL>  # one thing in mpv, 
 ## Not yet
 
 - Right-to-left languages aren't mirrored (QML's `LayoutMirroring`).
-- macOS: `drift://` links opened from a browser don't reach it (winit
-  doesn't hand Slint the open-URL event), and the build isn't bundled into
-  `Drift.app`.
-- Checked here on Linux only (Xvfb, a D-Bus session for MPRIS). The Windows
-  and macOS code is built and linted for those targets but hasn't been run
-  on them; the `rust-app` job of the Release workflow builds the Windows one.
-- The release, installer and updater assets are still the Qt app's.
+- Run here on Linux only (Xvfb, a D-Bus session for MPRIS). On Windows and
+  macOS the Release workflow builds it, bundles it and starts it for five
+  seconds; the tray, SMTC, the hotkeys, Now Playing and links there have
+  been built and linted, not used.
 
 ## Measured on Linux
 

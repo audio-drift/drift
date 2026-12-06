@@ -5,12 +5,13 @@
 `linkId`, `mergeGenres`, and the seed/queue state machine (`setSeeds`,
 `nextSeed`, `addRadio`).
 
-The Windows build of Drift runs on it: `drift-ffi` wraps the parsers, the
-text functions and `mergeGenres` in a C ABI, `drift_rust.pri` has qmake's
-Makefile build it with `cargo build --release -p drift-ffi` and link the
-static library, and `src/rustcore.cpp` implements those `Backend` statics on
-it. On Linux and macOS it is opt-in (`qmake6 CONFIG+=drift_rust`). The queue
-state machine is ported and tested here but the app still runs the C++ one.
+Drift itself is `drift-slint` on `drift-radio`, both on drift-core: the
+releases ship it. The Qt app in `src/` can use drift-core too: `drift-ffi`
+wraps the parsers, the text functions and `mergeGenres` in a C ABI,
+`drift_rust.pri` has qmake's Makefile build it with `cargo build --release -p
+drift-ffi` and link the static library, and `src/rustcore.cpp` implements
+those `Backend` statics on it (on by default for Windows, `qmake6
+CONFIG+=drift_rust` elsewhere).
 
 - `drift-core/`: the crate plus a `drift-core` CLI (`parity`, `bench`, `unicode`).
 - `drift-ffi/`: the C ABI (`include/drift_core.h`), unit-tested through its
@@ -19,11 +20,12 @@ state machine is ported and tested here but the app still runs the C++ one.
   engine (a port of `backend.cpp` on a thread of its own, with YouTube Music,
   yt-dlp and mpv), settings, the JSON catalogs of `src/i18n`, Omarchy's look,
   Discord Rich Presence and the updater.
-- `drift-slint/`: Drift in Rust, the window of `Main.qml` in Slint, drawn on
-  the CPU, with single instance and `drift://` links, MPRIS, and on Windows
-  the tray, SMTC and hotkeys, on macOS Now Playing; what it costs against the
-  Qt app is in its README (`measure.ps1` for Windows). The egui prototype it
-  was weighed against is in the history (commit 431fe3f).
+- `drift-slint/`: Drift, the app the releases ship: the window of
+  `Main.qml` in Slint, drawn on the CPU, with single instance and `drift://`
+  links, MPRIS, and on Windows the tray, SMTC and hotkeys, on macOS Now
+  Playing; what it costs against the Qt app is in its README (`measure.ps1`
+  for Windows). The egui prototype it was weighed against is in the history
+  (commit 431fe3f).
 - `drift_rust.pri`: the qmake side, included by `drift.pro` and
   `tests/drift_tests.pro`.
 - `parity/legacy/`: a driver that links the untouched `src/backend.cpp`

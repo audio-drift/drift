@@ -4,7 +4,8 @@
 //! whole on every change, by a temporary file and a rename.
 //!
 //! The first run reads what the Qt app saved, so a user keeps their
-//! dislikes and last track: its INI file on Linux, the registry on Windows.
+//! dislikes and last track: its INI file on Linux, the registry on Windows,
+//! its preferences domain on macOS.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -190,13 +191,53 @@ fn typed(kind: Kind, raw: Vec<String>) -> Option<Value> {
 
 /// What the Qt app saved, in this app's keys.
 fn import_qt(dir: &Path) -> BTreeMap<String, Value> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let _ = dir;
     #[cfg(windows)]
     let raw = read_registry();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let raw = read_defaults();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let raw = std::fs::read_to_string(dir.join("drift.conf")).map(|text| parse_ini(&text)).unwrap_or_default();
     QT_KEYS.iter().filter_map(|&(key, kind)| Some((key.to_owned(), typed(kind, raw.get(key)?.clone())?))).collect()
+}
+
+/// `com.drift.drift`, the preferences domain `QSettings` makes of the Qt
+/// app's organization and name, as JSON by way of `defaults` (which asks
+/// cfprefsd, so nothing unsaved is missed) and `plutil`.
+#[cfg(target_os = "macos")]
+fn read_defaults() -> BTreeMap<String, Vec<String>> {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "defaults export com.drift.drift - | plutil -convert json -o - -"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_defaults(&output.stdout))
+        .unwrap_or_default()
+}
+
+/// Reads a macOS preferences domain as JSON: `QSettings` writes "last/track"
+/// as "last.track", and keeps numbers, flags and lists as themselves.
+pub fn parse_defaults(json: &[u8]) -> BTreeMap<String, Vec<String>> {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(json) else { return BTreeMap::new() };
+    let text = |value: &Value| match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    object
+        .iter()
+        .filter_map(|(key, value)| {
+            let values = match value {
+                Value::Array(items) => items.iter().filter_map(text).collect(),
+                other => vec![text(other)?],
+            };
+            Some((key.replace('.', "/"), values))
+        })
+        .collect()
 }
 
 /// `HKEY_CURRENT_USER\Software\drift\drift`, where `QSettings` keeps them on Windows.
@@ -311,6 +352,22 @@ fn split_ini_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_the_qt_app_saved_on_a_mac() {
+        let json = br#"{"playlistUrl": "https://music.youtube.com/playlist?list=PLx", "volume": 65,
+            "normalize": false, "disliked": ["aaaaaaaaaaa"], "last.track": ["a", "Song, A", "X"],
+            "last.position": 42, "NSWindow Frame drift": "0 0 720 560"}"#;
+        let raw = parse_defaults(json);
+        let values: BTreeMap<_, _> =
+            QT_KEYS.iter().filter_map(|&(k, kind)| Some((k, typed(kind, raw.get(k)?.clone())?))).collect();
+        assert_eq!(values["volume"], 65);
+        assert_eq!(values["normalize"], false);
+        assert_eq!(values["disliked"], serde_json::json!(["aaaaaaaaaaa"]));
+        assert_eq!(values["last/track"], serde_json::json!(["a", "Song, A", "X"]));
+        assert_eq!(values["last/position"], 42);
+        assert!(parse_defaults(b"").is_empty());
+    }
 
     #[test]
     fn reads_what_the_qt_app_saved() {

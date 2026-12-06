@@ -8,10 +8,10 @@ use std::io::{BufRead, BufReader, Write};
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name, Stream};
 
-/// Named apart from the Qt app's `drift-$USER` while both exist.
+/// The Qt app's name: on Windows the same pipe, so a Drift of either kind finds the other.
 fn base_name() -> String {
     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-    format!("drift-slint-{user}")
+    format!("drift-{user}")
 }
 
 #[cfg(windows)]

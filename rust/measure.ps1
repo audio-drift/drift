@@ -1,11 +1,12 @@
-# Compares the memory and CPU of Drift (drift.exe) and Drift in Rust
-# (drift-slint.exe). Start both, put them in the
-# same state (the same song playing, or all hidden in the tray), then run:
+# Compares the memory and CPU of running Drifts: the Qt one and the Rust one
+# are both drift.exe (a cargo build left as drift-slint.exe counts too), told
+# apart by process id. Start them, put them in the same state (the same song
+# playing, or all hidden in the tray), then run:
 #
 #   powershell -ExecutionPolicy Bypass -File measure.ps1 [-Seconds 30]
 #
 # Working set is what Task Manager's details tab shows as "Working set";
-# private is memory only that process holds (commit). mpv is separate in both.
+# private is memory only that process holds (commit). mpv is separate in all of them.
 param([int]$Seconds = 30)
 
 $names = 'drift', 'drift-slint', 'mpv'

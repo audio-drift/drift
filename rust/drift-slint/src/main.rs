@@ -15,6 +15,8 @@
 
 mod app;
 mod instance;
+#[cfg(target_os = "macos")]
+mod links;
 #[cfg(target_os = "linux")]
 mod mpris;
 #[cfg(target_os = "macos")]
@@ -174,6 +176,8 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     tray::start(&app);
     #[cfg(target_os = "macos")]
     nowplaying::start(&app);
+    #[cfg(target_os = "macos")]
+    links::start();
 
     app.show();
     if app.window().is_none() {

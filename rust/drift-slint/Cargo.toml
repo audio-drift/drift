@@ -1,16 +1,18 @@
 [package]
 name = "drift-slint"
-# Drift's version: the updater compares releases with it. Keep it with pkgver and main.cpp's.
-version = "0.7.0"
+# Drift's version: the updater compares releases with it. Keep it with pkgver and the tag.
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 # Slint itself is GPL-3.0, royalty-free (with attribution) or commercial: see the README.
 license = "MIT"
-description = "Drift's window in Slint, drawn on the CPU, on drift-radio: the whole app in Rust."
+description = "Drift: endless YouTube Music radio, its window in Slint drawn on the CPU, on drift-radio."
 publish = false
 
+# drift.exe, drift and Drift.app's Drift, as the Qt app's were: the installer, the scheme and
+# drift.desktop point at it by that name.
 [[bin]]
-name = "drift-slint"
+name = "drift"
 path = "src/main.rs"
 
 [dependencies]
@@ -40,13 +42,13 @@ windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.55"
 
-# Now Playing and the media keys, through MediaPlayer.framework.
+# Now Playing and the media keys, through MediaPlayer.framework; drift:// links as Apple events.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSData", "NSDictionary", "NSNotification", "NSOperation", "NSString", "NSValue"] }
 objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
 
 [build-dependencies]
