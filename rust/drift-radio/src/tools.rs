@@ -48,6 +48,125 @@ pub fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
+/// The browsers yt-dlp can take a YouTube sign-in from: its name for each, and the one shown.
+pub const BROWSERS: &[(&str, &str)] = &[
+    ("firefox", "Firefox"),
+    ("chrome", "Chrome"),
+    ("chromium", "Chromium"),
+    ("brave", "Brave"),
+    ("edge", "Edge"),
+    ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("whale", "Whale"),
+    ("safari", "Safari"),
+];
+
+/// How `browser` (yt-dlp's name) is shown; the name itself if it isn't one of [`BROWSERS`].
+pub fn browser_name(browser: &str) -> &str {
+    BROWSERS.iter().find(|(id, _)| *id == browser).map_or(browser, |(_, name)| name)
+}
+
+/// yt-dlp's options to sign in with `browser`'s cookies, none for an empty one.
+/// With a YouTube Premium account yt-dlp then offers its 256 kbps formats.
+pub fn cookie_args(browser: &str) -> Vec<String> {
+    if browser.is_empty() { Vec::new() } else { vec!["--cookies-from-browser".into(), browser.into()] }
+}
+
+/// The browsers in [`BROWSERS`]' order whose profiles are where yt-dlp looks
+/// for their cookies (`cookies.py`), so it can take a sign-in from them.
+pub fn installed_browsers() -> Vec<&'static str> {
+    BROWSERS.iter().map(|(id, _)| *id).filter(|id| browser_dirs(id).iter().any(|dir| dir.exists())).collect()
+}
+
+fn browser_dirs(browser: &str) -> Vec<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = var("HOME").or_else(|| var("USERPROFILE"));
+    let in_dir = |base: Option<PathBuf>, paths: &[&str]| -> Vec<PathBuf> {
+        base.map(|base| paths.iter().map(|p| base.join(p)).collect()).unwrap_or_default()
+    };
+    if cfg!(windows) {
+        let (local, roaming) = (var("LOCALAPPDATA"), var("APPDATA"));
+        match browser {
+            "firefox" => [
+                in_dir(roaming, &[r"Mozilla\Firefox\Profiles"]),
+                in_dir(local, &[r"Packages\Mozilla.Firefox_n80bbvh6b1yt2\LocalCache\Roaming\Mozilla\Firefox\Profiles"]),
+            ]
+            .concat(),
+            "brave" => in_dir(local, &[r"BraveSoftware\Brave-Browser\User Data"]),
+            "chrome" => in_dir(local, &[r"Google\Chrome\User Data"]),
+            "chromium" => in_dir(local, &[r"Chromium\User Data"]),
+            "edge" => in_dir(local, &[r"Microsoft\Edge\User Data"]),
+            "opera" => in_dir(roaming, &[r"Opera Software\Opera Stable"]),
+            "vivaldi" => in_dir(local, &[r"Vivaldi\User Data"]),
+            "whale" => in_dir(local, &[r"Naver\Naver Whale\User Data"]),
+            _ => Vec::new(),
+        }
+    } else if cfg!(target_os = "macos") {
+        let support = home.clone().map(|home| home.join("Library/Application Support"));
+        match browser {
+            "firefox" => in_dir(support, &["Firefox/Profiles"]),
+            "brave" => in_dir(support, &["BraveSoftware/Brave-Browser"]),
+            "chrome" => in_dir(support, &["Google/Chrome"]),
+            "chromium" => in_dir(support, &["Chromium"]),
+            "edge" => in_dir(support, &["Microsoft Edge"]),
+            "opera" => in_dir(support, &["com.operasoftware.Opera"]),
+            "vivaldi" => in_dir(support, &["Vivaldi"]),
+            "whale" => in_dir(support, &["Naver/Whale"]),
+            "safari" => in_dir(
+                home,
+                &[
+                    "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                    "Library/Cookies/Cookies.binarycookies",
+                ],
+            ),
+            _ => Vec::new(),
+        }
+    } else {
+        let config = var("XDG_CONFIG_HOME").or_else(|| home.clone().map(|home| home.join(".config")));
+        match browser {
+            "firefox" => [
+                in_dir(config, &["mozilla/firefox"]),
+                in_dir(
+                    home,
+                    &[
+                        ".mozilla/firefox",
+                        ".var/app/org.mozilla.firefox/config/mozilla/firefox",
+                        ".var/app/org.mozilla.firefox/.mozilla/firefox",
+                        "snap/firefox/common/.mozilla/firefox",
+                    ],
+                ),
+            ]
+            .concat(),
+            "brave" => in_dir(config, &["BraveSoftware/Brave-Browser"]),
+            "chrome" => in_dir(config, &["google-chrome"]),
+            "chromium" => in_dir(config, &["chromium"]),
+            "edge" => in_dir(config, &["microsoft-edge"]),
+            "opera" => in_dir(config, &["opera"]),
+            "vivaldi" => in_dir(config, &["vivaldi"]),
+            "whale" => in_dir(config, &["naver-whale"]),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Why yt-dlp couldn't read the browser's cookies, if that is what a failed run printed.
+/// It stops before going online then, with an error of its own; a site's errors name
+/// their extractor ("ERROR: [youtube] …: Sign in to confirm you're not a bot").
+pub fn cookie_error(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let errors: Vec<&str> = text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim).collect();
+    if errors.iter().any(|error| error.starts_with('[')) {
+        return None;
+    }
+    errors
+        .into_iter()
+        .find(|error| {
+            let error = error.to_lowercase();
+            ["cookie", "dpapi", "keyring", "decrypt"].iter().any(|word| error.contains(word))
+        })
+        .map(str::to_owned)
+}
+
 /// How a yt-dlp run ended.
 #[derive(Debug)]
 pub enum Outcome {

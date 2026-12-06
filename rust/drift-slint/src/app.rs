@@ -271,6 +271,8 @@ impl App {
         window.on_play_query(move |text| engine.send(Command::PlayQuery(text.into())));
         let engine = self.sender();
         window.on_set_normalize(move |on| engine.send(Command::SetNormalize(on)));
+        let engine = self.sender();
+        window.on_next_browser(move || engine.send(Command::NextBrowser));
 
         let app = Rc::downgrade(self);
         let weak = window.as_weak();
@@ -420,6 +422,12 @@ pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     }
     if changed(changed::NORMALIZE) {
         window.set_normalize(view.normalize);
+    }
+    if changed(changed::QUALITY) {
+        window.set_quality(view.quality.as_str().into());
+    }
+    if changed(changed::COOKIES) {
+        window.set_browser(view.cookies.as_str().into());
     }
     if changed(changed::COVER) {
         match &view.cover {

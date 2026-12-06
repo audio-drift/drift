@@ -14,6 +14,10 @@ struct FakeIo {
     loads: Vec<String>,
     commands: Vec<Value>,
     refills: Vec<Duration>,
+    /// The browser yt-dlp signs in through.
+    cookies: String,
+    /// The browsers the fake finds.
+    browsers: Vec<String>,
 }
 
 impl Io for FakeIo {
@@ -29,6 +33,12 @@ impl Io for FakeIo {
     }
     fn kill_resolve(&mut self) {
         self.killed_resolves += 1;
+    }
+    fn set_cookies(&mut self, browser: &str) {
+        self.cookies = browser.to_owned();
+    }
+    fn browsers(&self) -> Vec<String> {
+        self.browsers.clone()
     }
     fn mpv_command(&mut self, args: Value) {
         self.commands.push(args);
@@ -449,4 +459,91 @@ fn snapshots_share_lists_that_did_not_change() {
     let second = backend.snapshot(&first, changes);
     assert!(Arc::ptr_eq(&first.genres, &second.genres));
     assert!(Arc::ptr_eq(&first.upcoming, &second.upcoming));
+}
+
+#[test]
+fn browsers_take_turns_and_are_saved() {
+    let settings = settings();
+    let mut backend = fresh(&settings);
+    assert_eq!(backend.io().commands[2], json!(["set_property", "ytdl-raw-options", ""]));
+    backend.command(Command::NextBrowser);
+    assert!(backend.error().contains("No browser"));
+    backend.io().browsers = vec!["firefox".into(), "chromium".into()];
+    backend.command(Command::NextBrowser);
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().cookies, "firefox");
+    assert_eq!(
+        backend.io().commands.last(),
+        Some(&json!(["set_property", "ytdl-raw-options", "cookies-from-browser=firefox"]))
+    );
+    assert_eq!(backend.view().cookies, "Firefox");
+    backend.command(Command::NextBrowser);
+    assert_eq!(backend.io().cookies, "chromium");
+    backend.command(Command::NextBrowser);
+    assert_eq!(backend.io().cookies, "");
+    assert!(backend.view().cookies.is_empty());
+    backend.command(Command::NextBrowser);
+    assert_eq!(settings.lock().string("cookies"), "firefox");
+    // The next run signs in through it from the start.
+    let again = fresh(&settings);
+    assert_eq!(again.io.cookies, "firefox");
+}
+
+#[test]
+fn unreadable_cookies_are_dropped_for_the_run() {
+    let settings = settings();
+    settings.lock().set("cookies", "chrome");
+    let mut backend = fresh(&settings);
+    assert_eq!(backend.io().cookies, "chrome");
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    assert_eq!(backend.io().resolves, ["a"]);
+    let stderr =
+        b"ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info\n";
+    backend.handle(Message::Resolved(Outcome::Finished {
+        success: false,
+        stdout: Vec::new(),
+        stderr: stderr.to_vec(),
+    }));
+    // Tried again at once, without the sign-in, and the window says why.
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    assert!(backend.error().contains("Chrome") && backend.error().contains("DPAPI"));
+    // The setting stays: the browser may work next time.
+    assert_eq!(settings.lock().string("cookies"), "chrome");
+}
+
+#[test]
+fn site_errors_are_not_blamed_on_cookies() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    let stderr = b"ERROR: [youtube] a: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies\n";
+    backend.handle(Message::Resolved(Outcome::Finished {
+        success: false,
+        stdout: Vec::new(),
+        stderr: stderr.to_vec(),
+    }));
+    assert_eq!(backend.io().resolves, ["a"]);
+    assert_eq!(backend.io().cookies, "firefox");
+}
+
+#[test]
+fn shows_the_format_of_the_stream_playing() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &[track("a", "A", "C"), track("b", "B", "C")]);
+    let stdout = b"opus 256\nhttps://stream/a\n".to_vec();
+    backend.handle(Message::Resolved(Outcome::Finished { success: true, stdout, stderr: Vec::new() }));
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.io().loads, ["https://stream/a"]);
+    assert_eq!(backend.view().quality, "Opus 256 kbps");
+    let stdout = b"mp4a.40.2 NA\nhttps://stream/b\n".to_vec();
+    backend.handle(Message::Resolved(Outcome::Finished { success: true, stdout, stderr: Vec::new() }));
+    backend.command(Command::Next);
+    assert_eq!(backend.view().quality, "AAC");
+    // mpv finding the stream itself, nothing is known of it.
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert!(backend.view().quality.is_empty());
 }

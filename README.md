@@ -39,6 +39,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | G | Moods and genres |
 | Esc | Close search results or moods and genres, leave the field |
 | D | Show the track in Discord, on by default |
+| B | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | ? | Show shortcuts |
 | Q | Quit |
 
@@ -58,6 +59,23 @@ Alt+C (next) and Alt+V / Alt+B (volume down / up) work from any app, games
 included. On macOS closing the window minimizes it to the Dock instead, where a
 click brings it back.
 
+## Premium quality
+
+Without an account YouTube streams music at about 130–160 kbps (Opus). With
+YouTube Premium (or YouTube Music Premium) it streams 256 kbps, and Drift gets
+it by borrowing your sign-in from a browser: press B and `yt-dlp` reads that
+browser's YouTube cookies for every track. Each press moves on to the next
+browser Drift finds (Firefox, Chrome, Chromium, Brave, Edge, Opera, Vivaldi,
+Whale, Safari), and after the last turns it off. Sign in to YouTube in that
+browser first; the codec and bitrate of the track playing show beside the
+volume, so you can see it worked. Signed in, private playlists and Liked music
+(`https://music.youtube.com/playlist?list=LM`) load too.
+
+If the cookies can't be read, Drift says why and plays on without them until
+the next launch. On Windows, Chrome and Edge lock their cookies away from other
+apps, so use Firefox there. On Linux, Chromium-based browsers keep the key to
+their cookies in the keyring, which `yt-dlp` reaches with `python-secretstorage`.
+
 ## Discord
 
 While a track plays, Drift shows it in your Discord status with its cover and
@@ -76,7 +94,8 @@ cd rust && cargo run --release -p drift-slint   # rust/target/release/drift
 bin/install    # makepkg -fsi, adds Drift to the app launcher
 ```
 
-Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted. The Qt app
+Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted, unless
+you're signed in (B). The Qt app
 it was ported from is still in `src/` (`bin/build`, `bin/test`), but isn't
 released any more.
 
