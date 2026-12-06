@@ -1,36 +1,57 @@
-//! A prototype of Drift's window in Slint, on drift-core and drift-radio,
-//! drawn by Slint's software renderer on winit: to see what it costs in
-//! memory against the Qt one and drift-egui. `--demo [cover.jpg]` fills it
-//! with made-up tracks and plays nothing; `--hide-after <seconds>` hides it;
-//! `--play <file or URL>` plays one thing in mpv, outside the radio.
+//! Drift in Rust: the radio of `drift-radio` behind a Slint window, drawn by
+//! Slint's software renderer on winit, with what `main.cpp` sets up around
+//! the C++ one: one instance at a time and `drift://` links, translations,
+//! Omarchy's accent and rounding, Discord, the updater, and the system's
+//! media controls (MPRIS on Linux; the tray, SMTC and global hotkeys on
+//! Windows; Now Playing on macOS).
 //!
-//! The window is `ui/main.slint`. This side only copies the engine's
-//! snapshots into its properties, on Slint's thread, and turns its callbacks
-//! into commands.
+//! `--demo [cover.jpg]` fills the window with made-up tracks and plays
+//! nothing; `--hide-after <seconds>` closes the window; `--play <file or URL>`
+//! plays one thing in mpv, outside the radio. A `drift://play/<id>` argument
+//! plays that track.
 // deny rather than forbid: the code Slint generates from `ui/main.slint` allows unsafe for its vtables.
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app;
+mod instance;
+#[cfg(target_os = "linux")]
+mod mpris;
+#[cfg(target_os = "macos")]
+mod nowplaying;
+#[cfg(windows)]
+mod smtc;
 #[cfg(windows)]
 mod tray;
 
-use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use drift_core::{Track, is_link};
-use drift_radio::{Command, Cover, Handle, Snapshot};
-use slint::{ComponentHandle, Model, SharedString, VecModel};
+use drift_core::link_id;
+use drift_radio::discord::Discord;
+use drift_radio::engine::Options as EngineOptions;
+use drift_radio::i18n::{self, I18n};
+use drift_radio::settings::{Settings, Shared};
+use drift_radio::updater::Updater;
+use drift_radio::{Command, Cover, Handle, theme, watch};
+
+use app::{App, post};
 
 slint::include_modules!();
+
+/// Drift's version, which the updater compares releases with.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Startup choices from the command line.
 #[derive(Default)]
 struct Options {
+    link: String,
     demo: Option<Option<Arc<Cover>>>,
     hide_after: Option<Duration>,
     play: Option<String>,
+    from_setup: bool,
 }
 
 fn options() -> Result<Options, String> {
@@ -54,187 +75,137 @@ fn options() -> Result<Options, String> {
                 options.hide_after = Some(Duration::from_secs_f64(seconds));
             }
             "--play" => options.play = Some(args.next().ok_or("--play <file or URL>")?),
+            "--from-setup" => options.from_setup = true,
+            link if !link.starts_with("--") => link.clone_into(&mut options.link),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     Ok(options)
 }
 
-/// What was last copied into the window, so a snapshot that only moves the
-/// clock leaves the cover and the list alone.
-#[derive(Default)]
-struct Shown {
-    cover: String,
-    rows: Vec<String>,
-    picking: bool,
-}
-
-thread_local! {
-    static SHOWN: RefCell<Shown> = RefCell::default();
-}
-
-fn clock(seconds: f64) -> SharedString {
-    let s = seconds.max(0.0).floor() as u64;
-    format!("{}:{:02}", s / 60, s % 60).into()
-}
-
-fn row(track: &Track) -> Row {
-    Row {
-        title: track.title.as_str().into(),
-        artist: track.artist.as_str().into(),
-        length: if track.duration > 0.0 { clock(track.duration) } else { SharedString::new() },
-    }
-}
-
-/// Copies a snapshot into the window. Slint redraws only what changed.
-fn show(window: &MainWindow, view: &Snapshot) {
-    let has_track = !view.current.id.is_empty();
-    window.set_track_title(view.current.title.as_str().into());
-    window.set_artist(view.current.artist.as_str().into());
-    window.set_origin(if view.from_playlist { "From your playlist" } else { "Radio" }.into());
-    window.set_status(view.status.as_str().into());
-    window.set_error(view.error.as_str().into());
-    window.set_has_track(has_track);
-    window.set_playing(has_track && !view.paused);
-    window.set_position(view.position as f32);
-    window.set_duration(view.duration as f32);
-    window.set_volume(view.volume as f32);
-
-    SHOWN.with_borrow_mut(|shown| {
-        let cover_id = view.cover.as_ref().map(|(id, _)| id.as_str()).unwrap_or_default();
-        if shown.cover != cover_id {
-            shown.cover = cover_id.to_owned();
-            match &view.cover {
-                Some((_, cover)) => {
-                    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                        &cover.rgba,
-                        cover.side,
-                        cover.side,
-                    );
-                    window.set_cover(slint::Image::from_rgba8(pixels));
-                    window.set_has_cover(true);
-                }
-                None => {
-                    window.set_has_cover(false);
-                    window.set_cover(slint::Image::default());
-                }
-            }
-        }
-
-        let picking = !view.results.is_empty();
-        let tracks = if picking { &view.results } else { &view.upcoming };
-        let ids = tracks.iter().map(|t| t.id.as_str());
-        if shown.picking != picking || !shown.rows.iter().map(String::as_str).eq(ids) {
-            shown.picking = picking;
-            shown.rows = tracks.iter().map(|t| t.id.clone()).collect();
-            let rows = window.get_rows();
-            match rows.as_any().downcast_ref::<VecModel<Row>>() {
-                Some(model) => model.set_vec(tracks.iter().map(row).collect::<Vec<_>>()),
-                None => window.set_rows(Rc::new(VecModel::from(tracks.iter().map(row).collect::<Vec<_>>())).into()),
-            }
-            window.set_picking(picking);
-        }
-    });
-}
-
 fn main() {
     let options = options().unwrap_or_else(|e| {
-        eprintln!("drift-slint: {e}");
+        eprintln!("drift: {e}");
         std::process::exit(2);
     });
-    if let Err(e) = run(options) {
-        eprintln!("drift-slint: {e}");
+    #[cfg(windows)]
+    if !options.from_setup && smtc::setup_running() {
+        // drift.iss's SetupMutex: the installer is replacing Drift's files right now.
+        return;
+    }
+    let listener = match instance::claim(&options.link) {
+        Ok(instance::Claim::First(listener)) => Some(listener),
+        Ok(instance::Claim::Handed) => return,
+        // Without the socket Drift still runs, only alone.
+        Err(_) => None,
+    };
+    if let Err(e) = run(options, listener) {
+        eprintln!("drift: {e}");
         std::process::exit(1);
     }
+    instance::release();
 }
 
-fn run(options: Options) -> Result<(), slint::PlatformError> {
-    slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
-    let window = MainWindow::new()?;
-    window.set_rows(Rc::new(VecModel::<Row>::default()).into());
-
-    // Each change reaches the window through Slint's event loop, never while hidden.
-    let weak = window.as_weak();
-    let engine = Rc::new(Handle::start(
-        Arc::new(move |view: &Arc<Snapshot>| {
-            let view = Arc::clone(view);
-            let _ = weak.upgrade_in_event_loop(move |window| show(&window, &view));
-        }),
-        options.demo,
-    ));
-    if let Some(url) = options.play {
-        engine.send(Command::PlayUrl(url));
-    }
-    show(&window, &engine.snapshot());
-
-    let send = |make: fn() -> Command| {
-        let engine = Rc::clone(&engine);
-        move || engine.send(make())
-    };
-    window.on_toggle_pause(send(|| Command::TogglePause));
-    window.on_next(send(|| Command::Next));
-    window.on_previous(send(|| Command::Previous));
-    window.on_dislike(send(|| Command::Dislike));
-    window.on_clear_results(send(|| Command::ClearResults));
-    window.on_is_link(|text| is_link(&text));
-    {
-        let engine = Rc::clone(&engine);
-        window.on_submit(move |text| {
-            if !text.trim().is_empty() {
-                engine.send(Command::Submit(text.into()));
-            }
-        });
-    }
-    {
-        let engine = Rc::clone(&engine);
-        window.on_play_result(move |index| engine.send(Command::PlayResult(index.max(0) as usize)));
-    }
-    {
-        let engine = Rc::clone(&engine);
-        window.on_seek(move |by| engine.send(Command::Seek(f64::from(by))));
-    }
-    {
-        let engine = Rc::clone(&engine);
-        window.on_seek_to(move |at| engine.send(Command::SeekTo(f64::from(at))));
-    }
-    {
-        let engine = Rc::clone(&engine);
-        window.on_change_volume(move |by| engine.send(Command::Volume(f64::from(by))));
-    }
-    window.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
-
+fn run(options: Options, listener: Option<interprocess::local_socket::Listener>) -> Result<(), slint::PlatformError> {
+    let demo = options.demo.is_some();
+    let settings = Shared::new(if demo { Settings::in_memory() } else { Settings::open() });
     #[cfg(windows)]
-    let _tray = tray::Tray::new(window.as_weak(), engine.sender());
-    {
-        let engine = Rc::clone(&engine);
-        window.window().on_close_requested(move || {
-            // On Windows the radio keeps playing from the tray, as the C++ app does.
-            if cfg!(windows) && !engine.snapshot().current.id.is_empty() {
-                engine.set_hidden(true);
-            } else {
-                let _ = slint::quit_event_loop();
-            }
-            slint::CloseRequestResponse::HideWindow
-        });
+    smtc::register_scheme();
+
+    // An update downloaded last time goes in now, while nothing is playing.
+    let updater = Updater::new(VERSION, settings.clone(), |offer| {
+        let offer = offer.clone();
+        post(move |app| app.set_offer(offer));
+    });
+    if !demo && updater.install_pending() {
+        return Ok(());
     }
 
-    let hide = slint::Timer::default();
+    slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
+    // Matches the window to drift.desktop, so the compositor and the launcher pick up the installed icon.
+    #[cfg(target_os = "linux")]
+    slint::set_xdg_app_id("drift")?;
+
+    let i18n = I18n::new(&i18n::current_language());
+    let discord = Discord::start(settings.clone());
+    let others = app::Others::default();
+    let engine = Handle::start(
+        i18n.clone(),
+        settings.clone(),
+        app::observer(discord.clone(), Arc::clone(&others)),
+        EngineOptions { demo: options.demo },
+    );
+    // Moods and genres are named in the window's language.
+    engine.send(Command::SetLanguage(i18n.language()));
+    let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone()));
+    app::install(Rc::clone(&app));
+
+    if let Some(listener) = listener {
+        instance::serve(listener, |line| post(move |app| app.launched(&line)));
+    }
+    watch::watch(
+        || {
+            let mut paths: Vec<_> = i18n::language_file()
+                .map(|f| vec![f.parent().map(Path::to_path_buf).unwrap_or_default(), f])
+                .unwrap_or_default();
+            paths.extend(theme::current_dir().map(|dir| theme::watched_paths(&dir)).unwrap_or_default());
+            paths
+        },
+        || {
+            post(|app| {
+                app.language_changed();
+                app.accent_changed();
+            });
+        },
+    );
+    // Hyprland's rounding comes from hyprctl, which may take a moment; the window doesn't wait.
+    let rounding = || {
+        let look = theme::Look { accent: theme::accent(), radius: theme::rounding().unwrap_or(0) };
+        post(move |app| app.set_look(look));
+    };
+    std::thread::spawn(rounding);
+    theme::on_hyprland_reload(rounding);
+
+    #[cfg(target_os = "linux")]
+    mpris::start(app.sender(), &others, || post(|app| app.show()), || post(|_| drop(slint::quit_event_loop())));
+    #[cfg(windows)]
+    let _media = smtc::start(app.sender(), &others);
+    #[cfg(windows)]
+    tray::start(&app);
+    #[cfg(target_os = "macos")]
+    nowplaying::start(&app);
+
+    app.show();
+    if app.window().is_none() {
+        return Err(slint::PlatformError::Other("the window couldn't be created".into()));
+    }
+    let id = link_id(&options.link);
+    if let Some(url) = options.play {
+        app.engine.send(Command::PlayUrl(url));
+    } else if !id.is_empty() {
+        app.engine.send(Command::PlayId(id));
+    } else if !demo {
+        app.engine.send(Command::Resume);
+    }
+    if !demo {
+        updater.start();
+    }
+
+    let close = slint::Timer::default();
     if let Some(after) = options.hide_after {
-        let engine = Rc::clone(&engine);
-        let weak = window.as_weak();
-        hide.start(slint::TimerMode::SingleShot, after, move || {
-            engine.set_hidden(true);
-            if let Some(window) = weak.upgrade() {
-                let _ = window.hide();
-            }
+        close.start(slint::TimerMode::SingleShot, after, || {
+            app::with_app(|app| {
+                if let Some(window) = app.window() {
+                    window.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                }
+            });
         });
     }
 
-    window.show()?;
     slint::run_event_loop_until_quit()?;
-    // Dropping the last handle stops the engine and mpv.
-    drop(window);
+    discord.stop();
+    // The window first, then the engine, which saves where the track is and ends mpv.
+    drop(app);
+    drop(app::uninstall());
     Ok(())
 }

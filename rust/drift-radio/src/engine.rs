@@ -1,24 +1,67 @@
-//! The radio, on a thread of its own so it keeps going while the window is
-//! hidden: what `Backend` does in the C++ app, on drift-core's queue.
+//! The radio: what `Backend` does in the C++ app (`src/backend.cpp`), ported
+//! one function to one function, on drift-core's queue. It runs on a thread
+//! of its own; the window and the media controls send it [`Command`]s and
+//! read the latest [`Snapshot`], which it hands to every observer after a
+//! change.
 //!
-//! The window sends [`Command`]s and reads the latest [`Snapshot`]; network
-//! requests, yt-dlp and mpv run on worker threads that post their results
-//! back here as messages, so nothing on this thread ever waits on I/O.
+//! Everything it does to the world (YouTube Music, yt-dlp, mpv, timers)
+//! goes through [`Io`], so tests drive it with a fake that only records.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use drift_core::{Mode, RadioQueue, SplitMix64, Track, is_link};
+use drift_core::{Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Track, is_link, simd, song_key};
+use serde_json::{Value, json};
 
-use crate::mpv::{self, Mpv};
-use crate::{net, tools};
+use crate::i18n::{I18n, arg};
+use crate::mpv::{self, Failure};
+use crate::net::Request;
+use crate::settings;
+use crate::tools::{self, Outcome};
 
-/// Asks the window to redraw with this new state; called from the engine's thread.
-pub type Repaint = Arc<dyn Fn(&Arc<Snapshot>) + Send + Sync>;
+/// Fetch more radio once fewer tracks than this are waiting.
+const LOW_WATER: usize = 5;
+/// Curated playlists of a mood or genre whose songs lead its radio.
+const GENRE_PLAYLISTS: usize = 3;
+/// YouTube Music lists the moods and genres popular where the user is; these countries' are added.
+const REGIONS: &[&str] = &["US"];
+/// YouTube Music's search filters: its own playlists, users' playlists, both, and songs.
+const FEATURED_PLAYLISTS: &str = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
+const COMMUNITY_PLAYLISTS: &str = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
+const ALL_PLAYLISTS: &str = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
+const SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+/// Genres YouTube Music's catalog doesn't have, played from a search for their playlists.
+pub const MORE_GENRES: &[(&str, &str)] = &[
+    ("Phonk", "phonk"),
+    ("Synthwave", "synthwave"),
+    ("Lo-fi", "lofi hip hop"),
+    ("Vaporwave", "vaporwave"),
+    ("Drum & bass", "drum and bass"),
+    ("Techno", "techno"),
+    ("Trip-hop", "trip hop"),
+    ("Ambient", "ambient"),
+    ("Shoegaze", "shoegaze"),
+    ("Post-punk", "post-punk"),
+    ("Emo", "emo"),
+    ("Hyperpop", "hyperpop"),
+    ("City pop", "city pop"),
+    ("Bossa nova", "bossa nova"),
+    ("Russian rock", "русский рок"),
+    ("Russian hip-hop", "русский рэп"),
+];
+/// Consecutive failures (mix lookups, or tracks that won't play) before saying so.
+const MAX_FAILURES: u32 = 3;
+/// Tracks P can walk back through.
+const HISTORY: usize = 20;
+/// Upcoming tracks whose stream links are resolved ahead.
+const PREFETCH: usize = 3;
+/// YouTube's stream links expire after about six hours; a skip still finds an old one alive.
+const STREAM_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
+const NORMALIZE: &str = "dynaudnorm=r=0.15";
 
 /// A cover, square, as RGBA bytes (not premultiplied), row by row.
 #[derive(Debug)]
@@ -29,432 +72,1047 @@ pub struct Cover {
     pub rgba: Vec<u8>,
 }
 
-/// Refill the queue below this many tracks (`kLowWater`).
-const LOW_WATER: usize = 5;
-/// Streams resolved ahead of play (`kPrefetch`).
-const PREFETCH: usize = 3;
-/// `previous()` goes back this far.
-const HISTORY: usize = 20;
-
-/// What the window asks for.
-#[derive(Debug)]
+/// What the window and the media controls ask for, as `Backend`'s invokables.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// A playlist link or a search.
+    /// A playlist link starts its radio; anything else searches.
     Submit(String),
-    /// Endless radio like this search result.
-    PlayResult(usize),
-    /// Hide the search results.
+    /// Empties the search results.
     ClearResults,
-    /// Pause or play.
+    /// Endless radio of songs like this search result.
+    PlaySimilar(usize),
+    /// Fetches the moods and genres, once.
+    LoadGenres,
+    /// Any genre at all, as a search for its playlists.
+    PlayQuery(String),
+    /// Radio from one playlist the search found.
+    PlayPlaylist(usize),
+    /// Endless radio of a mood or genre, by its index in [`Snapshot::genres`].
+    PlayGenre(usize),
+    /// The radio of a track known only by its id, as a `drift://` link gives it.
+    PlayId(String),
+    /// Plays the track the last run ended on, from where it stopped.
+    Resume,
+    /// Pause or play, or start the radio again.
     TogglePause,
-    /// Skip to the next track.
+    /// Play if paused.
+    Play,
+    /// Pause if playing.
+    Pause,
+    /// The next track.
     Next,
-    /// Back to the previous track.
+    /// Back to the track before.
     Previous,
-    /// Never play this track again.
+    /// Skip this track and keep it out of every radio.
     Dislike,
+    /// Plays this track from Up next and rebuilds Up next from its radio.
+    PlayQueued(usize),
     /// Jump by this many seconds.
-    Seek(f64),
+    Seek(i64),
     /// Jump to this second.
-    SeekTo(f64),
+    SeekTo(i64),
     /// Change the volume by this much.
-    Volume(f64),
-    /// Play a file or URL straight in mpv, outside the radio (`--play`).
+    ChangeVolume(i64),
+    /// Set the volume, 0–100.
+    SetVolume(i64),
+    /// Level the loudness of tracks.
+    SetNormalize(bool),
+    /// The language moods and genres are named in.
+    SetLanguage(String),
+    /// Plays a file or URL straight in mpv, outside the radio (`--play`, for measuring).
     PlayUrl(String),
 }
 
-/// What the window shows: a copy, swapped whole on each change.
+/// A section of moods and genres, each with its index for [`Command::PlayGenre`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GenreSection {
+    /// "Moods & moments", "Genres", "More genres".
+    pub title: String,
+    /// Each genre's name and index.
+    pub genres: Vec<(String, usize)>,
+}
+
+/// Which parts of a [`Snapshot`] changed since the one before, as `Backend`'s signals.
+pub mod changed {
+    /// The track playing.
+    pub const CURRENT: u32 = 1;
+    /// Playing or paused.
+    pub const PLAYING: u32 = 1 << 1;
+    /// The second it is at.
+    pub const POSITION: u32 = 1 << 2;
+    /// Its length.
+    pub const DURATION: u32 = 1 << 3;
+    /// The volume.
+    pub const VOLUME: u32 = 1 << 4;
+    /// Up next.
+    pub const UPCOMING: u32 = 1 << 5;
+    /// Search results, songs and playlists.
+    pub const RESULTS: u32 = 1 << 6;
+    /// The status line.
+    pub const STATUS: u32 = 1 << 7;
+    /// The error line.
+    pub const ERROR: u32 = 1 << 8;
+    /// The moods and genres, or their loading.
+    pub const GENRES: u32 = 1 << 9;
+    /// The mood or genre playing.
+    pub const GENRE: u32 = 1 << 10;
+    /// Loudness leveling.
+    pub const NORMALIZE: u32 = 1 << 11;
+    /// The playlist link.
+    pub const PLAYLIST_URL: u32 = 1 << 12;
+    /// The cover.
+    pub const COVER: u32 = 1 << 13;
+}
+
+/// What the window shows: a copy, swapped whole on each change. The lists
+/// are shared between snapshots until they change.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// The track playing, empty before the first.
+    /// The track playing; its id is empty before the first.
     pub current: Track,
-    /// Seconds into it.
-    pub position: f64,
-    /// Its length.
-    pub duration: f64,
-    /// Paused.
-    pub paused: bool,
-    /// mpv's volume, 0–130.
-    pub volume: f64,
-    /// The next tracks.
-    pub upcoming: Vec<Track>,
-    /// Search results, empty when none are shown.
-    pub results: Vec<Track>,
-    /// "Searching…", "Loading…".
+    /// A track is loaded and not paused.
+    pub playing: bool,
+    /// Whole seconds into it.
+    pub position: i64,
+    /// Its length in seconds.
+    pub duration: i64,
+    /// 0–100.
+    pub volume: i64,
+    /// Loudness leveling is on.
+    pub normalize: bool,
+    /// "Searching…", "Loading playlist…".
     pub status: String,
     /// The last thing that went wrong, empty if nothing.
     pub error: String,
+    /// The next tracks.
+    pub upcoming: Arc<Vec<Track>>,
+    /// Songs the search found.
+    pub results: Arc<Vec<Track>>,
+    /// Playlists the search found.
+    pub playlists: Arc<Vec<Playlist>>,
+    /// The search the results are for.
+    pub query: String,
+    /// The catalog's sections, then Drift's own.
+    pub genres: Arc<Vec<GenreSection>>,
+    /// The catalog is loading.
+    pub loading_genres: bool,
+    /// The mood or genre the radio plays, empty for a playlist or a song.
+    pub genre: String,
+    /// The playlist link last started.
+    pub playlist_url: String,
+    /// `Previous` has somewhere to go.
+    pub has_previous: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
-    /// A playlist's radio rather than one song's.
-    pub from_playlist: bool,
+    /// What changed since the snapshot before: [`changed`] bits.
+    pub changed: u32,
 }
 
-enum Message {
-    Ui(Command),
-    Searched(String, Result<Vec<Track>, String>),
-    Playlist(u64, Result<Vec<Track>, String>),
-    Mix(u64, Track, Result<Vec<Track>, String>),
-    Retry(u64),
-    Resolved(String, Result<String, String>),
-    Cover(String, Option<Arc<Cover>>),
+impl Snapshot {
+    /// True if any of these [`changed`] bits are set.
+    pub fn changed(&self, bits: u32) -> bool {
+        self.changed & bits != 0
+    }
+}
+
+/// What the engine's thread receives.
+#[derive(Debug)]
+pub enum Message {
+    /// From the window or the media controls.
+    Command(Command),
+    /// A YouTube Music answer for the request with this token.
+    Reply(u64, Result<Vec<u8>, String>),
+    /// The playlist's yt-dlp run with this token ended.
+    Fetched(u64, Outcome),
+    /// The stream resolve ended.
+    Resolved(Outcome),
+    /// From mpv.
     Mpv(mpv::Event),
+    /// The wait after a failed mix lookup is over.
+    Refill,
+    /// A cover arrived.
+    Cover(String, Option<Arc<Cover>>),
+    /// The demo's clock.
     Tick,
-    Quit(Sender<()>),
 }
 
-/// The window's handle on the engine. Dropping it stops the engine and mpv.
-pub struct Handle {
-    send: Sender<Message>,
-    hidden: Arc<AtomicBool>,
-    snapshot: Arc<Mutex<Arc<Snapshot>>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Handle {
-    /// Starts the engine; it calls `repaint` after each change, unless hidden. `demo` fills
-    /// it with made-up tracks and plays nothing, for measuring the window alone.
-    pub fn start(repaint: Repaint, demo: Option<Option<Arc<Cover>>>) -> Self {
-        let (send, receive) = mpsc::channel();
-        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot { volume: 100.0, ..Snapshot::default() })));
-        let hidden = Arc::new(AtomicBool::new(false));
-        let mut engine = Engine::new(repaint, send.clone(), Arc::clone(&snapshot), Arc::clone(&hidden));
-        if let Some(cover) = demo {
-            engine.demo(cover);
-        }
-        let thread = thread::Builder::new()
-            .name("engine".into())
-            .spawn(move || engine.run(&receive))
-            .expect("the engine thread starts");
-        Self { send, hidden, snapshot, thread: Some(thread) }
-    }
-
-    /// Asks the engine for something.
-    pub fn send(&self, command: Command) {
-        let _ = self.send.send(Message::Ui(command));
-    }
-
-    /// A sender for other threads (the tray).
-    pub fn sender(&self) -> CommandSender {
-        CommandSender(self.send.clone(), Arc::clone(&self.hidden), Arc::clone(&self.snapshot))
-    }
-
-    /// While the window is hidden the engine stops asking it to repaint: a
-    /// toolkit can't always tell (eframe on X11), and would paint each second
-    /// for nobody.
-    pub fn set_hidden(&self, hidden: bool) {
-        self.hidden.store(hidden, Ordering::Relaxed);
-    }
-
-    /// As set by [`Self::set_hidden`] or the tray.
-    pub fn is_hidden(&self) -> bool {
-        self.hidden.load(Ordering::Relaxed)
-    }
-
-    /// The latest state.
-    pub fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+/// The engine's effects on the world.
+pub trait Io {
+    /// Posts to YouTube Music; the answer comes as [`Message::Reply`].
+    fn post(&mut self, token: u64, request: Request);
+    /// Runs `yt-dlp --flat-playlist -J`; the end comes as [`Message::Fetched`].
+    fn fetch_playlist(&mut self, token: u64, url: &str);
+    /// Kills that run.
+    fn kill_fetch(&mut self);
+    /// Runs `yt-dlp -g` for a video; the end comes as [`Message::Resolved`].
+    fn resolve(&mut self, id: &str);
+    /// Kills that run.
+    fn kill_resolve(&mut self);
+    /// Sends mpv a command; it waits while mpv isn't running.
+    fn mpv_command(&mut self, args: Value);
+    /// Plays `url` in mpv, starting it if needed.
+    fn mpv_load(&mut self, url: &str);
+    /// Sends [`Message::Refill`] after `delay`.
+    fn refill_after(&mut self, delay: Duration);
+    /// Fetches a cover; it comes as [`Message::Cover`].
+    fn fetch_cover(&mut self, id: &str);
+    /// Now.
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        stop(&self.send);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+struct Stream {
+    /// Empty: yt-dlp failed, mpv tries the watch page itself.
+    url: String,
+    expiry: Instant,
 }
 
-/// Sends commands from any thread.
-#[derive(Clone)]
-pub struct CommandSender(Sender<Message>, Arc<AtomicBool>, Arc<Mutex<Arc<Snapshot>>>);
-
-impl CommandSender {
-    /// Asks the engine for something.
-    pub fn send(&self, command: Command) {
-        let _ = self.0.send(Message::Ui(command));
-    }
-
-    /// As [`Handle::set_hidden`].
-    pub fn set_hidden(&self, hidden: bool) {
-        self.1.store(hidden, Ordering::Relaxed);
-    }
-
-    /// The latest state, as [`Handle::snapshot`].
-    pub fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    /// Stops the engine and mpv, waiting until they are.
-    pub fn stop(&self) {
-        stop(&self.0);
-    }
+/// What a genre request in flight is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GenreStage {
+    /// The page or search listing its playlists; `community` for users' playlists.
+    Page { community: bool },
+    /// One of its playlists' songs.
+    Playlist,
 }
 
-fn stop(send: &Sender<Message>) {
-    let (done, wait) = mpsc::channel();
-    if send.send(Message::Quit(done)).is_ok() {
-        let _ = wait.recv_timeout(Duration::from_secs(2));
-    }
-}
+/// The radio itself, as `Backend`.
+pub struct Backend<I: Io> {
+    io: I,
+    i18n: I18n,
+    settings: settings::Shared,
+    rng: SplitMix64,
+    next_token: u64,
 
-struct Engine {
-    repaint: Repaint,
-    hidden: Arc<AtomicBool>,
-    send: Sender<Message>,
-    shared: Arc<Mutex<Arc<Snapshot>>>,
-    view: Snapshot,
-    radio: RadioQueue<SplitMix64>,
-    /// Bumped by each new radio, so a late answer for an old one is dropped.
-    generation: u64,
-    radio_on: bool,
-    mix_pending: bool,
+    fetch: Option<u64>,
+    mix_request: Option<u64>,
+    search_request: Option<u64>,
+    playlist_search_request: Option<u64>,
+    genres_request: Option<u64>,
+    genre_request: Option<(u64, GenreStage)>,
+
+    genres: Vec<Genre>,
+    catalog_regions: Vec<String>,
+    catalog_region: String,
+    catalog: Vec<Genre>,
+    query: String,
+    language: String,
+    genre: Genre,
+    genre_playlists: Vec<String>,
+    genre_seeds: Vec<Track>,
+    results: Vec<Track>,
+    playlists: Vec<Playlist>,
+
+    resolving: bool,
+    resolving_id: String,
+    resolve_killed: bool,
+    streams: HashMap<String, Stream>,
+    awaiting_stream: bool,
+
+    playlist_url: String,
+    status: String,
+    error: String,
+    error_clears_on_play: bool,
     failures: u32,
-    /// Play as soon as a track is queued.
-    waiting: bool,
+    play_failures: u32,
+    mix_seed: Track,
+    chain: bool,
+    radio: RadioQueue<SplitMix64>,
+    current: Track,
     history: Vec<Track>,
-    streams: HashMap<String, String>,
-    resolving: Option<String>,
-    /// The current track waits for its stream.
-    awaiting: bool,
-    mpv: Option<Mpv>,
+    waiting: bool,
+    paused: bool,
+    loaded_stream: bool,
+    resuming: bool,
+    normalize: bool,
+    position: i64,
+    duration: i64,
+    volume: i64,
+    resume_at: i64,
+    cover: Option<(String, Arc<Cover>)>,
     demo: bool,
+
+    changed: u32,
 }
 
-impl Engine {
-    fn new(
-        repaint: Repaint,
-        send: Sender<Message>,
-        shared: Arc<Mutex<Arc<Snapshot>>>,
-        hidden: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            repaint,
-            hidden,
-            send,
-            shared,
-            view: Snapshot { volume: 100.0, ..Snapshot::default() },
-            radio: RadioQueue::new(Mode::Chain, SplitMix64::from_entropy()),
-            generation: 0,
-            radio_on: false,
-            mix_pending: false,
-            failures: 0,
-            waiting: false,
-            history: Vec::new(),
+impl<I: Io> Backend<I> {
+    /// The radio as the settings left it, with nothing playing.
+    pub fn new(io: I, i18n: I18n, settings: settings::Shared) -> Self {
+        let (playlist_url, volume, normalize, disliked) = {
+            let s = settings.lock();
+            (
+                s.string("playlistUrl"),
+                s.int("volume", 80).clamp(0, 100),
+                s.bool("normalize", true),
+                s.strings("disliked"),
+            )
+        };
+        let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::from_entropy());
+        for id in disliked {
+            radio.dislike(id);
+        }
+        let mut backend = Self {
+            io,
+            i18n,
+            settings,
+            rng: SplitMix64::from_entropy(),
+            next_token: 0,
+            fetch: None,
+            mix_request: None,
+            search_request: None,
+            playlist_search_request: None,
+            genres_request: None,
+            genre_request: None,
+            genres: Vec::new(),
+            catalog_regions: Vec::new(),
+            catalog_region: String::new(),
+            catalog: Vec::new(),
+            query: String::new(),
+            language: String::new(),
+            genre: Genre::default(),
+            genre_playlists: Vec::new(),
+            genre_seeds: Vec::new(),
+            results: Vec::new(),
+            playlists: Vec::new(),
+            resolving: false,
+            resolving_id: String::new(),
+            resolve_killed: false,
             streams: HashMap::new(),
-            resolving: None,
-            awaiting: false,
-            mpv: None,
+            awaiting_stream: false,
+            playlist_url,
+            status: String::new(),
+            error: String::new(),
+            error_clears_on_play: false,
+            failures: 0,
+            play_failures: 0,
+            mix_seed: Track::default(),
+            chain: false,
+            radio,
+            current: Track::default(),
+            history: Vec::new(),
+            waiting: false,
+            paused: false,
+            loaded_stream: false,
+            resuming: false,
+            normalize,
+            position: 0,
+            duration: 0,
+            volume,
+            resume_at: 0,
+            cover: None,
             demo: false,
-        }
+            changed: 0,
+        };
+        backend.io.mpv_command(json!(["set_property", "volume", volume]));
+        backend.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
+        backend
     }
 
-    fn run(mut self, receive: &Receiver<Message>) {
-        loop {
-            let message = match receive.recv_timeout(Duration::from_secs(1)) {
-                Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) if self.demo => Message::Tick,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            if let Message::Quit(done) = message {
-                self.mpv = None;
-                let _ = done.send(());
-                return;
-            }
-            self.handle(message);
-        }
+    /// The effects, for tests.
+    pub fn io(&mut self) -> &mut I {
+        &mut self.io
     }
 
-    /// Runs `work` on a thread and posts its result back.
-    fn spawn(&self, work: impl FnOnce() -> Message + Send + 'static) {
-        let send = self.send.clone();
-        thread::spawn(move || {
-            let _ = send.send(work());
-        });
+    fn token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
     }
 
-    fn publish(&mut self) {
-        self.view.upcoming = self.radio.queue().iter().take(50).cloned().collect();
-        let snapshot = Arc::new(self.view.clone());
-        *self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&snapshot);
-        if !self.hidden.load(Ordering::Relaxed) {
-            (self.repaint)(&snapshot);
-        }
+    fn emit(&mut self, bits: u32) {
+        self.changed |= bits;
     }
 
-    fn handle(&mut self, message: Message) {
+    fn tr(&self, source: &str) -> String {
+        self.i18n.tr(source)
+    }
+
+    /// Handles one message.
+    pub fn handle(&mut self, message: Message) {
         match message {
-            Message::Ui(command) => self.command(command),
-            Message::Searched(query, result) => {
-                self.view.status.clear();
-                match result {
-                    Ok(tracks) if tracks.is_empty() => {
-                        self.view.error = format!("Nothing found for \u{201c}{query}\u{201d}.")
-                    }
-                    Ok(tracks) => self.view.results = tracks,
-                    Err(e) => self.view.error = e,
-                }
-            }
-            Message::Playlist(generation, result) if generation == self.generation => {
-                self.view.status.clear();
-                match result {
-                    Ok(seeds) if !seeds.is_empty() => {
-                        self.view.status = format!("{} tracks in playlist", seeds.len());
-                        self.radio.set_seeds(seeds);
-                        self.radio_on = true;
-                        self.refill();
-                    }
-                    Ok(_) => self.view.error = "That playlist has no playable tracks.".into(),
-                    Err(e) => self.view.error = format!("Couldn't load the playlist: {e}"),
-                }
-            }
-            Message::Mix(generation, seed, result) if generation == self.generation => {
-                self.mix_pending = false;
-                match result {
-                    Ok(mix) => {
-                        self.failures = 0;
-                        self.view.error.clear();
-                        self.radio.add_radio(&seed, &mix);
-                        self.queue_changed();
-                        self.refill();
-                    }
-                    Err(e) => {
-                        self.failures += 1;
-                        if self.failures >= 3 {
-                            self.view.error = e;
-                        }
-                        // Offline, retrying at once fails at once; waiting rides out a reconnect.
-                        let wait = Duration::from_secs(5 * u64::from(self.failures.min(6)));
-                        self.spawn(move || {
-                            thread::sleep(wait);
-                            Message::Retry(generation)
-                        });
-                    }
-                }
-            }
-            Message::Retry(generation) if generation == self.generation => self.refill(),
-            Message::Resolved(id, result) => {
-                self.resolving = None;
-                let current = id == self.view.current.id;
-                match result {
-                    Ok(url) => {
-                        if current && self.awaiting {
-                            self.awaiting = false;
-                            self.load(&url);
-                        }
-                        self.streams.insert(id, url);
-                    }
-                    // The watch page is the fallback: mpv's ytdl_hook resolves it itself.
-                    Err(_) if current && self.awaiting => {
-                        self.awaiting = false;
-                        self.load(&tools::watch_url(&id));
-                    }
-                    Err(_) => {}
-                }
-                self.resolve_next();
-            }
-            Message::Cover(id, image) if id == self.view.current.id => self.view.cover = image.map(|i| (id, i)),
-            // The clock shows whole seconds: a repaint for each of mpv's position ticks would show nothing new.
-            Message::Mpv(mpv::Event::Position(seconds)) => {
-                let shown = self.view.position.floor();
-                self.view.position = seconds;
-                if seconds.floor() == shown {
-                    return;
-                }
-            }
+            Message::Command(command) => self.command(command),
+            Message::Reply(token, result) => self.reply(token, result),
+            Message::Fetched(token, outcome) => self.playlist_loaded(token, outcome),
+            Message::Resolved(outcome) => self.resolve_finished(outcome),
             Message::Mpv(event) => self.mpv_event(event),
+            Message::Refill => self.refill(),
+            Message::Cover(id, cover) => {
+                if id == self.current.id {
+                    self.cover = cover.map(|c| (id, c));
+                    self.emit(changed::COVER);
+                }
+            }
             Message::Tick => {
-                self.view.position = (self.view.position + 1.0) % self.view.duration.max(1.0);
-            }
-            _ => return,
-        }
-        self.publish();
-    }
-
-    fn command(&mut self, command: Command) {
-        match command {
-            Command::Submit(text) => {
-                let text = text.trim().to_owned();
-                if text.is_empty() || self.demo {
-                    return;
-                }
-                self.view.error.clear();
-                if is_link(&text) {
-                    self.new_radio(Mode::Playlist);
-                    self.view.status = "Loading the playlist…".into();
-                    let generation = self.generation;
-                    self.spawn(move || Message::Playlist(generation, tools::playlist(&text)));
-                } else {
-                    self.view.status = "Searching…".into();
-                    self.spawn(move || {
-                        let result = net::search(&text);
-                        Message::Searched(text, result)
-                    });
-                }
-            }
-            Command::PlayResult(index) => {
-                let Some(song) = self.view.results.get(index).cloned() else { return };
-                self.view.results.clear();
-                if self.demo {
-                    return;
-                }
-                self.new_radio(Mode::Chain);
-                self.radio.set_seeds(vec![song.clone()]);
-                self.radio.set_chain_seed(song);
-                self.radio_on = true;
-                self.refill();
-            }
-            Command::ClearResults => self.view.results.clear(),
-            Command::TogglePause => self.mpv_command(serde_json::json!(["cycle", "pause"])),
-            Command::Next => self.play_next(),
-            Command::Previous => {
-                if let Some(track) = self.history.pop() {
-                    let current = std::mem::take(&mut self.view.current);
-                    if !current.id.is_empty() {
-                        self.radio.push_front(current);
-                    }
-                    self.play(track, false);
-                }
-            }
-            Command::Dislike => {
-                let id = self.view.current.id.clone();
-                if !id.is_empty() {
-                    self.radio.dislike(id);
-                    self.play_next();
-                }
-            }
-            Command::Seek(by) => self.mpv_command(serde_json::json!(["seek", by, "relative"])),
-            Command::SeekTo(at) => self.mpv_command(serde_json::json!(["seek", at, "absolute"])),
-            Command::PlayUrl(url) => {
-                self.view.current = Track::new("direct", url.clone(), "");
-                self.view.position = 0.0;
-                self.load(&url);
-            }
-            Command::Volume(by) => {
-                let volume = (self.view.volume + by).clamp(0.0, 130.0);
-                self.mpv_command(serde_json::json!(["set_property", "volume", volume]));
+                self.position = (self.position + 1) % self.duration.max(1);
+                self.emit(changed::POSITION);
             }
         }
     }
 
-    fn new_radio(&mut self, mode: Mode) {
-        self.generation += 1;
-        self.radio = RadioQueue::new(mode, SplitMix64::from_entropy());
-        self.view.from_playlist = mode == Mode::Playlist;
-        self.radio_on = false;
-        self.mix_pending = false;
-        self.failures = 0;
-        self.waiting = true;
-    }
-
-    /// Asks for the next seed's mix once the queue runs low (`Backend::refill`).
-    fn refill(&mut self) {
-        if !self.radio_on || self.mix_pending || self.radio.queue().len() >= LOW_WATER {
+    /// Runs a command.
+    pub fn command(&mut self, command: Command) {
+        // The demo has no network and no mpv: only what the window itself shows works.
+        let local = matches!(
+            command,
+            Command::TogglePause
+                | Command::SetLanguage(_)
+                | Command::ClearResults
+                | Command::ChangeVolume(_)
+                | Command::SetVolume(_)
+                | Command::SetNormalize(_)
+        );
+        if self.demo && !local {
             return;
         }
-        let seed = if self.radio.mode() == Mode::Chain {
+        match command {
+            Command::Submit(text) => self.submit(&text),
+            Command::ClearResults => self.clear_results(),
+            Command::PlaySimilar(index) => self.play_similar(index),
+            Command::LoadGenres => self.load_genres(),
+            Command::PlayQuery(query) => self.play_query(&query),
+            Command::PlayPlaylist(index) => self.play_playlist(index),
+            Command::PlayGenre(index) => self.play_genre(index),
+            Command::PlayId(id) => self.play_id(&id),
+            Command::Resume => self.resume(),
+            Command::TogglePause => self.toggle_pause(),
+            Command::Play if !self.playing() => self.toggle_pause(),
+            Command::Pause if self.playing() => self.toggle_pause(),
+            Command::Play | Command::Pause => {}
+            Command::Next => self.next(),
+            Command::Previous => self.previous(),
+            Command::Dislike => self.dislike(),
+            Command::PlayQueued(index) => self.play_queued(index),
+            Command::Seek(seconds) => self.seek(seconds),
+            Command::SeekTo(seconds) => self.seek_to(seconds),
+            Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
+            Command::SetVolume(volume) => self.set_volume(volume),
+            Command::SetNormalize(on) => self.set_normalize(on),
+            Command::SetLanguage(language) => self.set_language(&language),
+            Command::PlayUrl(url) => {
+                self.current = Track::new("file", url.clone(), "");
+                self.loaded_stream = true;
+                self.io.mpv_load(&url);
+                self.emit(changed::CURRENT | changed::PLAYING);
+            }
+        }
+    }
+
+    /// A track is loaded and not paused.
+    pub fn playing(&self) -> bool {
+        !self.current.id.is_empty() && !self.paused
+    }
+
+    /// The track playing.
+    pub fn current(&self) -> &Track {
+        &self.current
+    }
+
+    /// The upcoming tracks.
+    pub fn queue(&self) -> Vec<Track> {
+        self.radio.queue().iter().cloned().collect()
+    }
+
+    /// The radio's queue, for tests that set it up as `Backend`'s did.
+    pub fn radio(&mut self) -> &mut RadioQueue<SplitMix64> {
+        &mut self.radio
+    }
+
+    /// As `Backend::addRadio`, for tests.
+    pub fn add_radio(&mut self, seed: &Track, mix: &[Track]) {
+        self.radio.set_current(self.current.clone());
+        let update = self.radio.add_radio(seed, mix);
+        if update.named_current {
+            self.current.title.clone_from(&self.radio.current().title);
+            self.current.artist.clone_from(&self.radio.current().artist);
+            self.emit(changed::CURRENT);
+        }
+        self.queue_changed();
+    }
+
+    /// The status line.
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// The error line.
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    /// The mood or genre playing.
+    pub fn genre(&self) -> &str {
+        &self.genre.title
+    }
+
+    /// Changes since the last call, as [`changed`] bits.
+    pub fn take_changes(&mut self) -> u32 {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The state as the window shows it; lists that didn't change are shared with `previous`.
+    pub fn snapshot(&self, previous: &Snapshot, changed: u32) -> Snapshot {
+        let share = |bit: u32| changed & bit == 0;
+        Snapshot {
+            current: self.current.clone(),
+            playing: self.playing(),
+            position: self.position,
+            duration: self.duration,
+            volume: self.volume,
+            normalize: self.normalize,
+            status: self.status.clone(),
+            error: self.error.clone(),
+            upcoming: if share(changed::UPCOMING) {
+                Arc::clone(&previous.upcoming)
+            } else {
+                Arc::new(self.radio.queue().iter().cloned().collect())
+            },
+            results: if share(changed::RESULTS) {
+                Arc::clone(&previous.results)
+            } else {
+                Arc::new(self.results.clone())
+            },
+            playlists: if share(changed::RESULTS) {
+                Arc::clone(&previous.playlists)
+            } else {
+                Arc::new(self.playlists.clone())
+            },
+            query: self.query.clone(),
+            genres: if share(changed::GENRES) { Arc::clone(&previous.genres) } else { Arc::new(self.genre_sections()) },
+            loading_genres: self.genres_request.is_some(),
+            genre: self.genre.title.clone(),
+            playlist_url: self.playlist_url.clone(),
+            has_previous: !self.history.is_empty(),
+            cover: self.cover.clone(),
+            changed,
+        }
+    }
+
+    /// Saves where the track is, as `~Backend` does.
+    pub fn shutdown(&mut self) {
+        if !self.current.id.is_empty() && !self.demo {
+            self.settings.lock().set("last/position", self.position.max(self.resume_at));
+        }
+        self.io.kill_fetch();
+        self.io.kill_resolve();
+    }
+
+    /// The catalog's sections, then Drift's own, numbered on from the catalog's.
+    fn genre_sections(&self) -> Vec<GenreSection> {
+        let mut sections: Vec<GenreSection> = Vec::new();
+        for (index, genre) in self.genres.iter().enumerate() {
+            if sections.last().is_none_or(|s| s.title != genre.section) {
+                sections.push(GenreSection { title: genre.section.clone(), genres: Vec::new() });
+            }
+            if let Some(section) = sections.last_mut() {
+                section.genres.push((genre.title.clone(), index));
+            }
+        }
+        sections.push(GenreSection {
+            title: self.tr("More genres"),
+            genres: MORE_GENRES
+                .iter()
+                .enumerate()
+                .map(|(i, (title, _))| (self.tr(title), self.genres.len() + i))
+                .collect(),
+        });
+        sections
+    }
+
+    fn set_language(&mut self, language: &str) {
+        if language == self.language {
+            return;
+        }
+        self.language = language.to_owned();
+        if self.demo {
+            self.emit(changed::GENRES);
+            return;
+        }
+        let loaded = !self.genres.is_empty() || self.genres_request.is_some();
+        self.genres_request = None;
+        self.catalog.clear();
+        self.genres.clear();
+        self.emit(changed::GENRES);
+        if loaded {
+            self.load_genres();
+        }
+    }
+
+    /// The songs that lead the radio in turn, as `Backend::setSeeds`.
+    pub fn set_seeds(&mut self, seeds: Vec<Track>) {
+        self.radio.set_seeds(seeds);
+    }
+
+    fn set_mode(&mut self) {
+        let mode = if self.chain {
+            Mode::Chain
+        } else if !self.genre.title.is_empty() {
+            Mode::Genre
+        } else {
+            Mode::Playlist
+        };
+        self.radio.set_mode(mode);
+    }
+
+    fn reset(&mut self) {
+        if self.fetch.take().is_some() {
+            self.io.kill_fetch();
+        }
+        self.abort_mix();
+        self.genre_request = None;
+        self.genre_playlists.clear();
+        self.genre_seeds.clear();
+        if !std::mem::take(&mut self.genre).title.is_empty() {
+            self.emit(changed::GENRE);
+        }
+        self.set_seeds(Vec::new());
+        self.radio.clear();
+        self.chain = false;
+        self.set_mode();
+        self.failures = 0;
+        self.waiting = false;
+        self.resuming = false;
+        self.set_error("", false);
+        self.emit(changed::UPCOMING);
+    }
+
+    fn submit(&mut self, text: &str) {
+        if is_link(text) {
+            self.start(text);
+        } else {
+            self.search(text);
+        }
+    }
+
+    fn search(&mut self, input: &str) {
+        let query = input.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.search_request = None;
+        self.playlist_search_request = None;
+        self.set_error("", false);
+        self.set_status(&self.tr("Searching…"));
+        self.query = query.to_owned();
+        self.results.clear();
+        self.playlists.clear();
+        let token = self.token();
+        self.search_request = Some(token);
+        self.io.post(token, Request::new("search", json!({"query": query, "params": SONGS})));
+        let token = self.token();
+        self.playlist_search_request = Some(token);
+        self.io.post(token, Request::new("search", json!({"query": query, "params": ALL_PLAYLISTS})));
+    }
+
+    /// Said once both searches are in.
+    fn nothing_found(&mut self) {
+        if self.search_request.is_none()
+            && self.playlist_search_request.is_none()
+            && self.results.is_empty()
+            && self.playlists.is_empty()
+        {
+            self.set_status(&self.tr("Nothing found."));
+        }
+    }
+
+    fn clear_results(&mut self) {
+        self.playlist_search_request = None;
+        self.results.clear();
+        self.playlists.clear();
+        self.emit(changed::RESULTS);
+    }
+
+    fn play_similar(&mut self, index: usize) {
+        if let Some(song) = self.results.get(index).cloned() {
+            self.play_song(song);
+        }
+    }
+
+    fn load_genres(&mut self) {
+        if !self.genres.is_empty() || self.genres_request.is_some() {
+            return;
+        }
+        self.catalog_regions = std::iter::once(String::new()).chain(REGIONS.iter().map(|r| (*r).to_owned())).collect();
+        self.catalog.clear();
+        self.fetch_catalog();
+        self.emit(changed::GENRES);
+    }
+
+    fn fetch_catalog(&mut self) {
+        let region = self.catalog_regions.remove(0);
+        let language = if self.language.is_empty() { "en".to_owned() } else { self.language.clone() };
+        let token = self.token();
+        self.genres_request = Some(token);
+        let request = Request {
+            endpoint: "browse",
+            body: json!({"browseId": "FEmusic_moods_and_genres"}),
+            language,
+            region: region.clone(),
+        };
+        self.catalog_region = region;
+        self.io.post(token, request);
+    }
+
+    fn catalog_loaded(&mut self, result: Result<Vec<u8>, String>) {
+        self.genres_request = None;
+        if let Ok(json) = &result {
+            drift_core::merge_genres(&mut self.catalog, &simd::parse_genres(json), &self.catalog_region);
+        }
+        if !self.catalog_regions.is_empty() {
+            self.fetch_catalog();
+            return;
+        }
+        if self.catalog.is_empty() {
+            let error = match &result {
+                Err(e) => arg(&self.tr("Couldn't load moods and genres: %1"), &[e]),
+                Ok(_) => self.tr("YouTube Music returned no moods or genres."),
+            };
+            self.set_error(&error, false);
+        }
+        self.genres = std::mem::take(&mut self.catalog);
+        self.emit(changed::GENRES);
+    }
+
+    fn play_genre(&mut self, index: usize) {
+        if let Some(genre) = self.genres.get(index).cloned() {
+            self.start_genre(genre);
+        } else if let Some((title, query)) = index.checked_sub(self.genres.len()).and_then(|i| MORE_GENRES.get(i)) {
+            let genre = Genre { title: self.tr(title), query: (*query).to_owned(), ..Genre::default() };
+            self.start_genre(genre);
+        }
+    }
+
+    fn play_query(&mut self, input: &str) {
+        let query = input.trim();
+        let mut chars = query.chars();
+        if let Some(first) = chars.next() {
+            let title = first.to_uppercase().chain(chars).collect();
+            self.start_genre(Genre { title, query: query.to_owned(), ..Genre::default() });
+        }
+    }
+
+    fn play_playlist(&mut self, index: usize) {
+        if let Some(playlist) = self.playlists.get(index).cloned() {
+            self.start_genre(Genre { title: playlist.title, playlist: playlist.id, ..Genre::default() });
+        }
+    }
+
+    /// Endless radio of a mood or genre; by value, as a retry passes the one playing.
+    pub fn start_genre(&mut self, genre: Genre) {
+        if genre.title.is_empty() || (genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty()) {
+            return;
+        }
+        self.clear_results();
+        self.reset();
+        self.genre = genre.clone();
+        self.set_mode();
+        self.emit(changed::GENRE);
+        self.set_status(&arg(&self.tr("Loading %1…"), &[&genre.title]));
+        if !genre.playlist.is_empty() {
+            self.genre_playlists = vec![genre.playlist];
+            self.fetch_genre_playlist();
+            return;
+        }
+        let request = if genre.params.is_empty() {
+            Request::new("search", json!({"query": genre.query, "params": FEATURED_PLAYLISTS}))
+        } else {
+            Request {
+                endpoint: "browse",
+                body: json!({"browseId": "FEmusic_moods_and_genres_category", "params": genre.params}),
+                language: "en".into(),
+                region: genre.region,
+            }
+        };
+        let token = self.token();
+        self.genre_request = Some((token, GenreStage::Page { community: false }));
+        self.io.post(token, request);
+    }
+
+    fn genre_page_loaded(&mut self, community: bool, result: Result<Vec<u8>, String>) {
+        match result {
+            Ok(json) => {
+                for id in simd::parse_genre_playlists(&json) {
+                    if !self.genre_playlists.contains(&id) {
+                        self.genre_playlists.push(id);
+                    }
+                }
+            }
+            Err(e) if self.genre_playlists.is_empty() => {
+                self.resuming = false;
+                self.set_status("");
+                let error = arg(&self.tr("Couldn't load %1: %2"), &[&self.genre.title, &e]);
+                self.set_error(&error, false);
+                return;
+            }
+            Err(_) => {}
+        }
+        if !self.genre.query.is_empty() && !community && self.genre_playlists.len() < GENRE_PLAYLISTS {
+            // A niche genre has few playlists of YouTube Music's own; its listeners' fill in.
+            let token = self.token();
+            self.genre_request = Some((token, GenreStage::Page { community: true }));
+            let body = json!({"query": self.genre.query, "params": COMMUNITY_PLAYLISTS});
+            self.io.post(token, Request::new("search", body));
+            return;
+        }
+        // A genre's page lists its playlists in no particular order, a search by how well they match.
+        if self.genre.query.is_empty() {
+            self.rng.shuffle(&mut self.genre_playlists);
+        }
+        self.genre_playlists.truncate(GENRE_PLAYLISTS);
+        self.fetch_genre_playlist();
+    }
+
+    fn fetch_genre_playlist(&mut self) {
+        if self.genre_playlists.is_empty() {
+            self.genre_seeds_loaded();
+            return;
+        }
+        let id = self.genre_playlists.remove(0);
+        let token = self.token();
+        self.genre_request = Some((token, GenreStage::Playlist));
+        self.io.post(token, Request::new("next", json!({"playlistId": id, "isAudioOnly": true})));
+    }
+
+    fn genre_playlist_loaded(&mut self, result: Result<Vec<u8>, String>) {
+        match result {
+            Ok(json) => self.genre_seeds.extend(simd::parse_radio(&json)),
+            Err(e) if self.genre_playlists.is_empty() && self.genre_seeds.is_empty() => {
+                self.resuming = false;
+                self.set_status("");
+                let error = arg(&self.tr("Couldn't load %1: %2"), &[&self.genre.title, &e]);
+                self.set_error(&error, false);
+                return;
+            }
+            Err(_) => {}
+        }
+        self.fetch_genre_playlist();
+    }
+
+    fn genre_seeds_loaded(&mut self) {
+        // Curated playlists share their hits; each song leads the radio once.
+        let mut keys = std::collections::HashSet::new();
+        let seeds: Vec<Track> = std::mem::take(&mut self.genre_seeds)
+            .into_iter()
+            .filter(|track| keys.insert(song_key(track)))
+            .map(|mut track| {
+                track.from_playlist = true;
+                track
+            })
+            .collect();
+        self.set_status("");
+        if seeds.is_empty() {
+            self.resuming = false;
+            let error = arg(&self.tr("%1 has no playable tracks."), &[&self.genre.title]);
+            self.set_error(&error, false);
+            return;
+        }
+        self.set_seeds(seeds);
+        if !std::mem::take(&mut self.resuming) {
+            self.waiting = true;
+        }
+        self.refill();
+    }
+
+    fn play_id(&mut self, id: &str) {
+        self.play_song(Track { id: id.to_owned(), ..Track::default() });
+    }
+
+    fn resume(&mut self) {
+        let (saved, from_playlist, position, saved_genre, chain) = {
+            let s = self.settings.lock();
+            (
+                s.strings("last/track"),
+                s.bool("last/fromPlaylist", false),
+                s.int("last/position", 0),
+                s.strings("last/genre"),
+                s.bool("last/chain", true),
+            )
+        };
+        if saved.len() != 3 || saved[0].is_empty() {
+            return;
+        }
+        let track = Track {
+            id: saved[0].clone(),
+            title: saved[1].clone(),
+            artist: saved[2].clone(),
+            from_playlist,
+            ..Track::default()
+        };
+        let part = |i: usize| saved_genre.get(i).cloned().unwrap_or_default();
+        let genre = Genre {
+            title: part(0),
+            params: part(1),
+            query: part(2),
+            region: part(3),
+            playlist: part(4),
+            ..Genre::default()
+        };
+        let has_genre = !genre.title.is_empty()
+            && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty());
+        if chain || (!has_genre && self.playlist_url.is_empty()) {
+            self.play_song(track);
+        } else {
+            // The track plays while the playlist or genre loads, whose songs then follow it.
+            if has_genre {
+                self.start_genre(genre);
+            } else {
+                let url = self.playlist_url.clone();
+                self.start(&url);
+            }
+            self.resuming = true;
+            self.radio.mark_seen(&track);
+            self.radio.push_back(track);
+            self.play_next();
+        }
+        self.resume_at = position;
+    }
+
+    fn play_song(&mut self, song: Track) {
+        // Picking a song by hand takes back its dislike; nothing else undoes X.
+        if self.radio.undislike(&song.id) {
+            self.save_dislikes();
+        }
+        self.clear_results();
+        self.reset();
+        self.set_seeds(vec![song.clone()]);
+        self.chain = true;
+        self.set_mode();
+        self.radio.set_chain_seed(song);
+        self.waiting = true;
+        self.refill();
+    }
+
+    fn save_dislikes(&mut self) {
+        let mut disliked: Vec<String> = self.radio.disliked().iter().cloned().collect();
+        disliked.sort();
+        self.settings.lock().set("disliked", disliked);
+    }
+
+    fn start(&mut self, input: &str) {
+        let url = input.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        self.playlist_url.clone_from(&url);
+        self.settings.lock().set("playlistUrl", url.as_str());
+        self.emit(changed::PLAYLIST_URL);
+        self.clear_results();
+        self.reset();
+        self.set_status(&self.tr("Loading playlist…"));
+        let token = self.token();
+        self.fetch = Some(token);
+        self.io.fetch_playlist(token, &url);
+    }
+
+    fn playlist_loaded(&mut self, token: u64, outcome: Outcome) {
+        if self.fetch != Some(token) {
+            return;
+        }
+        self.fetch = None;
+        let (ok, seeds, stderr) = match outcome {
+            Outcome::FailedToStart => {
+                self.set_status("");
+                let error = if cfg!(target_os = "macos") {
+                    self.tr("yt-dlp isn't installed. Install it with: brew install yt-dlp")
+                } else {
+                    self.tr("yt-dlp isn't installed. Install it with: omarchy-pkg-add yt-dlp")
+                };
+                self.set_error(&error, false);
+                return;
+            }
+            Outcome::Finished { success, stdout, stderr } => {
+                let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
+                (success, seeds, stderr)
+            }
+        };
+        if seeds.is_empty() {
+            self.set_status("");
+            let error = if ok {
+                self.tr("That playlist has no playable tracks.")
+            } else {
+                arg(&self.tr("Couldn't load the playlist: %1"), &[&tools::last_line(&stderr)])
+            };
+            self.set_error(&error, false);
+            return;
+        }
+        let count = seeds.len() as i64;
+        self.set_seeds(seeds);
+        self.set_status(&self.i18n.trn("%n tracks in playlist", count));
+        if !std::mem::take(&mut self.resuming) {
+            self.waiting = true;
+        }
+        self.refill();
+    }
+
+    fn reply(&mut self, token: u64, result: Result<Vec<u8>, String>) {
+        if self.mix_request == Some(token) {
+            self.mix_request = None;
+            self.mix_loaded(result);
+        } else if self.search_request == Some(token) {
+            self.search_request = None;
+            self.set_status("");
+            match result {
+                Err(e) => {
+                    let error = arg(&self.tr("Couldn't search YouTube Music: %1"), &[&e]);
+                    self.set_error(&error, false);
+                }
+                Ok(json) => {
+                    self.results = simd::parse_search(&json);
+                    self.nothing_found();
+                    self.emit(changed::RESULTS);
+                }
+            }
+        } else if self.playlist_search_request == Some(token) {
+            self.playlist_search_request = None;
+            // The songs' search says what went wrong; the playlists are an extra.
+            if let Ok(json) = result {
+                self.playlists = simd::parse_playlists(&json);
+            }
+            self.nothing_found();
+            self.emit(changed::RESULTS);
+        } else if self.genres_request == Some(token) {
+            self.catalog_loaded(result);
+        } else if let Some((pending, stage)) = self.genre_request
+            && pending == token
+        {
+            self.genre_request = None;
+            match stage {
+                GenreStage::Page { community } => self.genre_page_loaded(community, result),
+                GenreStage::Playlist => self.genre_playlist_loaded(result),
+            }
+        }
+    }
+
+    fn mix_loaded(&mut self, result: Result<Vec<u8>, String>) {
+        let mix = match &result {
+            Ok(json) => simd::parse_radio(json),
+            Err(_) => Vec::new(),
+        };
+        if !mix.is_empty() {
+            if std::mem::take(&mut self.failures) >= MAX_FAILURES {
+                self.set_error("", false);
+            }
+            let seed = self.mix_seed.clone();
+            self.add_radio(&seed, &mix);
+            self.refill();
+            return;
+        }
+        self.failures += 1;
+        if self.failures >= MAX_FAILURES {
+            let error = match &result {
+                Err(e) => arg(&self.tr("Couldn't reach YouTube Music: %1"), &[e]),
+                Ok(_) => self.tr("YouTube Music returned no tracks."),
+            };
+            self.set_error(&error, false);
+        }
+        // Offline, retrying at once fails at once; waiting rides out a Wi-Fi reconnect.
+        self.io.refill_after(Duration::from_secs(5 * u64::from(self.failures.min(6))));
+    }
+
+    fn refill(&mut self) {
+        if !self.radio.has_seeds() || self.mix_request.is_some() || self.radio.queue().len() >= LOW_WATER {
+            return;
+        }
+        let seed = if self.chain {
             self.radio.chain_seed().clone()
         } else {
             match self.radio.next_seed() {
@@ -462,19 +1120,15 @@ impl Engine {
                 None => return,
             }
         };
-        self.mix_pending = true;
-        let generation = self.generation;
-        let for_mix = seed.clone();
-        self.spawn(move || {
-            let result = net::mix(&for_mix);
-            Message::Mix(generation, for_mix, result)
-        });
+        self.fetch_mix(&seed);
+        // A disliked playlist song still leads its mix, it just isn't played itself.
         if self.radio.queue_seed(&seed) {
             self.queue_changed();
         }
     }
 
     fn queue_changed(&mut self) {
+        self.emit(changed::UPCOMING);
         if self.waiting && !self.radio.queue().is_empty() {
             self.play_next();
         } else {
@@ -483,107 +1137,350 @@ impl Engine {
     }
 
     fn play_next(&mut self) {
-        match self.radio.pop_next() {
-            Some(track) => self.play(track, true),
-            None => self.waiting = true,
-        }
-        self.refill();
-    }
-
-    fn play(&mut self, track: Track, remember: bool) {
-        let previous = std::mem::replace(&mut self.view.current, track.clone());
-        if remember && !previous.id.is_empty() {
-            self.history.push(previous);
+        let Some(next) = self.radio.pop_next() else {
+            self.waiting = true;
+            self.set_status(&self.tr("Finding the next track…"));
+            self.refill();
+            return;
+        };
+        self.waiting = false;
+        if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
+            self.history.push(std::mem::take(&mut self.current));
             if self.history.len() > HISTORY {
                 self.history.remove(0);
             }
         }
-        self.radio.set_current(track.clone());
-        self.waiting = false;
-        self.view.position = 0.0;
-        self.view.duration = track.duration;
-        self.view.cover = None;
-        let id = track.id.clone();
-        self.spawn(move || {
-            let image = net::cover(&id);
-            Message::Cover(id, image)
-        });
-        if let Some(url) = self.streams.get(&track.id).cloned() {
-            self.awaiting = false;
-            self.load(&url);
-        } else {
-            self.awaiting = true;
+        self.current = next;
+        self.radio.set_current(self.current.clone());
+        self.resume_at = 0;
+        {
+            let mut s = self.settings.lock();
+            s.set("last/track", vec![self.current.id.clone(), self.current.title.clone(), self.current.artist.clone()]);
+            s.set("last/fromPlaylist", self.current.from_playlist);
+            s.set("last/chain", self.chain);
+            if self.genre.title.is_empty() {
+                s.remove("last/genre");
+            } else {
+                let g = &self.genre;
+                s.set(
+                    "last/genre",
+                    vec![g.title.clone(), g.params.clone(), g.query.clone(), g.region.clone(), g.playlist.clone()],
+                );
+            }
+            s.set("last/position", 0);
+        }
+        self.load_current();
+        self.position = 0;
+        self.duration = self.current.duration as i64;
+        self.set_status("");
+        self.cover = None;
+        let id = self.current.id.clone();
+        self.io.fetch_cover(&id);
+        self.emit(
+            changed::CURRENT
+                | changed::POSITION
+                | changed::DURATION
+                | changed::PLAYING
+                | changed::UPCOMING
+                | changed::COVER,
+        );
+        self.refill();
+        self.resolve_next();
+    }
+
+    fn load_current(&mut self) {
+        self.awaiting_stream = false;
+        let now = self.io.now();
+        if let Some(stream) = self.streams.get(&self.current.id)
+            && (stream.url.is_empty() || stream.expiry > now)
+        {
+            // A resolved stream starts at once; a track yt-dlp failed on gets mpv's own try at its page.
+            self.loaded_stream = !stream.url.is_empty();
+            let url = if self.loaded_stream { stream.url.clone() } else { tools::watch_url(&self.current.id) };
+            self.io.mpv_load(&url);
+            return;
+        }
+        // mpv would run a yt-dlp of its own on the watch page; the track waits for ours instead.
+        self.streams.remove(&self.current.id);
+        self.awaiting_stream = true;
+        self.loaded_stream = false;
+        self.io.mpv_command(json!(["stop"]));
+        self.io.mpv_command(json!(["set_property", "pause", false]));
+        if self.resolving && self.resolving_id != self.current.id {
+            self.resolve_killed = true;
+            self.io.kill_resolve();
+        }
+    }
+
+    fn resolve_finished(&mut self, outcome: Outcome) {
+        self.resolving = false;
+        let id = std::mem::take(&mut self.resolving_id);
+        let url = match outcome {
+            Outcome::FailedToStart => String::new(),
+            Outcome::Finished { stdout, .. } if std::mem::take(&mut self.resolve_killed) => {
+                let _ = stdout;
+                self.resolve_next();
+                return;
+            }
+            Outcome::Finished { success, stdout, .. } => {
+                let text = String::from_utf8_lossy(&stdout);
+                let url = text.lines().next().unwrap_or_default().trim();
+                if success && url.starts_with("http") { url.to_owned() } else { String::new() }
+            }
+        };
+        self.stream_resolved(&id, url);
+    }
+
+    fn stream_resolved(&mut self, id: &str, url: String) {
+        // A failed track is kept too, or resolve_next would start yt-dlp for it again at once.
+        if !id.is_empty() {
+            let expiry = self.io.now() + STREAM_LIFE;
+            self.streams.insert(id.to_owned(), Stream { url, expiry });
+        }
+        if self.awaiting_stream && id == self.current.id {
+            self.load_current();
         }
         self.resolve_next();
     }
 
-    /// One yt-dlp at a time: the current track's stream first, then the next few.
     fn resolve_next(&mut self) {
-        if self.resolving.is_some() || self.demo {
+        if self.resolving || self.demo {
             return;
         }
-        let current = (!self.view.current.id.is_empty()).then_some(&self.view.current);
-        let next = current
-            .into_iter()
-            .chain(self.radio.queue().iter().take(PREFETCH))
-            .find(|t| !self.streams.contains_key(&t.id))
-            .map(|t| t.id.clone());
-        if let Some(id) = next {
-            self.resolving = Some(id.clone());
-            self.spawn(move || {
-                let result = tools::resolve(&id);
-                Message::Resolved(id, result)
-            });
-        }
-    }
-
-    fn load(&mut self, url: &str) {
-        if self.mpv.is_none() {
-            let send = self.send.clone();
-            match Mpv::start(move |event| {
-                let _ = send.send(Message::Mpv(event));
-            }) {
-                Ok(mpv) => self.mpv = Some(mpv),
-                Err(e) => {
-                    self.view.error = e;
-                    return;
-                }
+        let id = if self.awaiting_stream {
+            self.current.id.clone()
+        } else {
+            // Until a watch URL plays, mpv's own yt-dlp is running; a second one doubles the peak memory.
+            if !self.current.id.is_empty() && !self.loaded_stream && self.position == 0 {
+                return;
             }
-        }
-        if let Some(mpv) = &self.mpv {
-            mpv.load(url);
-        }
+            // Only links a skip or P can still reach are worth keeping.
+            let now = self.io.now();
+            let (current, queue, history) = (&self.current, self.radio.queue(), &self.history);
+            self.streams.retain(|id, stream| {
+                stream.expiry > now
+                    && (*id == current.id || queue.iter().any(|t| t.id == *id) || history.iter().any(|t| t.id == *id))
+            });
+            match queue.iter().take(PREFETCH).find(|t| !self.streams.contains_key(&t.id)) {
+                Some(track) => track.id.clone(),
+                None => return,
+            }
+        };
+        self.resolving = true;
+        self.resolving_id.clone_from(&id);
+        self.io.resolve(&id);
     }
 
-    fn mpv_command(&self, args: serde_json::Value) {
-        if let Some(mpv) = &self.mpv {
-            mpv.command(args);
+    fn track_ended(&mut self, failed: bool) {
+        if failed && self.loaded_stream {
+            // A resolved stream link expires after a few hours; try the page instead.
+            self.loaded_stream = false;
+            self.streams.remove(&self.current.id);
+            let url = tools::watch_url(&self.current.id);
+            self.io.mpv_load(&url);
+            return;
         }
+        if failed {
+            self.play_failures += 1;
+            if self.play_failures >= MAX_FAILURES {
+                // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
+                self.set_error(&self.tr("Couldn't play several tracks in a row. Press N to try again."), false);
+                self.current = Track::default();
+                self.radio.set_current(Track::default());
+                self.cover = None;
+                self.emit(changed::CURRENT | changed::PLAYING | changed::COVER);
+                return;
+            }
+            let error = arg(&self.tr("Couldn't play “%1”, skipped it."), &[&self.current.title]);
+            self.set_error(&error, true);
+        }
+        self.play_next();
     }
 
     fn mpv_event(&mut self, event: mpv::Event) {
         match event {
-            mpv::Event::Position(_) => {}
-            mpv::Event::Duration(seconds) if seconds > 0.0 => self.view.duration = seconds,
-            mpv::Event::Duration(_) => {}
-            mpv::Event::Paused(paused) => self.view.paused = paused,
-            mpv::Event::Volume(volume) => self.view.volume = volume,
-            mpv::Event::Ended { error } => {
-                if error {
-                    // An expired or bad link: forget it so a replay resolves afresh.
-                    self.streams.remove(&self.view.current.id);
+            mpv::Event::Position(value) => {
+                let position = value as i64;
+                if self.resume_at > 0 {
+                    let at = std::mem::take(&mut self.resume_at);
+                    self.seek_to(at);
                 }
-                self.play_next();
+                if position > 0 {
+                    self.play_failures = 0;
+                    if self.error_clears_on_play {
+                        self.set_error("", false);
+                    }
+                }
+                if position != self.position {
+                    self.position = position;
+                    self.emit(changed::POSITION);
+                    if position > 0 {
+                        self.resolve_next();
+                    }
+                }
             }
-            mpv::Event::Gone(reason) => {
-                self.mpv = None;
-                self.view.error = format!("mpv stopped: {reason}");
+            mpv::Event::Duration(value) => {
+                if value as i64 != self.duration {
+                    self.duration = value as i64;
+                    self.emit(changed::DURATION);
+                }
+            }
+            mpv::Event::Paused(paused) => {
+                if paused != self.paused {
+                    self.paused = paused;
+                    self.emit(changed::PLAYING);
+                }
+            }
+            mpv::Event::Volume(value) => {
+                if value.round() as i64 != self.volume {
+                    self.volume = value.round() as i64;
+                    self.emit(changed::VOLUME);
+                }
+            }
+            mpv::Event::Ended { error } => self.track_ended(error),
+            mpv::Event::Failed(failure) => {
+                let message = match failure {
+                    Failure::NotInstalled if cfg!(target_os = "macos") => {
+                        self.tr("mpv isn't installed. Install it with: brew install mpv")
+                    }
+                    Failure::NotInstalled => self.tr("mpv isn't installed. Install it with: omarchy-pkg-add mpv"),
+                    Failure::NoConnection => self.tr("Couldn't connect to mpv."),
+                    Failure::Stopped => self.tr("mpv stopped unexpectedly. Press N to try the next track."),
+                };
+                self.set_error(&message, false);
             }
         }
     }
 
-    /// Made-up tracks in several scripts and a fake clock, with no mpv and no network.
-    fn demo(&mut self, cover: Option<Arc<Cover>>) {
+    fn toggle_pause(&mut self) {
+        if self.demo {
+            self.paused = !self.paused;
+            self.emit(changed::PLAYING);
+        } else if !self.current.id.is_empty() {
+            self.io.mpv_command(json!(["set_property", "pause", !self.paused]));
+        } else if self.radio.has_seeds() {
+            self.play_next();
+        } else if !self.genre.title.is_empty() {
+            // The genre's songs failed to load; Play tries again.
+            if self.genre_request.is_none() {
+                let genre = self.genre.clone();
+                self.start_genre(genre);
+            }
+        } else if !self.playlist_url.is_empty() && self.fetch.is_none() {
+            let url = self.playlist_url.clone();
+            self.start(&url);
+        }
+    }
+
+    fn next(&mut self) {
+        self.failures = 0;
+        self.play_failures = 0;
+        self.set_error("", false);
+        if self.radio.has_seeds() {
+            self.play_next();
+        }
+    }
+
+    fn previous(&mut self) {
+        let Some(previous) = self.history.pop() else { return };
+        // The track being left comes back right after the one before it.
+        if !self.current.id.is_empty() {
+            let current = std::mem::take(&mut self.current);
+            self.radio.push_front(current);
+        }
+        self.radio.push_front(previous);
+        self.play_next();
+    }
+
+    fn dislike(&mut self) {
+        if self.current.id.is_empty() {
+            return;
+        }
+        let id = self.current.id.clone();
+        self.radio.dislike(id);
+        self.save_dislikes();
+        self.next();
+    }
+
+    fn fetch_mix(&mut self, seed: &Track) {
+        self.mix_seed = seed.clone();
+        let token = self.token();
+        self.mix_request = Some(token);
+        let body = json!({"videoId": seed.id, "playlistId": format!("RDAMVM{}", seed.id), "isAudioOnly": true});
+        self.io.post(token, Request::new("next", body));
+    }
+
+    fn abort_mix(&mut self) {
+        self.mix_request = None;
+    }
+
+    fn play_queued(&mut self, index: usize) {
+        let Some(track) = self.radio.take_at(index) else { return };
+        // The tracks it replaces were never heard, so other mixes may bring them back.
+        self.radio.drop_unheard();
+        self.radio.push_back(track.clone());
+        // Its own mix comes next; a playlist's seeds take over after it, a song's radio goes on from it.
+        self.abort_mix();
+        self.fetch_mix(&track);
+        if self.chain {
+            self.radio.set_chain_seed(track);
+        }
+        self.next();
+    }
+
+    fn seek(&mut self, seconds: i64) {
+        if !self.current.id.is_empty() {
+            self.io.mpv_command(json!(["seek", seconds, "relative"]));
+        }
+    }
+
+    fn seek_to(&mut self, seconds: i64) {
+        // A track still waiting for its stream has nothing to seek in yet; it starts there instead.
+        if self.awaiting_stream {
+            self.resume_at = seconds;
+        } else if !self.current.id.is_empty() {
+            self.io.mpv_command(json!(["seek", seconds, "absolute"]));
+        }
+    }
+
+    fn set_volume(&mut self, target: i64) {
+        let volume = target.clamp(0, 100);
+        if volume == self.volume {
+            return;
+        }
+        self.volume = volume;
+        self.io.mpv_command(json!(["set_property", "volume", volume]));
+        self.settings.lock().set("volume", volume);
+        self.emit(changed::VOLUME);
+    }
+
+    fn set_normalize(&mut self, normalize: bool) {
+        if normalize == self.normalize {
+            return;
+        }
+        self.normalize = normalize;
+        self.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
+        self.settings.lock().set("normalize", normalize);
+        self.emit(changed::NORMALIZE);
+    }
+
+    fn set_status(&mut self, status: &str) {
+        if status != self.status {
+            status.clone_into(&mut self.status);
+            self.emit(changed::STATUS);
+        }
+    }
+
+    fn set_error(&mut self, error: &str, clears_on_play: bool) {
+        self.error_clears_on_play = clears_on_play;
+        if error != self.error {
+            error.clone_into(&mut self.error);
+            self.emit(changed::ERROR);
+        }
+    }
+
+    /// Made-up tracks in several scripts and a clock, with no mpv and no network, for measuring the window.
+    pub fn demo(&mut self, cover: Option<Arc<Cover>>) {
         self.demo = true;
         let titles = [
             ("Waka Waka (This Time for Africa)", "Shakira"),
@@ -602,17 +1499,312 @@ impl Engine {
             let title = if i < titles.len() { title.to_owned() } else { format!("{title} {}", i / titles.len() + 1) };
             let mut t = Track::new(format!("demo{i:07}"), title, artist);
             t.duration = 180.0 + (i * 17 % 120) as f64;
+            t.from_playlist = i.is_multiple_of(4);
             t
         };
-        self.radio = RadioQueue::new(Mode::Chain, SplitMix64::new(1));
         for i in 1..=30 {
-            let _ = self.radio.queue_seed(&track(i));
+            self.radio.push_back(track(i));
         }
-        self.view.current = track(0);
-        self.view.duration = self.view.current.duration;
-        self.view.results = (0..20).map(|i| track(i + 3)).collect();
-        self.view.cover = cover.map(|c| (self.view.current.id.clone(), c));
-        self.view.status = "Demo: no network, no mpv".into();
-        self.publish();
+        self.current = track(0);
+        self.duration = self.current.duration as i64;
+        self.results = (0..20).map(|i| track(i + 3)).collect();
+        self.playlists = (0..6)
+            .map(|i| Playlist {
+                id: format!("PLdemo{i}"),
+                title: format!("{} mix", titles[i].1),
+                details: format!("Drift • {}K views", 10 + i * 7),
+            })
+            .collect();
+        self.query = "demo".into();
+        let genre = |section: &str, title: &str| Genre {
+            title: title.into(),
+            section: section.into(),
+            params: "demo".into(),
+            ..Genre::default()
+        };
+        self.genres =
+            ["Chill", "Commute", "Energy boosters", "Feel good", "Focus", "Party", "Romance", "Sleep", "Workout"]
+                .iter()
+                .map(|t| genre("Moods & moments", t))
+                .chain(
+                    [
+                        "Blues",
+                        "Classical",
+                        "Country",
+                        "Dance & electronic",
+                        "Folk & acoustic",
+                        "Hip-hop",
+                        "Jazz",
+                        "K-pop",
+                        "Latin",
+                        "Metal",
+                        "Pop",
+                        "R&B & soul",
+                        "Reggae",
+                        "Rock",
+                    ]
+                    .iter()
+                    .map(|t| genre("Genres", t)),
+                )
+                .collect();
+        self.cover = cover.map(|c| (self.current.id.clone(), c));
+        self.status = "Demo: no network, no mpv".into();
+        self.history.push(track(40));
+        self.emit(u32::MAX);
     }
 }
+
+/// Observers of every new snapshot, called on the engine's thread.
+pub type Observer = Arc<dyn Fn(&Arc<Snapshot>) + Send + Sync>;
+
+/// The real effects: threads for the network and yt-dlp, mpv, timers.
+struct RealIo {
+    send: Sender<Message>,
+    mpv: Option<mpv::Mpv>,
+    /// Commands for an mpv that isn't running yet.
+    pending: Vec<Value>,
+    fetch: tools::Job,
+    resolve: tools::Job,
+}
+
+impl RealIo {
+    fn post_back(&self, work: impl FnOnce() -> Message + Send + 'static) {
+        let send = self.send.clone();
+        thread::spawn(move || {
+            let _ = send.send(work());
+        });
+    }
+}
+
+impl Io for RealIo {
+    fn post(&mut self, token: u64, request: Request) {
+        self.post_back(move || Message::Reply(token, crate::net::post(&request)));
+    }
+
+    fn fetch_playlist(&mut self, token: u64, url: &str) {
+        let send = self.send.clone();
+        // "--" keeps a pasted link from ever being read as a yt-dlp option.
+        let args = ["--flat-playlist", "-J", "--no-warnings", "--", url].map(str::to_owned).to_vec();
+        self.fetch = tools::Job::ytdlp(args, move |outcome| {
+            let _ = send.send(Message::Fetched(token, outcome));
+        });
+    }
+
+    fn kill_fetch(&mut self) {
+        self.fetch.kill();
+    }
+
+    fn resolve(&mut self, id: &str) {
+        let send = self.send.clone();
+        let url = tools::watch_url(id);
+        let args =
+            ["-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "--", &url].map(str::to_owned).to_vec();
+        self.resolve = tools::Job::ytdlp(args, move |outcome| {
+            let _ = send.send(Message::Resolved(outcome));
+        });
+    }
+
+    fn kill_resolve(&mut self) {
+        self.resolve.kill();
+    }
+
+    fn mpv_command(&mut self, args: Value) {
+        match &self.mpv {
+            Some(mpv) if mpv.alive() => mpv.command(args),
+            _ => self.pending.push(args),
+        }
+    }
+
+    fn mpv_load(&mut self, url: &str) {
+        if self.mpv.as_ref().is_none_or(|mpv| !mpv.alive()) {
+            self.mpv = None;
+            let send = self.send.clone();
+            match mpv::Mpv::start(move |event| {
+                let _ = send.send(Message::Mpv(event));
+            }) {
+                Ok(mpv) => {
+                    for args in self.pending.drain(..) {
+                        mpv.command(args);
+                    }
+                    self.mpv = Some(mpv);
+                }
+                Err(failure) => {
+                    let _ = self.send.send(Message::Mpv(mpv::Event::Failed(failure)));
+                    return;
+                }
+            }
+        }
+        if let Some(mpv) = &self.mpv {
+            mpv.load(url);
+        }
+    }
+
+    fn refill_after(&mut self, delay: Duration) {
+        self.post_back(move || {
+            thread::sleep(delay);
+            Message::Refill
+        });
+    }
+
+    fn fetch_cover(&mut self, id: &str) {
+        let id = id.to_owned();
+        self.post_back(move || {
+            let cover = crate::net::cover(&id);
+            Message::Cover(id, cover)
+        });
+    }
+}
+
+/// How to start the engine.
+#[derive(Default)]
+pub struct Options {
+    /// Made-up tracks, no network, no mpv; the cover from this JPEG if given.
+    pub demo: Option<Option<Arc<Cover>>>,
+}
+
+enum Inbox {
+    Message(Message),
+    Quit(Sender<()>),
+}
+
+/// The engine's thread. Dropping the handle stops it and mpv.
+pub struct Handle {
+    sender: CommandSender,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Handle {
+    /// Starts the engine, which calls `observer` after each change.
+    pub fn start(i18n: I18n, settings: settings::Shared, observer: Observer, options: Options) -> Self {
+        let (send, receive) = mpsc::channel::<Message>();
+        let (inbox, mailbox) = mpsc::channel::<Inbox>();
+        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
+        // Messages from the workers and commands from the window go through one queue.
+        let forward = inbox.clone();
+        thread::spawn(move || {
+            for message in receive {
+                if forward.send(Inbox::Message(message)).is_err() {
+                    return;
+                }
+            }
+        });
+        let io = RealIo {
+            send: send.clone(),
+            mpv: None,
+            pending: Vec::new(),
+            fetch: tools::Job::default(),
+            resolve: tools::Job::default(),
+        };
+        let mut backend = Backend::new(io, i18n, settings);
+        let demo = options.demo.is_some();
+        if let Some(cover) = options.demo {
+            backend.demo(cover);
+        }
+        let shared = Arc::clone(&snapshot);
+        let thread = thread::Builder::new()
+            .name("engine".into())
+            .spawn(move || run(backend, &mailbox, &shared, &observer, demo))
+            .expect("the engine thread starts");
+        Self { sender: CommandSender { inbox, snapshot }, thread: Some(thread) }
+    }
+
+    /// Asks the engine for something.
+    pub fn send(&self, command: Command) {
+        self.sender.send(command);
+    }
+
+    /// A sender for other threads.
+    pub fn sender(&self) -> CommandSender {
+        self.sender.clone()
+    }
+
+    /// The latest state.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.sender.snapshot()
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.sender.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Sends commands from any thread, and reads the latest state.
+#[derive(Clone)]
+pub struct CommandSender {
+    inbox: Sender<Inbox>,
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+}
+
+impl CommandSender {
+    /// Asks the engine for something.
+    pub fn send(&self, command: Command) {
+        let _ = self.inbox.send(Inbox::Message(Message::Command(command)));
+    }
+
+    /// The latest state.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.snapshot.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Stops the engine and mpv, saving where the track is, and waits until they are.
+    pub fn stop(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.inbox.send(Inbox::Quit(done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+fn run(
+    mut backend: Backend<RealIo>,
+    mailbox: &Receiver<Inbox>,
+    shared: &Mutex<Arc<Snapshot>>,
+    observer: &Observer,
+    demo: bool,
+) {
+    let mut last = Arc::new(Snapshot::default());
+    let mut publish = |backend: &mut Backend<RealIo>| {
+        let changes = backend.take_changes();
+        if changes == 0 {
+            return;
+        }
+        last = Arc::new(backend.snapshot(&last, changes));
+        *shared.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&last);
+        observer(&last);
+    };
+    publish(&mut backend);
+    loop {
+        let message = if demo {
+            match mailbox.recv_timeout(Duration::from_secs(1)) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => Inbox::Message(Message::Tick),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match mailbox.recv() {
+                Ok(message) => message,
+                Err(_) => return,
+            }
+        };
+        match message {
+            Inbox::Message(message) => backend.handle(message),
+            Inbox::Quit(done) => {
+                backend.shutdown();
+                // Ends mpv.
+                drop(backend);
+                let _ = done.send(());
+                return;
+            }
+        }
+        publish(&mut backend);
+    }
+}
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;

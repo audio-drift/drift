@@ -4,47 +4,77 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use drift_core::{Track, simd};
+use serde_json::{Value, json};
 
 use crate::engine::Cover;
-use serde_json::{Value, json};
+
+/// A request to one of YouTube Music's endpoints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// "next", "search" or "browse".
+    pub endpoint: &'static str,
+    /// The body, without its client context.
+    pub body: Value,
+    /// "hl": the language of the names in the answer.
+    pub language: String,
+    /// "gl": the country whose catalog it is; empty for the one YouTube Music picks.
+    pub region: String,
+}
+
+impl Request {
+    /// A request answered in English, for YouTube Music's choice of country.
+    pub fn new(endpoint: &'static str, body: Value) -> Self {
+        Self { endpoint, body, language: "en".into(), region: String::new() }
+    }
+}
 
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT
-        .get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().new_agent())
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent()
+    })
 }
 
-fn music(endpoint: &str, mut body: Value) -> Result<Vec<u8>, String> {
-    // The client version is any recent web one; the endpoint checks only its shape.
-    body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en"}});
-    let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+/// The body with YouTube Music's client context: any recent web client version will do.
+pub fn body(request: &Request) -> Value {
+    let mut client = json!({"clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": request.language});
+    if !request.region.is_empty() {
+        client["gl"] = json!(request.region);
+    }
+    let mut body = request.body.clone();
+    body["context"] = json!({ "client": client });
+    body
+}
+
+/// Sends a request and returns the answer, or what went wrong.
+pub fn post(request: &Request) -> Result<Vec<u8>, String> {
+    let url = format!("https://music.youtube.com/youtubei/v1/{}?prettyPrint=false", request.endpoint);
     let mut response = agent()
         .post(&url)
         .header("Origin", "https://music.youtube.com")
-        .send_json(&body)
-        .map_err(|e| format!("Couldn't reach YouTube Music: {e}"))?;
+        .send_json(body(request))
+        .map_err(|e| e.to_string())?;
     response.body_mut().with_config().limit(32 << 20).read_to_vec().map_err(|e| e.to_string())
 }
 
-/// Songs matching `query`, with YouTube Music's own "Songs" filter.
-pub fn search(query: &str) -> Result<Vec<Track>, String> {
-    let body = json!({"query": query, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"});
-    Ok(simd::parse_search(&music("search", body)?))
-}
-
-/// The radio mix that follows `seed`.
-pub fn mix(seed: &Track) -> Result<Vec<Track>, String> {
-    let body = json!({"videoId": seed.id, "playlistId": format!("RDAMVM{}", seed.id), "isAudioOnly": true});
-    let tracks = simd::parse_radio(&music("next", body)?);
-    if tracks.is_empty() { Err("YouTube Music returned no tracks.".into()) } else { Ok(tracks) }
+/// A video's cover as YouTube serves it, a 320×180 JPEG.
+pub fn cover_jpeg(id: &str) -> Option<Vec<u8>> {
+    let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+    agent().get(&url).call().ok()?.body_mut().read_to_vec().ok()
 }
 
 /// A video's cover, cropped square as the window shows it.
 pub fn cover(id: &str) -> Option<Arc<Cover>> {
-    let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
-    let bytes = agent().get(&url).call().ok()?.body_mut().read_to_vec().ok()?;
-    decode_cover(&bytes)
+    decode_cover(&cover_jpeg(id)?)
 }
 
 /// Decodes a JPEG and crops its middle square.
@@ -53,4 +83,16 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
     let side = image.width().min(image.height());
     let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side).to_rgba8();
     Some(Arc::new(Cover { side, rgba: square.into_raw() }))
+}
+
+/// A GET with Drift's user agent, which GitHub's API wants.
+pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
+    agent()
+        .get(url)
+        .header("User-Agent", user_agent)
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+        .map_err(|e| e.to_string())
 }

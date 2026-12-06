@@ -201,6 +201,70 @@ impl<R: RandomSource> RadioQueue<R> {
         self.queue.push_front(track);
     }
 
+    /// Queues a track at the end as it is, seen or not: the track a resumed
+    /// playlist or genre plays before its songs come.
+    pub fn push_back(&mut self, track: Track) {
+        self.queue.push_back(track);
+    }
+
+    /// Notes a song as heard, so no mix queues it again.
+    pub fn mark_seen(&mut self, track: &Track) {
+        self.seen.insert(song_key(track));
+    }
+
+    /// Switches what the radio plays from, which sets how many tracks of each mix follow a seed.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
+    /// True once [`Self::set_seeds`] gave it songs to lead.
+    pub fn has_seeds(&self) -> bool {
+        !self.seeds.is_empty()
+    }
+
+    /// Takes the upcoming track at `index` out of the queue.
+    pub fn take_at(&mut self, index: usize) -> Option<Track> {
+        self.queue.remove(index)
+    }
+
+    /// Empties the queue and forgets its tracks as seen: they were never
+    /// heard, so other mixes may bring them back.
+    ///
+    /// ```
+    /// use drift_core::{Mode, RadioQueue, SplitMix64, Track};
+    /// let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(1));
+    /// let song = Track::new("a", "Song", "");
+    /// radio.queue_seed(&song);
+    /// radio.drop_unheard();
+    /// assert!(radio.queue().is_empty());
+    /// assert!(radio.queue_seed(&song));
+    /// ```
+    pub fn drop_unheard(&mut self) {
+        for track in self.queue.drain(..) {
+            self.seen.remove(&song_key(&track));
+        }
+    }
+
+    /// Takes back a dislike, as picking the track by hand does. True if it was disliked.
+    pub fn undislike(&mut self, id: &str) -> bool {
+        self.disliked.remove(id)
+    }
+
+    /// True if the video is kept out of every radio.
+    pub fn is_disliked(&self, id: &str) -> bool {
+        self.disliked.contains(id)
+    }
+
+    /// The disliked video ids, for saving.
+    pub fn disliked(&self) -> &HashSet<String> {
+        &self.disliked
+    }
+
+    /// The songs that lead the radio in turn.
+    pub fn seeds(&self) -> &[Track] {
+        &self.seeds
+    }
+
     /// Takes the next track to play off the queue.
     pub fn pop_next(&mut self) -> Option<Track> {
         self.queue.pop_front()

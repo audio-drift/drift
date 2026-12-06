@@ -1,14 +1,21 @@
-//! The radio behind Drift's Rust window prototypes (`drift-egui`,
-//! `drift-slint`), so each of them is only a window: what `Backend` does in
-//! the C++ app, on drift-core's queue, with YouTube Music's API, yt-dlp and
-//! mpv. A window starts an [`engine::Handle`] with a callback that asks it
-//! to redraw, sends [`engine::Command`]s and draws the latest
+//! The radio behind Drift's Slint window (`drift-slint`): what `Backend`
+//! does in the C++ app, on drift-core's queue, with YouTube Music's API,
+//! yt-dlp and mpv, plus the settings and translations the window shares
+//! with it. A window starts an [`engine::Handle`] with an observer that
+//! hears of every change, sends [`engine::Command`]s and shows the latest
 //! [`engine::Snapshot`].
-#![forbid(unsafe_code)]
+// Only mpv's "end with Drift" on Linux needs a system call; it allows itself.
+#![deny(unsafe_code)]
 
+pub mod discord;
 pub mod engine;
+pub mod i18n;
 pub mod mpv;
 pub mod net;
+pub mod settings;
+pub mod theme;
 pub mod tools;
+pub mod updater;
+pub mod watch;
 
 pub use engine::{Command, CommandSender, Cover, Handle, Snapshot};

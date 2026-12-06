@@ -10,6 +10,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -34,14 +36,29 @@ pub enum Event {
         /// It failed to play.
         error: bool,
     },
-    /// mpv can't be started or went away.
-    Gone(String),
+    /// mpv can't be started, or went away.
+    Failed(Failure),
+}
+
+/// Why mpv isn't there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// It wouldn't start.
+    NotInstalled,
+    /// Its socket never came up.
+    NoConnection,
+    /// It quit on its own.
+    Stopped,
 }
 
 /// The running mpv. Dropping it ends the process.
 pub struct Mpv {
     child: Child,
     commands: Sender<Value>,
+    /// Set while the connection lives; [`Self::alive`] reads it.
+    alive: Arc<AtomicBool>,
+    /// Set when this side ends mpv, so its going isn't reported as a failure.
+    quitting: Arc<AtomicBool>,
     #[cfg(unix)]
     socket: PathBuf,
 }
@@ -50,7 +67,7 @@ const POLL: Duration = Duration::from_millis(250);
 
 impl Mpv {
     /// Starts mpv and connects to it on a thread that calls `events` for each event.
-    pub fn start(events: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
+    pub fn start(events: impl Fn(Event) + Send + 'static) -> Result<Self, Failure> {
         let socket = socket_path();
         #[cfg(unix)]
         let _ = std::fs::remove_file(&socket);
@@ -72,27 +89,37 @@ impl Mpv {
         if cfg!(target_os = "macos") {
             args.push("--input-media-keys=no".into());
         }
-        let child = tools::command(&tools::find("mpv"))
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "mpv isn't installed".to_owned())?;
+        let mut command = tools::command(&tools::find("mpv"));
+        command.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        end_with_parent(&mut command);
+        let child = command.spawn().map_err(|_| Failure::NotInstalled)?;
         let (commands, receive) = mpsc::channel::<Value>();
         let path = socket.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let quitting = Arc::new(AtomicBool::new(false));
+        let (alive_flag, quitting_flag) = (Arc::clone(&alive), Arc::clone(&quitting));
         thread::Builder::new()
             .name("mpv-ipc".into())
             .spawn(move || {
-                let reason = match connect(&path) {
-                    Some(stream) => run(stream, &receive, &events),
-                    None => "couldn't connect to mpv".into(),
+                let failure = match connect(&path) {
+                    Some(stream) => {
+                        run(stream, &receive, &events);
+                        Failure::Stopped
+                    }
+                    None => Failure::NoConnection,
                 };
-                events(Event::Gone(reason));
+                alive_flag.store(false, Ordering::Relaxed);
+                if !quitting_flag.load(Ordering::Relaxed) {
+                    events(Event::Failed(failure));
+                }
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| Failure::NotInstalled)?;
         Ok(Self {
             child,
             commands,
+            alive,
+            quitting,
             #[cfg(unix)]
             socket,
         })
@@ -101,6 +128,11 @@ impl Mpv {
     /// Sends an IPC command, e.g. `["loadfile", url, "replace"]`.
     pub fn command(&self, args: Value) {
         let _ = self.commands.send(args);
+    }
+
+    /// False once mpv has gone, so the next load starts it again.
+    pub fn alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
     }
 
     /// Plays `url` from the start.
@@ -112,6 +144,7 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
+        self.quitting.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
         #[cfg(unix)]
@@ -120,12 +153,26 @@ impl Drop for Mpv {
 }
 
 fn socket_path() -> PathBuf {
-    let name = format!("drift-proto-mpv-{}", std::process::id());
+    let name = format!("drift-mpv-{}", std::process::id());
     if cfg!(windows) {
         PathBuf::from(format!(r"\\.\pipe\{name}"))
     } else {
         let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         dir.join(format!("{name}.sock"))
+    }
+}
+
+/// An idle mpv would outlive a crashed or killed Drift forever; the kernel ends it with us.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn end_with_parent(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe and touches nothing of the parent's.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
     }
 }
 
@@ -209,9 +256,9 @@ fn read_until<R: Read>(reader: &mut BufReader<R>, request: u64, events: &impl Fn
                 let data = &message["data"];
                 match message["name"].as_str() {
                     Some("time-pos") => position = data.as_f64().or(position),
-                    Some("duration") => events(Event::Duration(data.as_f64().unwrap_or(0.0))),
-                    Some("pause") => events(Event::Paused(data.as_bool().unwrap_or(false))),
-                    Some("volume") => events(Event::Volume(data.as_f64().unwrap_or(100.0))),
+                    Some("duration") => data.as_f64().into_iter().for_each(|d| events(Event::Duration(d))),
+                    Some("pause") => data.as_bool().into_iter().for_each(|p| events(Event::Paused(p))),
+                    Some("volume") => data.as_f64().into_iter().for_each(|v| events(Event::Volume(v))),
                     _ => {}
                 }
             }

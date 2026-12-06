@@ -1,27 +1,55 @@
 [package]
 name = "drift-slint"
-version = "0.1.0"
+# Drift's version: the updater compares releases with it. Keep it with pkgver and main.cpp's.
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 # Slint itself is GPL-3.0, royalty-free (with attribution) or commercial: see the README.
 license = "MIT"
-description = "A prototype of Drift's window in Slint, drawn on the CPU, to see what it costs in memory."
+description = "Drift's window in Slint, drawn on the CPU, on drift-radio: the whole app in Rust."
 publish = false
+
+[[bin]]
+name = "drift-slint"
+path = "src/main.rs"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
 drift-radio = { path = "../drift-radio" }
+# One Drift at a time: a Unix socket or a named pipe, as QLocalServer.
+interprocess = "2"
 # winit for the window, Slint's own software renderer for the pixels (softbuffer puts them on
-# screen): no OpenGL, no femtovg, no Skia, no accessibility bridge.
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+# screen): no OpenGL, no femtovg, no Skia, no accessibility bridge. winit's own window is reached
+# for bringing it to the front.
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
 
-# Load fontconfig at run time, as egui's font provider does: the two share one fontconfig binding,
-# and drift-egui's dlopen feature would otherwise break Slint's fontique in a workspace build.
+# Load fontconfig at run time: nothing to link against, and one binding shared with any other crate.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# MPRIS on the session bus, in pure Rust.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
+# The System Media Transport Controls, through WinRT.
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams"] }
+# Global hotkeys and the installer's mutex.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.55"
+
+# Now Playing and the media keys, through MediaPlayer.framework.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString", "NSValue"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
 
 [build-dependencies]
 slint-build = "1.19"
+# Drift's icon in drift.exe, for Explorer, the taskbar, the window and the tray.
+winresource = "0.1"
