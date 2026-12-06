@@ -48,6 +48,125 @@ pub fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
+/// The browsers yt-dlp can take a YouTube sign-in from: its name for each, and the one shown.
+pub const BROWSERS: &[(&str, &str)] = &[
+    ("firefox", "Firefox"),
+    ("chrome", "Chrome"),
+    ("chromium", "Chromium"),
+    ("brave", "Brave"),
+    ("edge", "Edge"),
+    ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("whale", "Whale"),
+    ("safari", "Safari"),
+];
+
+/// How `browser` (yt-dlp's name) is shown; the name itself if it isn't one of [`BROWSERS`].
+pub fn browser_name(browser: &str) -> &str {
+    BROWSERS.iter().find(|(id, _)| *id == browser).map_or(browser, |(_, name)| name)
+}
+
+/// yt-dlp's options to sign in with `browser`'s cookies, none for an empty one.
+/// With a YouTube Premium account yt-dlp then offers its 256 kbps formats.
+pub fn cookie_args(browser: &str) -> Vec<String> {
+    if browser.is_empty() { Vec::new() } else { vec!["--cookies-from-browser".into(), browser.into()] }
+}
+
+/// The browsers in [`BROWSERS`]' order whose profiles are where yt-dlp looks
+/// for their cookies (`cookies.py`), so it can take a sign-in from them.
+pub fn installed_browsers() -> Vec<&'static str> {
+    BROWSERS.iter().map(|(id, _)| *id).filter(|id| browser_dirs(id).iter().any(|dir| dir.exists())).collect()
+}
+
+fn browser_dirs(browser: &str) -> Vec<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = var("HOME").or_else(|| var("USERPROFILE"));
+    let in_dir = |base: Option<PathBuf>, paths: &[&str]| -> Vec<PathBuf> {
+        base.map(|base| paths.iter().map(|p| base.join(p)).collect()).unwrap_or_default()
+    };
+    if cfg!(windows) {
+        let (local, roaming) = (var("LOCALAPPDATA"), var("APPDATA"));
+        match browser {
+            "firefox" => [
+                in_dir(roaming, &[r"Mozilla\Firefox\Profiles"]),
+                in_dir(local, &[r"Packages\Mozilla.Firefox_n80bbvh6b1yt2\LocalCache\Roaming\Mozilla\Firefox\Profiles"]),
+            ]
+            .concat(),
+            "brave" => in_dir(local, &[r"BraveSoftware\Brave-Browser\User Data"]),
+            "chrome" => in_dir(local, &[r"Google\Chrome\User Data"]),
+            "chromium" => in_dir(local, &[r"Chromium\User Data"]),
+            "edge" => in_dir(local, &[r"Microsoft\Edge\User Data"]),
+            "opera" => in_dir(roaming, &[r"Opera Software\Opera Stable"]),
+            "vivaldi" => in_dir(local, &[r"Vivaldi\User Data"]),
+            "whale" => in_dir(local, &[r"Naver\Naver Whale\User Data"]),
+            _ => Vec::new(),
+        }
+    } else if cfg!(target_os = "macos") {
+        let support = home.clone().map(|home| home.join("Library/Application Support"));
+        match browser {
+            "firefox" => in_dir(support, &["Firefox/Profiles"]),
+            "brave" => in_dir(support, &["BraveSoftware/Brave-Browser"]),
+            "chrome" => in_dir(support, &["Google/Chrome"]),
+            "chromium" => in_dir(support, &["Chromium"]),
+            "edge" => in_dir(support, &["Microsoft Edge"]),
+            "opera" => in_dir(support, &["com.operasoftware.Opera"]),
+            "vivaldi" => in_dir(support, &["Vivaldi"]),
+            "whale" => in_dir(support, &["Naver/Whale"]),
+            "safari" => in_dir(
+                home,
+                &[
+                    "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                    "Library/Cookies/Cookies.binarycookies",
+                ],
+            ),
+            _ => Vec::new(),
+        }
+    } else {
+        let config = var("XDG_CONFIG_HOME").or_else(|| home.clone().map(|home| home.join(".config")));
+        match browser {
+            "firefox" => [
+                in_dir(config, &["mozilla/firefox"]),
+                in_dir(
+                    home,
+                    &[
+                        ".mozilla/firefox",
+                        ".var/app/org.mozilla.firefox/config/mozilla/firefox",
+                        ".var/app/org.mozilla.firefox/.mozilla/firefox",
+                        "snap/firefox/common/.mozilla/firefox",
+                    ],
+                ),
+            ]
+            .concat(),
+            "brave" => in_dir(config, &["BraveSoftware/Brave-Browser"]),
+            "chrome" => in_dir(config, &["google-chrome"]),
+            "chromium" => in_dir(config, &["chromium"]),
+            "edge" => in_dir(config, &["microsoft-edge"]),
+            "opera" => in_dir(config, &["opera"]),
+            "vivaldi" => in_dir(config, &["vivaldi"]),
+            "whale" => in_dir(config, &["naver-whale"]),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Why yt-dlp couldn't read the browser's cookies, if that is what a failed run printed.
+/// It stops before going online then, with an error of its own; a site's errors name
+/// their extractor ("ERROR: [youtube] …: Sign in to confirm you're not a bot").
+pub fn cookie_error(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let errors: Vec<&str> = text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim).collect();
+    if errors.iter().any(|error| error.starts_with('[')) {
+        return None;
+    }
+    errors
+        .into_iter()
+        .find(|error| {
+            let error = error.to_lowercase();
+            ["cookie", "dpapi", "keyring", "decrypt"].iter().any(|word| error.contains(word))
+        })
+        .map(str::to_owned)
+}
+
 /// How a yt-dlp run ended.
 #[derive(Debug)]
 pub enum Outcome {
@@ -66,7 +185,15 @@ pub enum Outcome {
 
 /// A yt-dlp running on a thread of its own, which can be killed.
 #[derive(Clone, Default)]
-pub struct Job(Arc<Mutex<Option<Child>>>);
+pub struct Job(Arc<Mutex<Option<Running>>>);
+
+struct Running {
+    child: Child,
+    /// On Windows yt-dlp.exe unpacks itself and runs as a second process, which killing
+    /// the first one leaves going, holding its output open; the job ends both.
+    #[cfg(windows)]
+    tree: Option<tree::Tree>,
+}
 
 impl Job {
     /// Runs yt-dlp with `args` and calls `done` with how it ended, on its thread.
@@ -82,13 +209,19 @@ impl Job {
             }
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
+        #[cfg(windows)]
+        let tree = tree::Tree::of(&child);
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running {
+            child,
+            #[cfg(windows)]
+            tree,
+        });
         thread::spawn(move || {
             let errors = thread::spawn(move || read_all(stderr));
             let stdout = read_all(stdout);
             let stderr = errors.join().unwrap_or_default();
-            let child = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let success = child.and_then(|mut c| c.wait().ok()).is_some_and(|s| s.success());
+            let running = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let success = running.and_then(|mut r| r.child.wait().ok()).is_some_and(|s| s.success());
             done(Outcome::Finished { success, stdout, stderr });
         });
         job
@@ -96,8 +229,74 @@ impl Job {
 
     /// Ends the run; `done` still comes, as a failure.
     pub fn kill(&self) {
-        if let Some(child) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            let _ = child.kill();
+        if let Some(running) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            #[cfg(windows)]
+            if let Some(tree) = &running.tree {
+                tree.kill();
+            }
+            let _ = running.child.kill();
+        }
+    }
+}
+
+/// A Windows job holding a process and every process it starts, so they end together.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod tree {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject,
+    };
+
+    pub struct Tree(HANDLE);
+
+    // SAFETY: a job handle can be used and closed from any thread.
+    unsafe impl Send for Tree {}
+
+    impl Tree {
+        /// Puts `child`, and what it starts from now on, in a job that ends with its handle.
+        pub fn of(child: &Child) -> Option<Self> {
+            // SAFETY: no security attributes and no name, as CreateJobObjectW allows.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            // Owned from here, so closed on every way out.
+            let tree = Self(job);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
+            // SAFETY: the job is open; the information is a local of the size given, read during the call only.
+            let set = unsafe {
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size)
+            };
+            // SAFETY: both handles are open: the job here, the process by the Child that owns it.
+            if set == 0 || unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+                return None;
+            }
+            Some(tree)
+        }
+
+        /// Ends every process in the job.
+        pub fn kill(&self) {
+            // SAFETY: the job is open until drop.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: the job was opened by CreateJobObjectW and is closed once; what is left in it ends.
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 }
@@ -108,6 +307,13 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
         let _ = pipe.read_to_end(&mut bytes);
     }
     bytes
+}
+
+/// The last `count` lines yt-dlp printed, for the log.
+pub fn last_lines(output: &[u8], count: usize) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text.trim().lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 /// The last line yt-dlp printed, without its "ERROR:", as the C++ app shows it.

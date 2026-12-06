@@ -10,8 +10,10 @@
 pub mod discord;
 pub mod engine;
 pub mod i18n;
+pub mod log;
 pub mod mpv;
 pub mod net;
+pub mod report;
 pub mod settings;
 pub mod theme;
 pub mod tools;

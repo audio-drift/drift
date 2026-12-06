@@ -12,8 +12,8 @@
 //!
 //! Every function reproduces the Qt 6 behaviour of the C++ original,
 //! including Qt's JSON quirks (sorted keys, BOM, 1024-level nesting) and
-//! QString's case rules, and an A/B harness (`rust/parity`) checks that
-//! across seeded random inputs. The one intended difference is
+//! QString's case rules, as an A/B harness against the C++ checked across
+//! seeded random inputs while it was ported. The one intended difference is
 //! [`text::link_id`], which accepts only ASCII video ids.
 //!
 //! ```
@@ -40,7 +40,7 @@ pub mod simd;
 pub mod text;
 pub mod walk;
 
-pub use genres::{MergeSlot, merge_genres, merge_plan};
+pub use genres::merge_genres;
 pub use model::{Genre, Playlist, Track};
 pub use parse::{parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio, parse_search};
 pub use queue::{AddRadio, Mode, RadioQueue};

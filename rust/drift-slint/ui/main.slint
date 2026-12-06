@@ -1,10 +1,10 @@
-// Drift's window, after src/Main.qml but more compact: the search row, the
-// error and update lines, the track playing with its cover and, beside it,
-// the progress bar and buttons, then tabs for Up next, moods and genres and,
-// while there are search results, their songs and playlists; the shortcuts
-// over everything. The Rust side copies the engine's snapshot into the
-// properties below and answers the callbacks; what is only the window's (the
-// tab, the pick) lives here.
+// Drift's window, compact: the search row, the error, crash and update
+// lines, the track playing with its cover and, beside it, the progress bar
+// and buttons, then tabs for Up next, moods and genres and, while there are
+// search results, their songs and playlists; the shortcuts over everything.
+// The Rust side copies the engine's snapshot into the properties below and
+// answers the callbacks; what is only the window's (the tab, the pick) lives
+// here.
 
 import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
 
@@ -48,7 +48,7 @@ export global Theme {
     out property <color> error: #ff6b6b;
 }
 
-// The JSON catalogs of src/i18n, through the Rust side. `revision` changes
+// The JSON catalogs of drift-radio/i18n, through the Rust side. `revision` changes
 // with the language, so every binding that translates is evaluated again.
 export global Tr {
     in property <int> revision;
@@ -442,6 +442,9 @@ export component MainWindow inherits Window {
     in property <int> volume;
     in property <bool> has-previous;
     in property <bool> normalize: true;
+    // "Opus 256 kbps", and the browser yt-dlp signs in to YouTube through ("Firefox").
+    in property <string> quality;
+    in property <string> browser;
     in property <image> cover;
     in property <bool> has-cover;
     in property <string> query;
@@ -455,6 +458,8 @@ export component MainWindow inherits Window {
     in property <string> update-version;
     in property <bool> update-ready;
     in property <bool> windows;
+    // The last run ended in a crash that hasn't been reported or dismissed.
+    in property <bool> crashed;
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
@@ -483,8 +488,12 @@ export component MainWindow inherits Window {
     callback change-volume(int);
     callback set-volume(int);
     callback set-normalize(bool);
+    callback next-browser;
     callback set-discord(bool);
     callback install-update;
+    // An issue on GitHub, filled in, in the browser.
+    callback report-bug;
+    callback dismiss-crash;
     callback quit;
     pure callback is-link(string) -> bool;
     pure callback is-blank(string) -> bool;
@@ -624,6 +633,8 @@ export component MainWindow inherits Window {
                 return reject;
             }
             let key = root.latin(event.text);
+            // Holding N, P or X would skip or dislike a track every few dozen milliseconds.
+            if event.repeat && (key == "n" || key == "p" || key == "x") { return accept; }
             if key == "?" { root.help = !root.help; return accept; }
             if key == "q" { root.quit(); return accept; }
             if key == " " { root.toggle-pause(); return accept; }
@@ -634,6 +645,8 @@ export component MainWindow inherits Window {
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "g" { root.open(root.showing-genres ? Section.up-next : Section.genres); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
+            if key == "s" { root.next-browser(); return accept; }
+            if key == "b" { root.report-bug(); return accept; }
             if event.text == Key.LeftArrow { root.seek(-10); return accept; }
             if event.text == Key.RightArrow { root.seek(10); return accept; }
             if event.text == Key.UpArrow { root.change-volume(5); return accept; }
@@ -670,10 +683,41 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if root.error != "": Label {
-                text: root.error;
-                color: Theme.error;
-                wrap: word-wrap;
+            if root.error != "": HorizontalLayout {
+                spacing: 12px;
+                Label {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: root.error;
+                    color: Theme.error;
+                    wrap: word-wrap;
+                }
+                Button {
+                    flat: true;
+                    text: Tr.tr("Report");
+                    clicked => { root.report-bug(); }
+                }
+            }
+
+            if root.crashed: HorizontalLayout {
+                spacing: 12px;
+                Label {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: Tr.tr("Drift closed because of an error last time");
+                    opacity: 0.7;
+                    overflow: elide;
+                }
+                Button {
+                    flat: true;
+                    text: Tr.tr("Report");
+                    clicked => { root.report-bug(); }
+                }
+                Button {
+                    flat: true;
+                    text: Tr.tr("Dismiss");
+                    clicked => { root.dismiss-crash(); }
+                }
             }
 
             if root.update-version != "": HorizontalLayout {
@@ -743,10 +787,20 @@ export component MainWindow inherits Window {
                         wrap: root.has-track ? no-wrap : word-wrap;
                         max-height: root.has-track ? 28px : 54px;
                     }
-                    if root.artist != "": Label {
-                        text: root.artist;
-                        opacity: 0.7;
-                        overflow: elide;
+                    if root.artist != "" || root.quality != "": HorizontalLayout {
+                        spacing: 12px;
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.artist;
+                            opacity: 0.7;
+                            overflow: elide;
+                        }
+                        // The stream's codec and bitrate.
+                        if root.quality != "": Label {
+                            text: root.quality;
+                            font-size: 13px;
+                            opacity: 0.5;
+                        }
                     }
 
                     Rectangle { vertical-stretch: 1; }
@@ -1032,90 +1086,111 @@ export component MainWindow inherits Window {
                 clicked => { root.help = false; }
             }
 
+            // Scrolls when the window is too short for every shortcut.
             Rectangle {
                 width: help-grid.preferred-width + 48px;
-                height: help-grid.preferred-height + 48px;
+                height: min(help-grid.preferred-height + 48px, root.height - 32px);
                 border-radius: Theme.radius;
                 background: Theme.card;
+                clip: true;
 
-                help-grid := GridLayout {
-                    x: 24px;
-                    y: 24px;
-                    width: self.preferred-width;
-                    height: self.preferred-height;
-                    spacing-horizontal: 24px;
-                    spacing-vertical: 10px;
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.visible-width;
+                    content-height: help-grid.preferred-height + 48px;
 
-                    Row {
-                        Label { text: "Space"; color: Theme.accent; font-weight: 600; min-width: 72px; }
-                        Label { text: Tr.tr("Play or pause"); }
-                    }
-                    Row {
-                        Label { text: "N  P"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Next or previous track"); }
-                    }
-                    Row {
-                        Label { text: "X"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Never play this track again"); }
-                    }
-                    Row {
-                        Label { text: "← →"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Seek 10 seconds"); }
-                    }
-                    Row {
-                        Label { text: "↑ ↓"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Volume"); }
-                    }
-                    Row {
-                        Label { text: "M"; color: Theme.accent; font-weight: 600; }
-                        Label { text: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute"); }
-                    }
-                    Row {
-                        Label { text: "L"; color: Theme.accent; font-weight: 600; }
-                        Label {
-                            text: root.normalize ? Tr.tr("Stop leveling the loudness of tracks") : Tr.tr("Level the loudness of tracks");
+                    help-grid := GridLayout {
+                        x: 24px;
+                        y: 24px;
+                        width: self.preferred-width;
+                        height: self.preferred-height;
+                        spacing-horizontal: 24px;
+                        spacing-vertical: 10px;
+
+                        Row {
+                            Label { text: "Space"; color: Theme.accent; font-weight: 600; min-width: 72px; }
+                            Label { text: Tr.tr("Play or pause"); }
                         }
-                    }
-                    Row {
-                        Label { text: "Ctrl+L"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Search or change playlist"); }
-                    }
-                    Row {
-                        Label { text: "G"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Moods and genres"); }
-                    }
-                    Row {
-                        Label { text: "Enter"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Search, or play the picked song"); }
-                    }
-                    Row {
-                        Label { text: "Esc"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Close search results"); }
-                    }
-                    Row {
-                        Label { text: "D"; color: Theme.accent; font-weight: 600; }
-                        Label { text: root.discord ? Tr.tr("Hide the track from Discord") : Tr.tr("Show the track in Discord"); }
-                    }
-                    Row {
-                        Label { text: "?"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Show shortcuts"); }
-                    }
-                    Row {
-                        Label { text: "Q"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Quit"); }
-                    }
-                    // Global hotkeys, see smtc.rs.
-                    if root.windows: Row {
-                        Label { text: "Alt+X"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Play or pause, from anywhere"); }
-                    }
-                    if root.windows: Row {
-                        Label { text: "Alt+C"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Next track, from anywhere"); }
-                    }
-                    if root.windows: Row {
-                        Label { text: "Alt+V  Alt+B"; color: Theme.accent; font-weight: 600; }
-                        Label { text: Tr.tr("Volume down or up, from anywhere"); }
+                        Row {
+                            Label { text: "N  P"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Next or previous track"); }
+                        }
+                        Row {
+                            Label { text: "X"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Never play this track again"); }
+                        }
+                        Row {
+                            Label { text: "← →"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Seek 10 seconds"); }
+                        }
+                        Row {
+                            Label { text: "↑ ↓"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Volume"); }
+                        }
+                        Row {
+                            Label { text: "M"; color: Theme.accent; font-weight: 600; }
+                            Label { text: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute"); }
+                        }
+                        Row {
+                            Label { text: "L"; color: Theme.accent; font-weight: 600; }
+                            Label {
+                                text: root.normalize ? Tr.tr("Stop leveling the loudness of tracks") : Tr.tr("Level the loudness of tracks");
+                            }
+                        }
+                        Row {
+                            Label { text: "Ctrl+L"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Search or change playlist"); }
+                        }
+                        Row {
+                            Label { text: "G"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Moods and genres"); }
+                        }
+                        Row {
+                            Label { text: "Enter"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Search, or play the picked song"); }
+                        }
+                        Row {
+                            Label { text: "Esc"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Close search results"); }
+                        }
+                        Row {
+                            Label { text: "D"; color: Theme.accent; font-weight: 600; }
+                            Label { text: root.discord ? Tr.tr("Hide the track from Discord") : Tr.tr("Show the track in Discord"); }
+                        }
+                        Row {
+                            Label { text: "B"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Report a bug"); }
+                        }
+                        Row {
+                            Label { text: "S"; color: Theme.accent; font-weight: 600; }
+                            Label {
+                                text: root.browser != ""
+                                    ? Tr.arg("Signed in through %1 (S: next browser)", root.browser)
+                                    : Tr.tr("Premium quality: sign in through a browser");
+                            }
+                        }
+                        Row {
+                            Label { text: "?"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Show shortcuts"); }
+                        }
+                        Row {
+                            Label { text: "Q"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Quit"); }
+                        }
+                        // Global hotkeys, see smtc.rs.
+                        if root.windows: Row {
+                            Label { text: "Alt+X"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Play or pause, from anywhere"); }
+                        }
+                        if root.windows: Row {
+                            Label { text: "Alt+C"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Next track, from anywhere"); }
+                        }
+                        if root.windows: Row {
+                            Label { text: "Alt+V  Alt+B"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Volume down or up, from anywhere"); }
+                        }
                     }
                 }
             }

@@ -258,10 +258,9 @@ impl Connection {
                 }
             };
             match connection.hello() {
-                Ok(ready) => {
-                    let user = &ready["data"]["user"];
-                    let name = user["global_name"].as_str().or_else(|| user["username"].as_str()).unwrap_or("?");
-                    log(&format!("{}: connected, signed in as {name}", path.display()));
+                // Not who is signed in: the log goes into bug reports.
+                Ok(_) => {
+                    log(&format!("{}: connected", path.display()));
                     return Ok(connection);
                 }
                 // Yapfast hangs up here while it's offline, or with game activity sharing off.
@@ -300,24 +299,9 @@ impl Connection {
     }
 }
 
-/// Notes what happened with Discord in `discord.log` beside the settings, as a
-/// window app on Windows has no console; started afresh on each run.
+/// Notes what happened with Discord in `drift.log`.
 fn log(line: &str) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if cfg!(test) {
-        return;
-    }
-    let Some(dir) = settings::config_dir() else { return };
-    let path = dir.join("discord.log");
-    let fresh =
-        !STARTED.swap(true, Ordering::Relaxed) || std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 64 * 1024);
-    let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new().create(true).write(true).append(!fresh).truncate(fresh).open(&path);
-    if let Ok(mut file) = file {
-        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let (h, m, s) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
-        let _ = writeln!(file, "{h:02}:{m:02}:{s:02} UTC  {line}");
-    }
+    crate::log::note("discord", line);
 }
 
 enum Message {
@@ -478,7 +462,7 @@ impl Presence {
             Ok(_) => {
                 if !self.confirmed && show {
                     self.confirmed = true;
-                    log(&format!("showing \"{}\"", view.current.title));
+                    log(&format!("showing {}", view.current.id));
                 }
             }
             Err(e) => {

@@ -7,7 +7,7 @@
 //! Everything it does to the world (YouTube Music, yt-dlp, mpv, timers)
 //! goes through [`Io`], so tests drive it with a fake that only records.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -117,6 +117,9 @@ pub enum Command {
     SetVolume(i64),
     /// Level the loudness of tracks.
     SetNormalize(bool),
+    /// Signs in to YouTube with the cookies of the next browser found, or of none after the
+    /// last, so a Premium account plays in its quality.
+    NextBrowser,
     /// The language moods and genres are named in.
     SetLanguage(String),
     /// Plays a file or URL straight in mpv, outside the radio (`--play`, for measuring).
@@ -162,6 +165,10 @@ pub mod changed {
     pub const PLAYLIST_URL: u32 = 1 << 12;
     /// The cover.
     pub const COVER: u32 = 1 << 13;
+    /// The current track's codec and bitrate.
+    pub const QUALITY: u32 = 1 << 14;
+    /// The browser signed in through.
+    pub const COOKIES: u32 = 1 << 15;
 }
 
 /// What the window shows: a copy, swapped whole on each change. The lists
@@ -202,8 +209,14 @@ pub struct Snapshot {
     pub playlist_url: String,
     /// `Previous` has somewhere to go.
     pub has_previous: bool,
+    /// The radio follows mix after mix from one searched song.
+    pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
+    /// "Opus 256 kbps": the current track's stream, empty if mpv found it itself.
+    pub quality: String,
+    /// The browser whose YouTube sign-in yt-dlp uses ("Firefox"), empty for none.
+    pub cookies: String,
     /// What changed since the snapshot before: [`changed`] bits.
     pub changed: u32,
 }
@@ -224,8 +237,8 @@ pub enum Message {
     Reply(u64, Result<Vec<u8>, String>),
     /// The playlist's yt-dlp run with this token ended.
     Fetched(u64, Outcome),
-    /// The stream resolve ended.
-    Resolved(Outcome),
+    /// The stream resolve with this token, for this video, ended.
+    Resolved(u64, String, Outcome),
     /// From mpv.
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup is over.
@@ -245,7 +258,11 @@ pub trait Io {
     /// Kills that run.
     fn kill_fetch(&mut self);
     /// Runs `yt-dlp -g` for a video; the end comes as [`Message::Resolved`].
-    fn resolve(&mut self, id: &str);
+    fn resolve(&mut self, token: u64, id: &str);
+    /// Signs yt-dlp's runs from now on in with this browser's cookies, none if empty.
+    fn set_cookies(&mut self, browser: &str);
+    /// The browsers yt-dlp could take cookies from, by its names for them.
+    fn browsers(&self) -> Vec<String>;
     /// Kills that run.
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
@@ -265,6 +282,8 @@ pub trait Io {
 struct Stream {
     /// Empty: yt-dlp failed, mpv tries the watch page itself.
     url: String,
+    /// "Opus 256 kbps".
+    quality: String,
     expiry: Instant,
 }
 
@@ -304,9 +323,8 @@ pub struct Backend<I: Io> {
     results: Vec<Track>,
     playlists: Vec<Playlist>,
 
-    resolving: bool,
-    resolving_id: String,
-    resolve_killed: bool,
+    /// The token and video of the yt-dlp resolving a stream.
+    resolving: Option<(u64, String)>,
     streams: HashMap<String, Stream>,
     awaiting_stream: bool,
 
@@ -326,11 +344,20 @@ pub struct Backend<I: Io> {
     loaded_stream: bool,
     resuming: bool,
     normalize: bool,
+    /// yt-dlp's name of the browser signed in through, the `cookies` setting.
+    cookies: String,
+    /// Its cookies couldn't be read this run, so yt-dlp goes without them.
+    cookies_broken: bool,
+    quality: String,
     position: i64,
     duration: i64,
     volume: i64,
     resume_at: i64,
     cover: Option<(String, Arc<Cover>)>,
+    /// Covers of the tracks a skip or P reaches next, so they show at once.
+    covers: HashMap<String, Arc<Cover>>,
+    /// Covers being fetched.
+    cover_requests: HashSet<String>,
     demo: bool,
 
     changed: u32,
@@ -339,13 +366,14 @@ pub struct Backend<I: Io> {
 impl<I: Io> Backend<I> {
     /// The radio as the settings left it, with nothing playing.
     pub fn new(io: I, i18n: I18n, settings: settings::Shared) -> Self {
-        let (playlist_url, volume, normalize, disliked) = {
+        let (playlist_url, volume, normalize, disliked, cookies) = {
             let s = settings.lock();
             (
                 s.string("playlistUrl"),
                 s.int("volume", 80).clamp(0, 100),
                 s.bool("normalize", true),
                 s.strings("disliked"),
+                s.string("cookies"),
             )
         };
         let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::from_entropy());
@@ -375,9 +403,7 @@ impl<I: Io> Backend<I> {
             genre_seeds: Vec::new(),
             results: Vec::new(),
             playlists: Vec::new(),
-            resolving: false,
-            resolving_id: String::new(),
-            resolve_killed: false,
+            resolving: None,
             streams: HashMap::new(),
             awaiting_stream: false,
             playlist_url,
@@ -396,16 +422,22 @@ impl<I: Io> Backend<I> {
             loaded_stream: false,
             resuming: false,
             normalize,
+            cookies,
+            cookies_broken: false,
+            quality: String::new(),
             position: 0,
             duration: 0,
             volume,
             resume_at: 0,
             cover: None,
+            covers: HashMap::new(),
+            cover_requests: HashSet::new(),
             demo: false,
             changed: 0,
         };
         backend.io.mpv_command(json!(["set_property", "volume", volume]));
         backend.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
+        backend.apply_cookies();
         backend
     }
 
@@ -433,10 +465,14 @@ impl<I: Io> Backend<I> {
             Message::Command(command) => self.command(command),
             Message::Reply(token, result) => self.reply(token, result),
             Message::Fetched(token, outcome) => self.playlist_loaded(token, outcome),
-            Message::Resolved(outcome) => self.resolve_finished(outcome),
+            Message::Resolved(token, id, outcome) => self.resolve_finished(token, &id, outcome),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => self.refill(),
             Message::Cover(id, cover) => {
+                self.cover_requests.remove(&id);
+                if let Some(cover) = &cover {
+                    self.covers.insert(id.clone(), Arc::clone(cover));
+                }
                 if id == self.current.id {
                     self.cover = cover.map(|c| (id, c));
                     self.emit(changed::COVER);
@@ -487,6 +523,7 @@ impl<I: Io> Backend<I> {
             Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
             Command::SetVolume(volume) => self.set_volume(volume),
             Command::SetNormalize(on) => self.set_normalize(on),
+            Command::NextBrowser => self.next_browser(),
             Command::SetLanguage(language) => self.set_language(&language),
             Command::PlayUrl(url) => {
                 self.current = Track::new("file", url.clone(), "");
@@ -582,7 +619,10 @@ impl<I: Io> Backend<I> {
             genre: self.genre.title.clone(),
             playlist_url: self.playlist_url.clone(),
             has_previous: !self.history.is_empty(),
+            chain: self.chain,
             cover: self.cover.clone(),
+            quality: self.quality.clone(),
+            cookies: tools::browser_name(&self.cookies).to_owned(),
             changed,
         }
     }
@@ -1020,6 +1060,16 @@ impl<I: Io> Backend<I> {
                 return;
             }
             Outcome::Finished { success, stdout, stderr } => {
+                if !success {
+                    crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
+                    if self.cookies_unreadable(&stderr) {
+                        // Load it again without the sign-in.
+                        self.fetch = Some(token);
+                        let url = self.playlist_url.clone();
+                        self.io.fetch_playlist(token, &url);
+                        return;
+                    }
+                }
                 let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
                 (success, seeds, stderr)
             }
@@ -1133,6 +1183,29 @@ impl<I: Io> Backend<I> {
             self.play_next();
         } else {
             self.resolve_next();
+            self.prefetch_covers();
+        }
+    }
+
+    fn fetch_cover(&mut self, id: &str) {
+        if !id.is_empty() && !self.cover_requests.contains(id) {
+            self.cover_requests.insert(id.to_owned());
+            self.io.fetch_cover(id);
+        }
+    }
+
+    /// Fetches the covers of the next tracks, and lets go of those no skip or P reaches now.
+    fn prefetch_covers(&mut self) {
+        if self.demo {
+            return;
+        }
+        let next: Vec<String> = self.radio.queue().iter().take(PREFETCH).map(|t| t.id.clone()).collect();
+        let (current, history) = (&self.current.id, &self.history);
+        self.covers
+            .retain(|id, _| id == current || next.contains(id) || history.iter().rev().take(2).any(|t| t.id == *id));
+        let missing: Vec<String> = next.into_iter().filter(|id| !self.covers.contains_key(id)).collect();
+        for id in missing {
+            self.fetch_cover(&id);
         }
     }
 
@@ -1154,28 +1227,31 @@ impl<I: Io> Backend<I> {
         self.radio.set_current(self.current.clone());
         self.resume_at = 0;
         {
-            let mut s = self.settings.lock();
-            s.set("last/track", vec![self.current.id.clone(), self.current.title.clone(), self.current.artist.clone()]);
-            s.set("last/fromPlaylist", self.current.from_playlist);
-            s.set("last/chain", self.chain);
+            let c = &self.current;
+            let mut set = vec![
+                ("last/track", json!([c.id, c.title, c.artist])),
+                ("last/fromPlaylist", json!(c.from_playlist)),
+                ("last/chain", json!(self.chain)),
+                ("last/position", json!(0)),
+            ];
+            let mut remove = Vec::new();
             if self.genre.title.is_empty() {
-                s.remove("last/genre");
+                remove.push("last/genre");
             } else {
                 let g = &self.genre;
-                s.set(
-                    "last/genre",
-                    vec![g.title.clone(), g.params.clone(), g.query.clone(), g.region.clone(), g.playlist.clone()],
-                );
+                set.push(("last/genre", json!([g.title, g.params, g.query, g.region, g.playlist])));
             }
-            s.set("last/position", 0);
+            self.settings.lock().update(set, &remove);
         }
         self.load_current();
         self.position = 0;
         self.duration = self.current.duration as i64;
         self.set_status("");
-        self.cover = None;
         let id = self.current.id.clone();
-        self.io.fetch_cover(&id);
+        self.cover = self.covers.get(&id).map(|cover| (id.clone(), Arc::clone(cover)));
+        if self.cover.is_none() {
+            self.fetch_cover(&id);
+        }
         self.emit(
             changed::CURRENT
                 | changed::POSITION
@@ -1186,6 +1262,7 @@ impl<I: Io> Backend<I> {
         );
         self.refill();
         self.resolve_next();
+        self.prefetch_covers();
     }
 
     fn load_current(&mut self) {
@@ -1197,45 +1274,154 @@ impl<I: Io> Backend<I> {
             // A resolved stream starts at once; a track yt-dlp failed on gets mpv's own try at its page.
             self.loaded_stream = !stream.url.is_empty();
             let url = if self.loaded_stream { stream.url.clone() } else { tools::watch_url(&self.current.id) };
+            let quality = stream.quality.clone();
             self.io.mpv_load(&url);
+            self.set_quality(quality);
             return;
         }
         // mpv would run a yt-dlp of its own on the watch page; the track waits for ours instead.
         self.streams.remove(&self.current.id);
+        self.set_quality(String::new());
         self.awaiting_stream = true;
         self.loaded_stream = false;
         self.io.mpv_command(json!(["stop"]));
         self.io.mpv_command(json!(["set_property", "pause", false]));
-        if self.resolving && self.resolving_id != self.current.id {
-            self.resolve_killed = true;
+        // The track playing comes first: the resolve for a later one is ended, and this one's starts at once
+        // rather than once that yt-dlp has gone, which on a quick run of skips held each up by seconds.
+        if self.resolving.as_ref().is_some_and(|(_, id)| *id != self.current.id) {
+            self.resolving = None;
             self.io.kill_resolve();
         }
     }
 
-    fn resolve_finished(&mut self, outcome: Outcome) {
-        self.resolving = false;
-        let id = std::mem::take(&mut self.resolving_id);
-        let url = match outcome {
-            Outcome::FailedToStart => String::new(),
-            Outcome::Finished { stdout, .. } if std::mem::take(&mut self.resolve_killed) => {
-                let _ = stdout;
-                self.resolve_next();
-                return;
+    fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome) {
+        // A run killed for a skip fails too; only the one still wanted is worth noting.
+        let pending = self.resolving.as_ref().is_some_and(|(resolving, _)| *resolving == token);
+        let (url, quality) = match outcome {
+            Outcome::FailedToStart => {
+                crate::log::note("yt-dlp", "couldn't start it");
+                (String::new(), String::new())
             }
-            Outcome::Finished { success, stdout, .. } => {
+            Outcome::Finished { success, stdout, stderr } => {
+                if !success && pending {
+                    crate::log::note("yt-dlp", &format!("{id} failed:\n{}", tools::last_lines(&stderr, 5)));
+                    if self.cookies_unreadable(&stderr) {
+                        // Resolved again, without the sign-in.
+                        self.resolving = None;
+                        self.resolve_next();
+                        return;
+                    }
+                }
+                // `-O "%(acodec)s %(abr)d" -O urls`: the format, then the link.
                 let text = String::from_utf8_lossy(&stdout);
-                let url = text.lines().next().unwrap_or_default().trim();
-                if success && url.starts_with("http") { url.to_owned() } else { String::new() }
+                let url = text.lines().map(str::trim).find(|line| line.starts_with("http")).unwrap_or_default();
+                let format = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("http"));
+                if success && !url.is_empty() {
+                    (url.to_owned(), self.quality_text(format.unwrap_or_default()))
+                } else {
+                    (String::new(), String::new())
+                }
             }
         };
-        self.stream_resolved(&id, url);
+        if pending {
+            self.resolving = None;
+            self.stream_resolved(id, url, quality);
+        } else if !url.is_empty() {
+            // A run ended for a skip that found its link anyway: P or the queue may still want it.
+            self.stream_resolved(id, url, quality);
+        }
     }
 
-    fn stream_resolved(&mut self, id: &str, url: String) {
+    /// "Opus 256 kbps" from yt-dlp's "opus 256"; NA parts are left out.
+    fn quality_text(&self, format: &str) -> String {
+        let mut parts = format.split_whitespace();
+        let codec = match parts.next().unwrap_or_default() {
+            "opus" => "Opus",
+            "mp3" => "MP3",
+            "vorbis" => "Vorbis",
+            "flac" => "FLAC",
+            codec if codec.starts_with("mp4a") || codec == "aac" => "AAC",
+            _ => "",
+        };
+        let rate = parts
+            .next()
+            .and_then(|abr| abr.parse::<u32>().ok())
+            .filter(|kbps| *kbps > 0)
+            .map(|kbps| arg(&self.tr("%1 kbps"), &[&kbps.to_string()]))
+            .unwrap_or_default();
+        [codec, rate.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ")
+    }
+
+    /// True if yt-dlp failed reading the browser's cookies: says so, and goes on without them.
+    fn cookies_unreadable(&mut self, stderr: &[u8]) -> bool {
+        if self.cookies.is_empty() || self.cookies_broken {
+            return false;
+        }
+        let Some(cause) = tools::cookie_error(stderr) else { return false };
+        self.cookies_broken = true;
+        self.apply_cookies();
+        let browser = tools::browser_name(&self.cookies).to_owned();
+        let error =
+            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, &cause]);
+        self.set_error(&error, false);
+        true
+    }
+
+    /// Hands the browser to yt-dlp's runs and to mpv's, unless its cookies failed.
+    fn apply_cookies(&mut self) {
+        let browser = if self.cookies_broken { String::new() } else { self.cookies.clone() };
+        self.io.set_cookies(&browser);
+        let raw = if browser.is_empty() { String::new() } else { format!("cookies-from-browser={browser}") };
+        self.io.mpv_command(json!(["set_property", "ytdl-raw-options", raw]));
+    }
+
+    fn next_browser(&mut self) {
+        let browsers = self.io.browsers();
+        if browsers.is_empty() {
+            self.set_error(&self.tr("No browser found to take the YouTube sign-in from."), false);
+            return;
+        }
+        // Off, then each browser in turn, then off again.
+        let next = match browsers.iter().position(|b| *b == self.cookies) {
+            Some(i) => browsers.get(i + 1).cloned().unwrap_or_default(),
+            None if self.cookies.is_empty() => browsers[0].clone(),
+            None => String::new(),
+        };
+        self.cookies = next;
+        self.cookies_broken = false;
+        self.settings.lock().set("cookies", self.cookies.as_str());
+        self.apply_cookies();
+        self.set_error("", false);
+        // Links resolved the other way are dropped, so the next tracks come signed in (or not).
+        // A resolve already running finishes the old way, for that one track.
+        let current = self.current.id.clone();
+        self.streams.retain(|id, _| *id == current);
+        let status = if self.cookies.is_empty() {
+            self.tr("Not signed in to YouTube: regular quality from the next track.")
+        } else {
+            arg(
+                &self
+                    .tr("Signed in to YouTube through %1: Premium quality from the next track, if the account has it."),
+                &[tools::browser_name(&self.cookies)],
+            )
+        };
+        self.set_status(&status);
+        self.emit(changed::COOKIES);
+        self.resolve_next();
+    }
+
+    fn set_quality(&mut self, quality: String) {
+        if quality != self.quality {
+            self.quality = quality;
+            self.emit(changed::QUALITY);
+        }
+    }
+
+    fn stream_resolved(&mut self, id: &str, url: String, quality: String) {
         // A failed track is kept too, or resolve_next would start yt-dlp for it again at once.
         if !id.is_empty() {
             let expiry = self.io.now() + STREAM_LIFE;
-            self.streams.insert(id.to_owned(), Stream { url, expiry });
+            self.streams.insert(id.to_owned(), Stream { url, quality, expiry });
         }
         if self.awaiting_stream && id == self.current.id {
             self.load_current();
@@ -1244,7 +1430,7 @@ impl<I: Io> Backend<I> {
     }
 
     fn resolve_next(&mut self) {
-        if self.resolving || self.demo {
+        if self.resolving.is_some() || self.demo {
             return;
         }
         let id = if self.awaiting_stream {
@@ -1266,18 +1452,23 @@ impl<I: Io> Backend<I> {
                 None => return,
             }
         };
-        self.resolving = true;
-        self.resolving_id.clone_from(&id);
-        self.io.resolve(&id);
+        let token = self.token();
+        self.io.resolve(token, &id);
+        self.resolving = Some((token, id));
     }
 
     fn track_ended(&mut self, failed: bool) {
+        if failed {
+            let how = if self.loaded_stream { "its stream" } else { "its page" };
+            crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
+        }
         if failed && self.loaded_stream {
             // A resolved stream link expires after a few hours; try the page instead.
             self.loaded_stream = false;
             self.streams.remove(&self.current.id);
             let url = tools::watch_url(&self.current.id);
             self.io.mpv_load(&url);
+            self.set_quality(String::new());
             return;
         }
         if failed {
@@ -1474,6 +1665,9 @@ impl<I: Io> Backend<I> {
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
         if error != self.error {
+            if !error.is_empty() {
+                crate::log::note("error", error);
+            }
             error.clone_into(&mut self.error);
             self.emit(changed::ERROR);
         }
@@ -1507,6 +1701,7 @@ impl<I: Io> Backend<I> {
         }
         self.current = track(0);
         self.duration = self.current.duration as i64;
+        self.quality = self.quality_text("opus 256");
         self.results = (0..20).map(|i| track(i + 3)).collect();
         self.playlists = (0..6)
             .map(|i| Playlist {
@@ -1565,6 +1760,8 @@ struct RealIo {
     pending: Vec<Value>,
     fetch: tools::Job,
     resolve: tools::Job,
+    /// `--cookies-from-browser` and the browser, or nothing.
+    cookies: Vec<String>,
 }
 
 impl RealIo {
@@ -1584,7 +1781,10 @@ impl Io for RealIo {
     fn fetch_playlist(&mut self, token: u64, url: &str) {
         let send = self.send.clone();
         // "--" keeps a pasted link from ever being read as a yt-dlp option.
-        let args = ["--flat-playlist", "-J", "--no-warnings", "--", url].map(str::to_owned).to_vec();
+        // Signed in, a private playlist or Liked music loads too.
+        let mut args = ["--flat-playlist", "-J", "--no-warnings"].map(str::to_owned).to_vec();
+        args.extend(self.cookies.iter().cloned());
+        args.extend(["--".to_owned(), url.to_owned()]);
         self.fetch = tools::Job::ytdlp(args, move |outcome| {
             let _ = send.send(Message::Fetched(token, outcome));
         });
@@ -1594,18 +1794,33 @@ impl Io for RealIo {
         self.fetch.kill();
     }
 
-    fn resolve(&mut self, id: &str) {
+    fn resolve(&mut self, token: u64, id: &str) {
         let send = self.send.clone();
         let url = tools::watch_url(id);
-        let args =
-            ["-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "--", &url].map(str::to_owned).to_vec();
+        // The format first, for the window to show, then the link. Signed in to a Premium
+        // account, yt-dlp offers 256 kbps formats, which bestaudio picks.
+        let mut args =
+            ["-f", "bestaudio/best", "-O", "%(acodec)s %(abr)d", "-O", "urls", "--no-playlist", "--no-warnings"]
+                .map(str::to_owned)
+                .to_vec();
+        args.extend(self.cookies.iter().cloned());
+        args.extend(["--".to_owned(), url]);
+        let id = id.to_owned();
         self.resolve = tools::Job::ytdlp(args, move |outcome| {
-            let _ = send.send(Message::Resolved(outcome));
+            let _ = send.send(Message::Resolved(token, id, outcome));
         });
     }
 
     fn kill_resolve(&mut self) {
         self.resolve.kill();
+    }
+
+    fn set_cookies(&mut self, browser: &str) {
+        self.cookies = tools::cookie_args(browser);
+    }
+
+    fn browsers(&self) -> Vec<String> {
+        tools::installed_browsers().into_iter().map(str::to_owned).collect()
     }
 
     fn mpv_command(&mut self, args: Value) {
@@ -1694,6 +1909,7 @@ impl Handle {
             pending: Vec::new(),
             fetch: tools::Job::default(),
             resolve: tools::Job::default(),
+            cookies: Vec::new(),
         };
         let mut backend = Backend::new(io, i18n, settings);
         let demo = options.demo.is_some();
@@ -1791,15 +2007,22 @@ fn run(
                 Err(_) => return,
             }
         };
-        match message {
-            Inbox::Message(message) => backend.handle(message),
-            Inbox::Quit(done) => {
-                backend.shutdown();
-                // Ends mpv.
-                drop(backend);
-                let _ = done.send(());
-                return;
+        // What came in meanwhile, a run of skips say, is handled before one snapshot of it all.
+        let (mut next, mut handled) = (Some(message), 0);
+        while let Some(message) = next {
+            match message {
+                Inbox::Message(message) => backend.handle(message),
+                Inbox::Quit(done) => {
+                    backend.shutdown();
+                    // Ends mpv.
+                    drop(backend);
+                    let _ = done.send(());
+                    return;
+                }
             }
+            // A window that never empties still sees changes.
+            handled += 1;
+            next = if handled < 64 { mailbox.try_recv().ok() } else { None };
         }
         publish(&mut backend);
     }
