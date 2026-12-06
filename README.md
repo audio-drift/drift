@@ -95,9 +95,8 @@ bin/install    # makepkg -fsi, adds Drift to the app launcher
 ```
 
 Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted, unless
-you're signed in (B). The Qt app
-it was ported from is still in `src/` (`bin/build`, `bin/test`), but isn't
-released any more.
+you're signed in (B). Drift started as a Qt app; it is in the history before
+the Rust port replaced it.
 
 ## macOS
 

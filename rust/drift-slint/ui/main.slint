@@ -362,6 +362,8 @@ export component MainWindow inherits Window {
                 return reject;
             }
             let key = root.latin(event.text);
+            // Holding N, P or X would skip or dislike a track every few dozen milliseconds.
+            if event.repeat && (key == "n" || key == "p" || key == "x") { return accept; }
             if key == "?" { root.help = !root.help; return accept; }
             if key == "q" { root.quit(); return accept; }
             if key == " " { root.toggle-pause(); return accept; }

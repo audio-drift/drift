@@ -1,7 +1,7 @@
-//! Translations, as `translator.cpp` does them for the C++ app: flat JSON
-//! catalogs from English source text to translation, one per Omarchy
-//! language code, the same files (`src/i18n/*.json`, embedded at build
-//! time). A counted string maps to an object of CLDR plural forms.
+//! Translations: flat JSON catalogs from English source text to
+//! translation, one per Omarchy language code (`drift-radio/i18n/*.json`,
+//! embedded at build time). A counted string maps to an object of CLDR
+//! plural forms.
 //!
 //! The language is Omarchy's (`~/.config/omarchy/language`) on Linux and
 //! the system's on Windows and macOS.

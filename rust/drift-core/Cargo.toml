@@ -7,13 +7,6 @@ license = "MIT"
 description = "Drift's radio core in safe Rust: YouTube Music parsers, song keys, links, genres and the seed/queue state machine."
 publish = false
 
-[lib]
-path = "src/lib.rs"
-
-[[bin]]
-name = "drift-core"
-path = "src/main.rs"
-
 [dependencies]
 serde = "1"
 # float_roundtrip: correctly rounded doubles, as Qt's parser gives.

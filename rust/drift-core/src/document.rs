@@ -2,15 +2,14 @@
 //! accepts.
 //!
 //! Qt 6 differs from a strict RFC 8259 parser in ways the radio depends on,
-//! all checked by a probe against Qt 6.4 (`rust/parity/probe`):
+//! all checked against Qt 6.4 during the port:
 //!
 //! - a leading UTF-8 byte order mark is skipped;
 //! - arrays and objects nest up to [`MAX_DEPTH`] levels, against serde_json's
 //!   default of 128;
 //! - a lone UTF-16 surrogate escape (`"\ud83d"`) is kept in the string.
 //!   A Rust `String` can't hold one, so it becomes U+FFFD; that is the one
-//!   representational difference, and the parity harness canonicalises Qt's
-//!   side the same way.
+//!   representational difference.
 //!
 //! The fast path is a plain parse; the repairs run only after it fails.
 
