@@ -52,6 +52,12 @@ pub const MORE_GENRES: &[(&str, &str)] = &[
     ("Russian rock", "русский рок"),
     ("Russian hip-hop", "русский рэп"),
 ];
+/// How often Drift's own yt-dlp (Windows') is updated, while a track plays: YouTube's changes
+/// break older ones every few weeks.
+const YTDLP_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How soon after that an error a newer yt-dlp fixes looks for one again.
+const YTDLP_RECHECK: Duration = Duration::from_secs(60 * 60);
+
 /// Consecutive failures (mix lookups, or tracks that won't play) before saying so.
 const MAX_FAILURES: u32 = 3;
 /// Tracks P can walk back through.
@@ -247,6 +253,8 @@ pub enum Message {
     Cover(String, Option<Arc<Cover>>),
     /// The demo's clock.
     Tick,
+    /// `yt-dlp -U` on Drift's own yt-dlp ended.
+    YtdlpUpdated(tools::YtdlpUpdate),
 }
 
 /// The engine's effects on the world.
@@ -265,6 +273,9 @@ pub trait Io {
     fn browsers(&self) -> Vec<String>;
     /// The command that updates yt-dlp, for the window to show.
     fn ytdlp_update(&self) -> String;
+    /// Runs `yt-dlp -U` on the yt-dlp that came with Drift, if there is one it may update
+    /// (Windows'); how it went comes as [`Message::YtdlpUpdated`]. False if there is none.
+    fn update_ytdlp(&mut self) -> bool;
     /// Kills that run.
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
@@ -355,6 +366,12 @@ pub struct Backend<I: Io> {
     signed_out_retry: Option<(u64, String, bool)>,
     /// yt-dlp's last run failed in a way a newer yt-dlp fixes, and the window says so.
     ytdlp_outdated: bool,
+    /// `yt-dlp -U` is running on Drift's own yt-dlp: no other yt-dlp starts until it ends.
+    ytdlp_updating: bool,
+    /// When Drift last looked for a newer yt-dlp of its own.
+    ytdlp_checked: Option<Instant>,
+    /// That found it the latest already.
+    ytdlp_latest: bool,
     quality: String,
     position: i64,
     duration: i64,
@@ -433,6 +450,9 @@ impl<I: Io> Backend<I> {
             cookies_broken: false,
             signed_out_retry: None,
             ytdlp_outdated: false,
+            ytdlp_updating: false,
+            ytdlp_checked: None,
+            ytdlp_latest: false,
             quality: String::new(),
             position: 0,
             duration: 0,
@@ -477,6 +497,7 @@ impl<I: Io> Backend<I> {
             Message::Resolved(token, id, outcome) => self.resolve_finished(token, &id, outcome),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => self.refill(),
+            Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
             Message::Cover(id, cover) => {
                 self.cover_requests.remove(&id);
                 if let Some(cover) = &cover {
@@ -1322,6 +1343,12 @@ impl<I: Io> Backend<I> {
                         return;
                     }
                     let outdated = tools::ytdlp_outdated(&stderr);
+                    if outdated && retry.is_none() && self.update_ytdlp(YTDLP_RECHECK) {
+                        // The track waits for the new yt-dlp, which resolves it again.
+                        self.set_status(&self.tr("Updating yt-dlp…"));
+                        self.resolving = None;
+                        return;
+                    }
                     if retry.is_none() && self.signed_in() {
                         self.retry_signed_out(id, tools::site_error(&stderr), outdated);
                         return;
@@ -1416,7 +1443,10 @@ impl<I: Io> Backend<I> {
         self.cookies_broken = true;
         self.apply_cookies();
         let browser = tools::browser_name(&self.cookies).to_owned();
-        let error = if outdated {
+        let error = if outdated && self.ytdlp_latest {
+            let text = self.tr("YouTube won't play with yt-dlp signed in through %1, though it is the latest one (%2), so Drift plays without the sign-in for now.");
+            arg(&text, &[&browser, cause])
+        } else if outdated {
             let text = self.tr("yt-dlp seems out of date: YouTube won't play with it signed in through %1 (%2), so Drift plays without the sign-in for now. Update it with “%3”.");
             arg(&text, &[&browser, cause, &self.io.ytdlp_update()])
         } else {
@@ -1429,10 +1459,60 @@ impl<I: Io> Backend<I> {
     /// saying so while tracks fail, instead of naming each one skipped.
     fn show_ytdlp_outdated(&mut self, cause: &str) {
         self.ytdlp_outdated = true;
-        let text =
-            self.tr("yt-dlp seems out of date: YouTube won't play with it (%1). Update it with “%2”, then press N.");
-        let error = arg(&text, &[cause, &self.io.ytdlp_update()]);
+        let error = if self.ytdlp_latest {
+            let text = self.tr("YouTube won't play with yt-dlp, though it is the latest one (%1). A fix usually comes within days, and Drift updates yt-dlp then.");
+            arg(&text, &[cause])
+        } else {
+            let text = self
+                .tr("yt-dlp seems out of date: YouTube won't play with it (%1). Update it with “%2”, then press N.");
+            arg(&text, &[cause, &self.io.ytdlp_update()])
+        };
         self.set_error(&error, true);
+    }
+
+    /// Starts `yt-dlp -U` on Drift's own yt-dlp (Windows'), unless it ran less than `every` ago;
+    /// true while it runs. Other yt-dlp runs wait for it.
+    fn update_ytdlp(&mut self, every: Duration) -> bool {
+        if self.ytdlp_updating {
+            return true;
+        }
+        let now = self.io.now();
+        if self.demo || self.ytdlp_checked.is_some_and(|at| now.duration_since(at) < every) {
+            return false;
+        }
+        self.ytdlp_checked = Some(now);
+        if !self.io.update_ytdlp() {
+            return false;
+        }
+        crate::log::note("yt-dlp", "looking for a newer one");
+        self.ytdlp_updating = true;
+        true
+    }
+
+    /// `yt-dlp -U` ended: tracks the old yt-dlp failed on are tried again with the new one.
+    fn ytdlp_updated(&mut self, result: tools::YtdlpUpdate) {
+        self.ytdlp_updating = false;
+        let updating = self.tr("Updating yt-dlp…");
+        match result {
+            tools::YtdlpUpdate::Updated(version) => {
+                crate::log::note("yt-dlp", &format!("updated to {version}"));
+                self.ytdlp_latest = false;
+                self.streams.retain(|_, stream| !stream.url.is_empty());
+                if std::mem::take(&mut self.ytdlp_outdated) {
+                    self.set_error("", false);
+                }
+                self.set_status(&arg(&self.tr("yt-dlp updated to %1."), &[&version]));
+            }
+            tools::YtdlpUpdate::UpToDate => {
+                crate::log::note("yt-dlp", "it is the latest one");
+                self.ytdlp_latest = true;
+            }
+            tools::YtdlpUpdate::Failed(why) => crate::log::note("yt-dlp", &format!("couldn't update it: {why}")),
+        }
+        if self.status == updating {
+            self.set_status("");
+        }
+        self.resolve_next();
     }
 
     /// True if yt-dlp failed reading the browser's cookies: says so, and goes on without them.
@@ -1514,7 +1594,7 @@ impl<I: Io> Backend<I> {
     }
 
     fn resolve_next(&mut self) {
-        if self.resolving.is_some() || self.demo {
+        if self.resolving.is_some() || self.demo || self.ytdlp_updating {
             return;
         }
         let id = if self.awaiting_stream {
@@ -1591,6 +1671,10 @@ impl<I: Io> Backend<I> {
                 }
                 if position > 0 {
                     self.play_failures = 0;
+                    // Between resolves, so that no yt-dlp runs while it is replaced.
+                    if self.resolving.is_none() {
+                        self.update_ytdlp(YTDLP_CHECK_EVERY);
+                    }
                     if self.error_clears_on_play {
                         self.set_error("", false);
                     }
@@ -1918,6 +2002,16 @@ impl Io for RealIo {
 
     fn ytdlp_update(&self) -> String {
         tools::ytdlp_update_command()
+    }
+
+    fn update_ytdlp(&mut self) -> bool {
+        if tools::own_ytdlp().is_none() {
+            return false;
+        }
+        self.post_back(|| {
+            Message::YtdlpUpdated(tools::update_own_ytdlp().unwrap_or(tools::YtdlpUpdate::Failed(String::new())))
+        });
+        true
     }
 
     fn mpv_command(&mut self, args: Value) {

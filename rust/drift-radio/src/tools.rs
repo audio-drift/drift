@@ -351,6 +351,60 @@ pub fn ytdlp_outdated(stderr: &[u8]) -> bool {
         .any(|line| SIGNS.iter().any(|s| line.contains(s)))
 }
 
+/// On Windows, the yt-dlp that came with Drift, beside `drift.exe`: in a folder the user owns
+/// (the installer's is per user, and the zip's is wherever it was unpacked), so it can update
+/// itself. None elsewhere, where yt-dlp is Homebrew's or the system's and updated with them.
+pub fn own_ytdlp() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let path = std::env::current_exe().ok()?.parent()?.join("yt-dlp.exe");
+    path.is_file().then_some(path)
+}
+
+/// How `yt-dlp -U` went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YtdlpUpdate {
+    /// Updated, to this version.
+    Updated(String),
+    /// It is the latest already.
+    UpToDate,
+    /// It couldn't: why, as yt-dlp put it.
+    Failed(String),
+}
+
+/// What a `yt-dlp -U` run said: "Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp",
+/// "yt-dlp is up to date (stable@2026.12.06 from yt-dlp/yt-dlp)", or an error (exit 1).
+pub fn update_result(outcome: &Outcome) -> YtdlpUpdate {
+    let Outcome::Finished { success, stdout, stderr } = outcome else {
+        return YtdlpUpdate::Failed("couldn't start it".into());
+    };
+    let text = String::from_utf8_lossy(stdout);
+    if let Some(label) = text.lines().find_map(|line| line.trim().strip_prefix("Updated yt-dlp to ")) {
+        let label = label.split_whitespace().next().unwrap_or_default();
+        return YtdlpUpdate::Updated(label.rsplit('@').next().unwrap_or(label).to_owned());
+    }
+    if *success && text.lines().any(|line| line.contains("yt-dlp is up to date")) {
+        return YtdlpUpdate::UpToDate;
+    }
+    YtdlpUpdate::Failed(site_error(stderr))
+}
+
+/// Runs `yt-dlp -U` on [`own_ytdlp`] and waits for it; None without one.
+pub fn update_own_ytdlp() -> Option<YtdlpUpdate> {
+    let path = own_ytdlp()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let _job = Job::ytdlp(vec!["-U".into()], move |outcome| {
+        let _ = send.send(outcome);
+    });
+    let result = receive.recv().map_or(YtdlpUpdate::Failed(String::new()), |outcome| update_result(&outcome));
+    if matches!(result, YtdlpUpdate::Updated(_)) {
+        // yt-dlp leaves the old copy to a `del` it starts as it exits, which its job ends along with it.
+        let _ = std::fs::remove_file(path.with_extension("exe.old"));
+    }
+    Some(result)
+}
+
 /// The command that updates the yt-dlp Drift runs, for the window to show.
 pub fn ytdlp_update_command() -> String {
     let found = find("yt-dlp");
@@ -408,6 +462,36 @@ mod tests {
         assert!(!ytdlp_outdated(b"ERROR: Failed to decrypt with DPAPI\n"));
         // Only its errors count, not a line of the video's description it echoed.
         assert!(!ytdlp_outdated(b"the page needs to be reloaded\n"));
+    }
+
+    #[test]
+    fn what_yt_dlp_u_said() {
+        let run = |success: bool, stdout: &str, stderr: &str| Outcome::Finished {
+            success,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let updated = run(
+            true,
+            "Current version: stable@2026.10.26 from yt-dlp/yt-dlp\nLatest version: stable@2026.12.06 from \
+             yt-dlp/yt-dlp\nCurrent Build Hash: 0a1b\nUpdating to stable@2026.12.06 from yt-dlp/yt-dlp ...\n\
+             Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp\n",
+            "",
+        );
+        assert_eq!(update_result(&updated), YtdlpUpdate::Updated("2026.12.06".into()));
+        let latest = run(
+            true,
+            "Latest version: stable@2026.12.06 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.12.06 from \
+             yt-dlp/yt-dlp)\n",
+            "",
+        );
+        assert_eq!(update_result(&latest), YtdlpUpdate::UpToDate);
+        let refused = run(false, "", "ERROR: Unable to obtain version info (HTTP Error 403: rate limit exceeded)\n");
+        assert_eq!(
+            update_result(&refused),
+            YtdlpUpdate::Failed("Unable to obtain version info (HTTP Error 403: rate limit exceeded)".into())
+        );
+        assert!(matches!(update_result(&Outcome::FailedToStart), YtdlpUpdate::Failed(_)));
     }
 
     #[test]

@@ -20,6 +20,10 @@ struct FakeIo {
     cookies: String,
     /// The browsers the fake finds.
     browsers: Vec<String>,
+    /// Drift has a yt-dlp of its own, which it may update.
+    own_ytdlp: bool,
+    /// `yt-dlp -U` runs started.
+    ytdlp_updates: usize,
 }
 
 impl Io for FakeIo {
@@ -45,6 +49,10 @@ impl Io for FakeIo {
     }
     fn ytdlp_update(&self) -> String {
         "sudo pacman -Syu yt-dlp".into()
+    }
+    fn update_ytdlp(&mut self) -> bool {
+        self.ytdlp_updates += usize::from(self.own_ytdlp);
+        self.own_ytdlp
     }
     fn mpv_command(&mut self, args: Value) {
         self.commands.push(args);
@@ -676,6 +684,85 @@ fn an_out_of_date_yt_dlp_is_said_to_be() {
     backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
     backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
     assert!(backend.error().starts_with("Couldn't play"));
+}
+
+#[test]
+fn an_out_of_date_yt_dlp_of_drift_s_own_updates_itself() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    // The track waits for the update rather than going to mpv, and no other yt-dlp starts meanwhile.
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(backend.view().status, "Updating yt-dlp…");
+    assert!(backend.io().loads.is_empty());
+    assert_eq!(backend.io().resolves, ["m0"]);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.view().status, "yt-dlp updated to 2026.12.06.");
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    // Playing, it has been looked at just now: not again today.
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+}
+
+#[test]
+fn the_latest_yt_dlp_failing_is_said_to_be() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert!(backend.view().status.is_empty());
+    // Tried once more, and failing the same, no second update: the window says there is no newer one yet.
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(
+        backend.error(),
+        "YouTube won't play with yt-dlp, though it is the latest one (The page needs to be reloaded.). A fix usually \
+         comes within days, and Drift updates yt-dlp then."
+    );
+    assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
+}
+
+#[test]
+fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(6));
+    backend.command(Command::TogglePause);
+    backend.resolved(Some("https://stream/m0"));
+    // The next track's yt-dlp runs first; the update waits for it to end.
+    assert_eq!(backend.io().resolves.len(), 2);
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 0);
+    for i in 1..=PREFETCH {
+        backend.resolved(Some(&format!("https://stream/{i}")));
+    }
+    assert_eq!(backend.io().resolves.len(), PREFETCH + 1);
+    backend.handle(Message::Mpv(mpv::Event::Position(2.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    // No yt-dlp starts while it is replaced.
+    let resolves = backend.io().resolves.len();
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    assert_eq!(backend.io().resolves.len(), resolves);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert_eq!(backend.io().resolves.len(), resolves + 1);
+    backend.handle(Message::Mpv(mpv::Event::Position(3.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
 }
 
 #[test]
