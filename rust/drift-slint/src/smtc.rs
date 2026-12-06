@@ -17,7 +17,8 @@ use drift_radio::{Command, CommandSender, Snapshot};
 use windows::Foundation::{TypedEventHandler, Uri};
 use windows::Media::Playback::MediaPlayer;
 use windows::Media::{
-    MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls, SystemMediaTransportControlsButton,
+    AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus, MediaPlaybackType,
+    SystemMediaTransportControls, SystemMediaTransportControlsButton,
     SystemMediaTransportControlsButtonPressedEventArgs,
 };
 use windows::Storage::Streams::RandomAccessStreamReference;
@@ -81,10 +82,18 @@ pub fn start(engine: CommandSender, others: &Others) -> Media {
                 return;
             }
         };
+        // What the controls were told last, so the first snapshot of any kind tells them.
+        let mut repeat = None;
         for view in receive {
             if view.changed(changed::CURRENT | changed::PLAYING) {
                 // The flyout just shows stale details if this fails; playback is unaffected.
                 let _ = update(&controls.1, &view);
+            }
+            if repeat != Some(view.repeat) {
+                repeat = Some(view.repeat);
+                let mode =
+                    if view.repeat { MediaPlaybackAutoRepeatMode::Track } else { MediaPlaybackAutoRepeatMode::None };
+                let _ = controls.1.SetAutoRepeatMode(mode);
             }
         }
         drop(controls);
@@ -104,6 +113,17 @@ fn controls(engine: CommandSender) -> windows::core::Result<(MediaPlayer, System
     controls.SetIsPauseEnabled(true)?;
     controls.SetIsNextEnabled(true)?;
     controls.SetIsPreviousEnabled(true)?;
+    // Repeating the track is "Track"; the radio never ends, so "List" is taken as off.
+    let repeat = engine.clone();
+    controls.AutoRepeatModeChangeRequested(&TypedEventHandler::<
+        SystemMediaTransportControls,
+        AutoRepeatModeChangeRequestedEventArgs,
+    >::new(move |_, args| {
+        if let Some(args) = args.as_ref() {
+            repeat.send(Command::SetRepeat(args.RequestedAutoRepeatMode()? == MediaPlaybackAutoRepeatMode::Track));
+        }
+        Ok(())
+    }))?;
     // Windows calls this on a thread of its own; the engine takes commands from any.
     controls.ButtonPressed(&TypedEventHandler::<
         SystemMediaTransportControls,

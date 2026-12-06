@@ -9,7 +9,7 @@
 // a plain message send with valid arguments, made on the main thread.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -23,10 +23,11 @@ use objc2_app_kit::NSImage;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSData, NSDictionary, NSNumber, NSString};
 use objc2_media_player::{
-    MPChangePlaybackPositionCommandEvent, MPMediaItemArtwork, MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork,
-    MPMediaItemPropertyPlaybackDuration, MPMediaItemPropertyTitle, MPNowPlayingInfoCenter,
-    MPNowPlayingInfoPropertyElapsedPlaybackTime, MPNowPlayingInfoPropertyPlaybackRate, MPNowPlayingPlaybackState,
-    MPRemoteCommand, MPRemoteCommandCenter, MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
+    MPChangePlaybackPositionCommandEvent, MPChangeRepeatModeCommandEvent, MPMediaItemArtwork,
+    MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork, MPMediaItemPropertyPlaybackDuration,
+    MPMediaItemPropertyTitle, MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyElapsedPlaybackTime,
+    MPNowPlayingInfoPropertyPlaybackRate, MPNowPlayingPlaybackState, MPRemoteCommand, MPRemoteCommandCenter,
+    MPRemoteCommandEvent, MPRemoteCommandHandlerStatus, MPRepeatType,
 };
 
 use crate::app::{App, post};
@@ -40,6 +41,8 @@ struct Artwork {
 
 thread_local! {
     static ARTWORK: RefCell<Artwork> = RefCell::default();
+    /// The repeat mode macOS was told last.
+    static REPEAT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 fn handle(command: &MPRemoteCommand, engine: CommandSender, make: fn() -> Command) {
@@ -77,9 +80,26 @@ pub fn start(app: &Rc<App>) {
             MPRemoteCommandHandlerStatus::Success
         });
         commands.changePlaybackPositionCommand().addTargetWithHandler(&seek);
+        // Repeating the track is "One"; the radio never ends, so "All" is taken as off.
+        let repeat_engine = app.sender();
+        let repeat = RcBlock::new(move |event: NonNull<MPRemoteCommandEvent>| {
+            // SAFETY: this command's events are repeat mode changes.
+            let event = event.cast::<MPChangeRepeatModeCommandEvent>();
+            repeat_engine.send(Command::SetRepeat(event.as_ref().repeatType() == MPRepeatType::One));
+            MPRemoteCommandHandlerStatus::Success
+        });
+        commands.changeRepeatModeCommand().addTargetWithHandler(&repeat);
     }
 
     app.follow(Box::new(|_, view| {
+        if REPEAT.get() != Some(view.repeat) {
+            REPEAT.set(Some(view.repeat));
+            let repeat = if view.repeat { MPRepeatType::One } else { MPRepeatType::Off };
+            // SAFETY: the shared command center exists for the app's whole life.
+            unsafe {
+                MPRemoteCommandCenter::sharedCommandCenter().changeRepeatModeCommand().setCurrentRepeatType(repeat)
+            };
+        }
         if !view.changed(changed::CURRENT | changed::PLAYING | changed::DURATION | changed::POSITION) {
             return;
         }
