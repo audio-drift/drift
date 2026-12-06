@@ -2,7 +2,7 @@
 //! into a borrowed DOM whose strings point into the input buffer.
 //!
 //! Same input, same output, as the serde_json entry points (the test suite
-//! and the parity harness check both); this is the faster path.
+//! checks both); this is the faster path.
 //!
 //! ```
 //! let json = br#"{"entries": [{"id": "a1", "title": "Song", "duration": 200}]}"#;

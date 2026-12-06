@@ -76,9 +76,8 @@ cd rust && cargo run --release -p drift-slint   # rust/target/release/drift
 bin/install    # makepkg -fsi, adds Drift to the app launcher
 ```
 
-Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted. The Qt app
-it was ported from is still in `src/` (`bin/build`, `bin/test`), but isn't
-released any more.
+Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted. Drift
+started as a Qt app; it is in the history before the Rust port replaced it.
 
 ## macOS
 
