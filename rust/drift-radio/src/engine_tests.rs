@@ -20,6 +20,10 @@ struct FakeIo {
     cookies: String,
     /// The browsers the fake finds.
     browsers: Vec<String>,
+    /// Drift has a yt-dlp of its own, which it may update.
+    own_ytdlp: bool,
+    /// `yt-dlp -U` runs started.
+    ytdlp_updates: usize,
 }
 
 impl Io for FakeIo {
@@ -42,6 +46,13 @@ impl Io for FakeIo {
     }
     fn browsers(&self) -> Vec<String> {
         self.browsers.clone()
+    }
+    fn ytdlp_update(&self) -> String {
+        "sudo pacman -Syu yt-dlp".into()
+    }
+    fn update_ytdlp(&mut self) -> bool {
+        self.ytdlp_updates += usize::from(self.own_ytdlp);
+        self.own_ytdlp
     }
     fn mpv_command(&mut self, args: Value) {
         self.commands.push(args);
@@ -590,11 +601,202 @@ fn site_errors_are_not_blamed_on_cookies() {
     let settings = settings();
     settings.lock().set("cookies", "firefox");
     let mut backend = fresh(&settings);
-    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B"), track("b", "B", "B")]);
     let stderr = b"ERROR: [youtube] a: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
-    assert_eq!(backend.io().resolves, ["a"]);
+    // Tried without the sign-in, which fails as well: the sign-in isn't the trouble, and stays.
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
     assert_eq!(backend.io().cookies, "firefox");
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+}
+
+#[test]
+fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &[track("a", "A", "B"), track("b", "B", "B")]);
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] a: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    // Without it the track plays, so the sign-in is what failed: off until the next launch.
+    backend.resolved(Some("https://stream/a"));
+    assert_eq!(backend.io().loads, ["https://stream/a"]);
+    assert_eq!(backend.io().cookies, "");
+    assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "ytdl-raw-options", ""])));
+    // An error an update of yt-dlp fixes: the window says so, and how.
+    assert_eq!(
+        backend.error(),
+        "yt-dlp seems out of date: YouTube won't play with it signed in through Firefox (The page needs to be \
+         reloaded.), so Drift plays without the sign-in for now. Update it with “sudo pacman -Syu yt-dlp”."
+    );
+    assert_eq!(settings.lock().string("cookies"), "firefox");
+    // The next track goes without it from the start, and a failure there is no reason to try twice.
+    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a", "b", "s"]);
+}
+
+#[test]
+fn a_sign_in_that_fails_for_its_own_reasons_is_said_to() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] a: Account cookies are no longer valid.\n".to_vec());
+    backend.resolved(Some("https://stream/a"));
+    assert_eq!(
+        backend.error(),
+        "Couldn't use the YouTube sign-in from Firefox, playing without it: Account cookies are no longer valid."
+    );
+}
+
+#[test]
+fn an_out_of_date_yt_dlp_is_said_to_be() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    let outdated = "yt-dlp seems out of date: YouTube won't play with it (The page needs to be reloaded.). \
+                    Update it with “sudo pacman -Syu yt-dlp”, then press N.";
+    for i in 0..MAX_FAILURES {
+        let stderr = format!("ERROR: [youtube] m{i}: The page needs to be reloaded.\n");
+        backend.resolved_output(false, Vec::new(), stderr.into_bytes());
+        assert_eq!(backend.error(), outdated);
+        // mpv's own yt-dlp fails on the page as well; the window goes on saying why, not which track.
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+        assert_eq!(backend.error(), outdated);
+    }
+    assert!(backend.current().id.is_empty());
+    // Updated, N plays again, and a track that resolves ends it.
+    backend.command(Command::Next);
+    backend.resolved(Some("https://stream/m4"));
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert!(backend.error().is_empty());
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert!(backend.error().starts_with("Couldn't play"));
+}
+
+#[test]
+fn an_out_of_date_yt_dlp_of_drift_s_own_updates_itself() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    // The track waits for the update rather than going to mpv, and no other yt-dlp starts meanwhile.
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(backend.view().status, "Updating yt-dlp…");
+    assert!(backend.io().loads.is_empty());
+    assert_eq!(backend.io().resolves, ["m0"]);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.view().status, "yt-dlp updated to 2026.12.06.");
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    // Playing, it has been looked at just now: not again today.
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+}
+
+#[test]
+fn the_latest_yt_dlp_failing_is_said_to_be() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert!(backend.view().status.is_empty());
+    // Tried once more, and failing the same, no second update: the window says there is no newer one yet.
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(
+        backend.error(),
+        "YouTube won't play with yt-dlp, though it is the latest one (The page needs to be reloaded.). A fix usually \
+         comes within days, and Drift updates yt-dlp then."
+    );
+    assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
+}
+
+#[test]
+fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
+    let mut backend = fresh(&settings());
+    backend.io().own_ytdlp = true;
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(6));
+    backend.command(Command::TogglePause);
+    backend.resolved(Some("https://stream/m0"));
+    // The next track's yt-dlp runs first; the update waits for it to end.
+    assert_eq!(backend.io().resolves.len(), 2);
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 0);
+    for i in 1..=PREFETCH {
+        backend.resolved(Some(&format!("https://stream/{i}")));
+    }
+    assert_eq!(backend.io().resolves.len(), PREFETCH + 1);
+    backend.handle(Message::Mpv(mpv::Event::Position(2.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    // No yt-dlp starts while it is replaced.
+    let resolves = backend.io().resolves.len();
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    assert_eq!(backend.io().resolves.len(), resolves);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert_eq!(backend.io().resolves.len(), resolves + 1);
+    backend.handle(Message::Mpv(mpv::Event::Position(3.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+}
+
+#[test]
+fn a_video_s_own_trouble_is_no_reason_to_update() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: Video unavailable\n".to_vec());
+    assert!(backend.error().is_empty());
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!(backend.error(), "Couldn't play “Mix 0”, skipped it.");
+}
+
+#[test]
+fn a_skip_during_the_try_without_the_sign_in_signs_in_again() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    assert_eq!(backend.io().cookies, "");
+    backend.command(Command::Next);
+    assert_eq!(backend.io().resolves, ["m0", "m0", "m1"]);
+    assert_eq!(backend.io().cookies, "firefox");
+    // The killed run ends with nothing, which says nothing about the sign-in.
+    backend.resolved_run(1, None);
+    assert_eq!(backend.io().cookies, "firefox");
+    assert!(backend.error().is_empty());
 }
 
 #[test]

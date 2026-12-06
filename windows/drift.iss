@@ -53,6 +53,12 @@ Type: filesandordirs; Name: "{app}\styles"
 Type: filesandordirs; Name: "{app}\tls"
 Type: filesandordirs; Name: "{app}\translations"
 
+[UninstallDelete]
+; Drift updates the yt-dlp.exe beside it with yt-dlp -U, which writes the new copy as .new
+; and moves the one it replaces to .old; either can be left behind.
+Type: files; Name: "{app}\yt-dlp.exe.old"
+Type: files; Name: "{app}\yt-dlp.exe.new"
+
 [Files]
 Source: "..\dist\Drift\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
