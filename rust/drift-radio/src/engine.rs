@@ -69,6 +69,11 @@ const STREAM_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
 const NORMALIZE: &str = "dynaudnorm=r=0.15";
 
+/// mpv's `loop-file` for repeating the track or not.
+fn loop_file(repeat: bool) -> &'static str {
+    if repeat { "inf" } else { "no" }
+}
+
 /// A cover, square, as RGBA bytes (not premultiplied), row by row.
 #[derive(Debug)]
 pub struct Cover {
@@ -123,6 +128,8 @@ pub enum Command {
     SetVolume(i64),
     /// Level the loudness of tracks.
     SetNormalize(bool),
+    /// Play the current track over and over; Next still moves on.
+    SetRepeat(bool),
     /// Signs in to YouTube with the cookies of the next browser found, or of none after the
     /// last, so a Premium account plays in its quality.
     NextBrowser,
@@ -175,6 +182,8 @@ pub mod changed {
     pub const QUALITY: u32 = 1 << 14;
     /// The browser signed in through.
     pub const COOKIES: u32 = 1 << 15;
+    /// Repeating the current track.
+    pub const REPEAT: u32 = 1 << 16;
 }
 
 /// What the window shows: a copy, swapped whole on each change. The lists
@@ -193,6 +202,8 @@ pub struct Snapshot {
     pub volume: i64,
     /// Loudness leveling is on.
     pub normalize: bool,
+    /// The current track plays over and over.
+    pub repeat: bool,
     /// "Searching…", "Loading playlist…".
     pub status: String,
     /// The last thing that went wrong, empty if nothing.
@@ -357,6 +368,8 @@ pub struct Backend<I: Io> {
     loaded_stream: bool,
     resuming: bool,
     normalize: bool,
+    /// mpv's `loop-file` is on, the `repeat` setting.
+    repeat: bool,
     /// yt-dlp's name of the browser signed in through, the `cookies` setting.
     cookies: String,
     /// Its cookies couldn't be read this run, so yt-dlp goes without them.
@@ -390,12 +403,13 @@ pub struct Backend<I: Io> {
 impl<I: Io> Backend<I> {
     /// The radio as the settings left it, with nothing playing.
     pub fn new(io: I, i18n: I18n, settings: settings::Shared) -> Self {
-        let (playlist_url, volume, normalize, disliked, cookies) = {
+        let (playlist_url, volume, normalize, repeat, disliked, cookies) = {
             let s = settings.lock();
             (
                 s.string("playlistUrl"),
                 s.int("volume", 80).clamp(0, 100),
                 s.bool("normalize", true),
+                s.bool("repeat", false),
                 s.strings("disliked"),
                 s.string("cookies"),
             )
@@ -446,6 +460,7 @@ impl<I: Io> Backend<I> {
             loaded_stream: false,
             resuming: false,
             normalize,
+            repeat,
             cookies,
             cookies_broken: false,
             signed_out_retry: None,
@@ -466,6 +481,7 @@ impl<I: Io> Backend<I> {
         };
         backend.io.mpv_command(json!(["set_property", "volume", volume]));
         backend.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
+        backend.io.mpv_command(json!(["set_property", "loop-file", loop_file(repeat)]));
         backend.apply_cookies();
         backend
     }
@@ -526,6 +542,7 @@ impl<I: Io> Backend<I> {
                 | Command::ChangeVolume(_)
                 | Command::SetVolume(_)
                 | Command::SetNormalize(_)
+                | Command::SetRepeat(_)
         );
         if self.demo && !local {
             return;
@@ -553,6 +570,7 @@ impl<I: Io> Backend<I> {
             Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
             Command::SetVolume(volume) => self.set_volume(volume),
             Command::SetNormalize(on) => self.set_normalize(on),
+            Command::SetRepeat(on) => self.set_repeat(on),
             Command::NextBrowser => self.next_browser(),
             Command::SetLanguage(language) => self.set_language(&language),
             Command::PlayUrl(url) => {
@@ -626,6 +644,7 @@ impl<I: Io> Backend<I> {
             duration: self.duration,
             volume: self.volume,
             normalize: self.normalize,
+            repeat: self.repeat,
             status: self.status.clone(),
             error: self.error.clone(),
             upcoming: if share(changed::UPCOMING) {
@@ -1830,6 +1849,17 @@ impl<I: Io> Backend<I> {
         self.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
         self.settings.lock().set("normalize", normalize);
         self.emit(changed::NORMALIZE);
+    }
+
+    fn set_repeat(&mut self, repeat: bool) {
+        if repeat == self.repeat {
+            return;
+        }
+        self.repeat = repeat;
+        // mpv starts the file over itself, from the stream it has, with no end in between.
+        self.io.mpv_command(json!(["set_property", "loop-file", loop_file(repeat)]));
+        self.settings.lock().set("repeat", repeat);
+        self.emit(changed::REPEAT);
     }
 
     fn set_status(&mut self, status: &str) {

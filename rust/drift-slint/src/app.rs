@@ -320,6 +320,8 @@ impl App {
         let engine = self.sender();
         window.on_set_normalize(move |on| engine.send(Command::SetNormalize(on)));
         let engine = self.sender();
+        window.on_set_repeat(move |on| engine.send(Command::SetRepeat(on)));
+        let engine = self.sender();
         window.on_next_browser(move || engine.send(Command::NextBrowser));
 
         let app = Rc::downgrade(self);
@@ -483,6 +485,9 @@ pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     }
     if changed(changed::NORMALIZE) {
         window.set_normalize(view.normalize);
+    }
+    if changed(changed::REPEAT) {
+        window.set_repeat(view.repeat);
     }
     if changed(changed::QUALITY) {
         window.set_quality(view.quality.as_str().into());
