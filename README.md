@@ -51,22 +51,26 @@ playing the track Drift quit on, from the same second, and its radio after it.
 On Linux Drift is an MPRIS player, so the keyboard's media keys, `playerctl`,
 and Omarchy's media bar widget play, pause, and skip without switching to it.
 On Windows the media keys and the media flyout do the same, and on macOS the
-media keys and Control Center's Now Playing. On macOS a click on Drift's Dock
-icon brings a closed window back.
+media keys and Control Center's Now Playing. On macOS closing the window
+minimizes it to the Dock instead, where a click brings it back.
 
 ## Build
 
+Drift is written in Rust (`rust/drift-slint`, its window in Slint). With
+Rust 1.95 or later:
+
 ```sh
-bin/build      # build/drift
-bin/test       # Qt Test, offscreen
+cd rust && cargo run --release -p drift-slint   # rust/target/release/drift
 bin/install    # makepkg -fsi, adds Drift to the app launcher
 ```
 
-Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted.
+Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted. The Qt app
+it was ported from is still in `src/` (`bin/build`, `bin/test`), but isn't
+released any more.
 
 ## macOS
 
-`bin/build` makes `build/Drift.app`. The `Release` workflow builds
+The `Release` workflow builds
 `Drift-macos.dmg` for Intel and Apple silicon; drag Drift to Applications and
 install the two programs it drives:
 
@@ -88,8 +92,9 @@ installer that needs no admin rights and adds Drift to the Start menu, and
 or push a `v*` tag to attach both to a release. Drift follows the Windows
 display language. The installer script is `windows/drift.iss`.
 The same tag also gets the Arch package (`drift-<version>-x86_64.pkg.tar.zst`);
-keep `pkgver` in `pkgbuild/PKGBUILD` in step with the tag.
+keep `pkgver` in `pkgbuild/PKGBUILD` and the version in
+`rust/drift-slint/Cargo.toml` in step with the tag.
 
-To build by hand: Qt 6.8 for MSVC, then `qmake CONFIG-=debug_and_release
-drift.pro && nmake`, `windeployqt --qmldir src drift.exe`, and put `mpv.exe`
-and `yt-dlp.exe` in the same folder (or on `PATH`).
+To build by hand: `cargo build --release -p drift-slint` in `rust/` (MSVC
+toolchain), and put `mpv.exe` and `yt-dlp.exe` beside `drift.exe` (or on
+`PATH`).

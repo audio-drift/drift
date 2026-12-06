@@ -1,12 +1,12 @@
-# Builds Drift for Windows as an installer and a portable zip: drift.exe, the
-# Qt it needs, and the mpv and yt-dlp it drives, side by side so nothing else
-# has to be installed. Also the macOS disk image and the Arch package.
+# Builds Drift (rust/drift-slint) for Windows as an installer and a portable zip: drift.exe and
+# the mpv and yt-dlp it drives, side by side so nothing else has to be installed. Also the macOS
+# disk image and the Arch package.
 name: Release
 
 on:
   push:
     # master too: a tag run can only restore caches saved on the default branch,
-    # so without it every release downloads Qt again.
+    # so without it every release compiles every crate again.
     branches: [master]
     tags: ['v*']
   workflow_dispatch:
@@ -27,42 +27,29 @@ jobs:
         shell: pwsh
         run: |
           $pkgver = (Select-String -Path pkgbuild/PKGBUILD -Pattern '^pkgver=(.+)$').Matches[0].Groups[1].Value
-          $app = (Select-String -Path src/main.cpp -Pattern 'setApplicationVersion\("(.+)"\)').Matches[0].Groups[1].Value
+          $app = (Select-String -Path rust/drift-slint/Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
           if ("v$pkgver" -ne $env:GITHUB_REF_NAME -or $app -ne $pkgver) {
-            throw "Tag $env:GITHUB_REF_NAME, pkgver $pkgver and setApplicationVersion $app don't match."
+            throw "Tag $env:GITHUB_REF_NAME, pkgver $pkgver and drift-slint's version $app don't match."
           }
 
-      - uses: ilammy/msvc-dev-cmd@v1
-
-      # Plain cache + aqt instead of install-qt-action, which pip-installs aqt even on a cache hit.
-      - id: qt-cache
-        uses: actions/cache@v4
-        with:
-          path: Qt
-          key: qt-6.8.3-win64_msvc2022_64-base-declarative-svg
-
-      - if: steps.qt-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      # Only the archives Drift links or deploys; skips Designer, Linguist, translations and software OpenGL.
-      - if: steps.qt-cache.outputs.cache-hit != 'true'
+      - name: Rust
         run: |
-          pip install aqtinstall
-          aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 --outputdir Qt --archives qtbase qtdeclarative qtsvg
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
-      - run: echo "$env:GITHUB_WORKSPACE\Qt\6.8.3\msvc2022_64\bin" >> $env:GITHUB_PATH
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
+      # The C runtime linked in, so drift.exe runs without the Visual C++ redistributable.
+      # With --target the flag leaves the build scripts and proc macros alone.
       - name: Build
-        shell: cmd
-        run: |
-          mkdir build
-          cd build
-          qmake CONFIG-=debug_and_release ..\drift.pro
-          rem nmake runs one job; /MP lets cl compile each batch of sources on every core.
-          set CL=/MP
-          nmake
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p drift-slint --target x86_64-pc-windows-msvc --manifest-path rust/Cargo.toml
+
+      # dumpbin, below.
+      - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Bundle
         shell: pwsh
@@ -71,22 +58,17 @@ jobs:
         run: |
           $dist = "dist/Drift"
           New-Item -ItemType Directory $dist | Out-Null
-          $exe = Get-ChildItem build -Recurse -Filter drift.exe | Select-Object -First 1
-          Copy-Item $exe.FullName $dist
-          # Drift draws with the software renderer, so no GPU shader compilers or software OpenGL.
-          windeployqt --release --no-translations --no-opengl-sw --no-system-d3d-compiler --no-system-dxc-compiler --qmldir src "$dist/drift.exe"
-          # windeployqt ships every Controls style; Drift only uses Material, built on Basic.
-          Remove-Item -Recurse "$dist/qmltooling", "$dist/qml/QtQuick/NativeStyle"
-          'FluentWinUI3', 'Fusion', 'Imagine', 'Universal', 'Windows' | ForEach-Object {
-            Remove-Item -Recurse "$dist/qml/QtQuick/Controls/$_", "$dist/Qt6QuickControls2$_*.dll"
-          }
+          Copy-Item rust/target/x86_64-pc-windows-msvc/release/drift.exe $dist
 
-          # Main.qml failing to load (a missing module) makes drift.exe exit with 1 right away.
-          $env:QT_FORCE_STDERR_LOGGING = 1
-          $p = Start-Process "$dist/drift.exe" -PassThru -RedirectStandardError drift.log
+          # Only DLLs every Windows 10 has: the runner has the Visual C++ runtime, a user may not.
+          $dlls = dumpbin /nologo /dependents "$dist/drift.exe" | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          $dlls
+          if ($dlls -match '^(vcruntime|msvcp)') { throw "drift.exe needs the Visual C++ runtime" }
+
+          # A window that can't be made (no renderer, a missing system DLL) ends drift.exe right away.
+          $p = Start-Process "$dist/drift.exe" -PassThru
           Start-Sleep 5
-          Get-Content drift.log
-          if ($p.HasExited) { exit 1 }
+          if ($p.HasExited) { throw "drift.exe exited with $($p.ExitCode)" }
           Stop-Process $p
 
           Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile "$dist/yt-dlp.exe"
@@ -95,6 +77,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           Copy-Item LICENSE, README.md $dist
+          Get-ChildItem $dist | Format-Table Name, Length
           # 7z is several times faster than Compress-Archive.
           7z a -tzip Drift-windows-x64.zip "./$dist"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -131,7 +114,7 @@ jobs:
 
       - name: Build package
         run: |
-          pacman -Syu --noconfirm --needed qt6-base qt6-declarative
+          pacman -Syu --noconfirm --needed rust openssl fontconfig
           useradd -m builder
           chown -R builder .
           # makepkg refuses to run as root; runtime depends (mpv, yt-dlp) aren't needed to build.
@@ -142,56 +125,55 @@ jobs:
           name: drift-arch-x86_64
           path: pkgbuild/drift-[0-9]*.pkg.tar.zst
 
-  # Drift.app with its Qt inside, for Intel and Apple silicon, in a disk image.
-  # mpv and yt-dlp come from Homebrew on the Mac it runs on.
+  # Drift.app for Intel and Apple silicon, in a disk image. mpv and yt-dlp come from Homebrew
+  # on the Mac it runs on.
   macos:
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v4
 
-      - id: qt-cache
-        uses: actions/cache@v4
-        with:
-          path: Qt
-          key: qt-6.10.3-mac-clang_64-base-declarative-svg-pruned
-
-      - if: steps.qt-cache.outputs.cache-hit != 'true'
+      - name: Rust
         run: |
-          pipx install aqtinstall
-          aqt install-qt mac desktop 6.10.3 clang_64 --outputdir Qt --archives qtbase qtdeclarative qtsvg
-          # macdeployqt copies and signs whatever is there, so what Drift never loads goes
-          # before the cache is saved: database drivers, QML debugging, debug symbols and
-          # every Controls style but Material, which is built on Basic.
-          cd Qt/6.10.3/macos
-          rm -rf plugins/sqldrivers plugins/qmltooling plugins/designer qml/QtQuick/NativeStyle
-          for style in FluentWinUI3 Fusion Imagine Universal macOS iOS; do
-            rm -rf "qml/QtQuick/Controls/$style"
-          done
-          find . -name '*.dSYM' -prune -exec rm -rf {} +
+          rustup toolchain install stable --profile minimal --no-self-update --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - name: Build
         run: |
-          export PATH="$PWD/Qt/6.10.3/macos/bin:$PATH"
-          mkdir -p build/dmg
-          cd build
-          # Qt 6.10 for the runner's macOS 26 SDK, which has no AGL for 6.8 to link. It still
-          # calls __yield() without arm_acle.h, which that Xcode
-          # makes an error; it is a compiler builtin either way.
-          qmake ../drift.pro QMAKE_APPLE_DEVICE_ARCHS="x86_64 arm64" \
-            QMAKE_CXXFLAGS+=-Wno-error=implicit-function-declaration
-          make -j"$(sysctl -n hw.ncpu)"
-          # Signed ad hoc: Apple silicon runs nothing unsigned, and there is no developer ID.
-          macdeployqt Drift.app -qmldir=../src -codesign=-
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p drift-slint --target "$target" --manifest-path rust/Cargo.toml
+          done
 
-          # Main.qml failing to load (a missing module) makes Drift exit with 1 right away.
-          QT_FORCE_STDERR_LOGGING=1 Drift.app/Contents/MacOS/Drift &
+      - name: Bundle
+        run: |
+          version=$(sed -n 's/^pkgver=//p' pkgbuild/PKGBUILD)
+          app=build/dmg/Drift.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          lipo -create -output "$app/Contents/MacOS/Drift" rust/target/{aarch64,x86_64}-apple-darwin/release/drift
+          cp pkgbuild/drift.icns "$app/Contents/Resources/"
+          sed -e 's/${EXECUTABLE_NAME}/Drift/' -e 's/${ASSETCATALOG_COMPILER_APPICON_NAME}/drift/' \
+            -e "s/\${QMAKE_FULL_VERSION}/$version/" -e "s/\${MACOSX_DEPLOYMENT_TARGET}/$MACOSX_DEPLOYMENT_TARGET/" \
+            macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          if grep -q '\${' "$app/Contents/Info.plist"; then echo "Info.plist has a placeholder left"; exit 1; fi
+          printf 'APPL????' > "$app/Contents/PkgInfo"
+          # Signed ad hoc: Apple silicon runs nothing unsigned, and there is no developer ID.
+          codesign --force --sign - "$app"
+
+          # A window that can't be made ends Drift right away.
+          "$app/Contents/MacOS/Drift" &
           sleep 5
+          kill -0 $! || { echo "Drift exited"; exit 1; }
           kill $!
 
           # The updater looks for Drift.app at the top of the image.
-          mv Drift.app dmg
-          ln -s /Applications dmg/Applications
-          hdiutil create -srcfolder dmg -volname Drift -format UDZO ../Drift-macos.dmg
+          ln -s /Applications build/dmg/Applications
+          hdiutil create -srcfolder build/dmg -volname Drift -format UDZO Drift-macos.dmg
 
       - uses: actions/upload-artifact@v4
         with:

@@ -15,3 +15,7 @@ linux {
     HEADERS += ../src/mpris.h
     SOURCES += ../src/mpris.cpp
 }
+
+# The same tests on rust/drift-core: on by default on Windows, as in drift.pro.
+win32: CONFIG += drift_rust
+drift_rust: include(../rust/drift_rust.pri)

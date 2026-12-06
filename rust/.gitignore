@@ -1,0 +1,7 @@
+/build/
+/target/
+/drift-core/target/
+/drift-core/pgo-data/
+/parity/probe/probe
+/parity/probe/probe2
+__pycache__/

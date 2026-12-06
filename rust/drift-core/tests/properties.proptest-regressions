@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ade130641b062af027326cd2c269e59ff987ae6e04e691a7293cc9c2823057b1 # shrinks to t = Track { id: "AA0AAA0aa0a", title: "", artist: "A", duration: 0.0, from_playlist: false }

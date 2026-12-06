@@ -1,5 +1,5 @@
 ; Windows installer for Drift, built by the Release workflow from dist\Drift
-; (drift.exe, its Qt, mpv.exe and yt-dlp.exe). Installs per user, no admin rights.
+; (drift.exe, mpv.exe and yt-dlp.exe). Installs per user, no admin rights.
 ; ISCC /DAppVersion=<pkgver> windows\drift.iss
 
 #ifndef AppVersion
@@ -37,6 +37,21 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[InstallDelete]
+; Drift up to 0.7 was a Qt app, with its libraries and plugins beside drift.exe; an update
+; over it would leave them there. Nothing Drift ships now is a DLL or in a folder.
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\vc_redist.x64.exe"
+Type: filesandordirs; Name: "{app}\generic"
+Type: filesandordirs; Name: "{app}\iconengines"
+Type: filesandordirs; Name: "{app}\imageformats"
+Type: filesandordirs; Name: "{app}\networkinformation"
+Type: filesandordirs; Name: "{app}\platforms"
+Type: filesandordirs; Name: "{app}\qml"
+Type: filesandordirs; Name: "{app}\styles"
+Type: filesandordirs; Name: "{app}\tls"
+Type: filesandordirs; Name: "{app}\translations"
 
 [Files]
 Source: "..\dist\Drift\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion

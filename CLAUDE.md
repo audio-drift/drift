@@ -2,14 +2,22 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Drift is an Omarchy desktop app that also ships for Windows (and builds on macOS): endless YouTube Music radio from a playlist link or a song search. C++17 (C++20 on Windows, for C++/WinRT) + Qt 6 Quick (QML, Material style), built with qmake into one binary.
+Drift is an Omarchy desktop app that also ships for Windows and macOS: endless YouTube Music radio from a playlist link or a song search. What ships is the Rust app, `rust/drift-slint` (Slint window, drawn on the CPU) on `rust/drift-radio`, built with cargo into one binary, `drift`. It is a port of the original C++17 (C++20 on Windows, for C++/WinRT) + Qt 6 Quick (QML, Material style) app in `src/`, built with qmake, which is still here and described below as the reference the port follows, but is no longer released.
 
 ## Commands
 
 ```sh
+cd rust
+cargo run --release -p drift-slint              # rust/target/release/drift
+cargo run --release -p drift-slint -- --demo    # made-up tracks, no network or mpv
+cargo test --workspace && cargo clippy --workspace --all-targets
+```
+
+`bin/install` runs `makepkg -fsi` in `pkgbuild/`, which builds the Rust app (Arch package, app launcher entry). The Qt app:
+
+```sh
 bin/build      # qmake6 + make into build/drift (build/Drift.app on macOS)
 bin/test       # builds tests/drift_tests.pro into build/tests, runs offscreen
-bin/install    # bin/build, then makepkg -fsi in pkgbuild/ (Arch package, app launcher entry)
 ```
 
 Run a single Qt Test function after `bin/test` has built once:
@@ -75,8 +83,15 @@ Runtime needs `mpv` and `yt-dlp` on every platform. New source files must be add
 - **Theme** follows Omarchy: the accent comes from `~/.local/state/omarchy/current`, watched with QFileSystemWatcher, and window rounding from `hyprctl -j getoption decoration:rounding`.
 - **Translator** is a custom QTranslator that reads flat JSON catalogs in `src/i18n/<omarchy-lang>.json` (English source text → translation; plural strings map to CLDR-category objects). The language comes from `~/.config/omarchy/language` (system locale on Windows). Changing it calls `engine.retranslate()`, so keep plain `qsTr()` in QML and `tr()` in C++, and add new strings to every catalog (`en.json`, `ru.json`).
 
+`rust/` is a Cargo workspace. `drift-core` is a safe-Rust port of the backend's pure radio core (parsers, `songKey`, links, `mergeGenres`, the seed/queue logic), checked against `backend.cpp` by a seeded A/B harness (`rust/README.md`). `drift-ffi` is its C ABI (`drift-ffi/include/drift_core.h`), a static library that `rust/drift_rust.pri` builds with cargo from the Makefile and links in under `CONFIG drift_rust`: on by default on Windows (cargo must be on `PATH`, the release workflow installs it), `qmake6 CONFIG+=drift_rust` on Linux and macOS. It defines `DRIFT_RUST_CORE`, which swaps the C++ parsers, `songKey`, `isLink`, `linkId`, `mergeGenres` and their helpers in `backend.cpp` for `src/rustcore.cpp`; the queue logic stays in C++. Without it the C++ is built, as on Linux and macOS by default, so a change to those functions must be made in both, or the harness and the tests on the other build will flag it. `drift_rust.pri` adds `rustcore.cpp` itself; don't list it in the `.pro` files. `drift-slint` is all of Drift in Rust, on `drift-radio`, which holds everything but the window: `engine.rs` is a port of `Backend` (with its tests in `engine_tests.rs`) that runs on a thread of its own and sends the window snapshots with `changed` bits, behind an `Io` trait the tests fake; `mpv.rs`, `net.rs` (YouTube Music), `tools.rs` (yt-dlp), `settings.rs`, `i18n.rs` (the same `src/i18n` catalogs, built in), `theme.rs` and `watch.rs` (Omarchy's accent and Hyprland's rounding, inotify), `discord.rs` and `updater.rs`. `drift-slint/ui/main.slint` is `Main.qml` in Slint (software renderer on winit, `fluent-dark`); `src/app.rs` copies snapshots into it and drops the window on close while a track plays, `instance.rs` is the single instance (`drift-$USER`, the Qt app's pipe name on Windows; a socket in `$XDG_RUNTIME_DIR` elsewhere), `mpris.rs` (zbus), `smtc.rs` and `tray.rs` (Windows), `nowplaying.rs` and `links.rs` (macOS: `drift://` links arrive as a `GURL` Apple event, which winit doesn't pass on). The binary is named `drift` (`drift.exe`), as the Qt one was, so the installer, the scheme and `drift.desktop` point at it unchanged, and its first run imports the Qt app's settings (`settings.rs`: the INI file, the registry, or the `com.drift.drift` defaults domain). The Rust app is what ships, so new work goes there first; `src/` is the reference it was ported from. Its version is `drift-slint/Cargo.toml`'s.
+
 `theme.cpp`/`translator.cpp` are shared with the sibling app `../dymo` (theme is identical; the translator differs only by the Windows fallback), so keep fixes in sync.
 
 ## Release
 
-`.github/workflows/windows.yml` builds `Drift-setup-x64.exe` (Inno Setup, `windows/drift.iss`, version from `pkgver`) and `Drift-windows-x64.zip` (Qt 6.8.3 MSVC, windeployqt, bundled mpv.exe/yt-dlp.exe) the Arch package, and `Drift-macos.dmg` (universal Drift.app, Qt 6.10.3 as 6.8 does not link against the macOS 26 SDK, macdeployqt, ad-hoc signed, no bundled mpv/yt-dlp: those come from Homebrew). Pushing a `v*` tag attaches all four to a release. The updater takes `Drift-setup-x64.exe` on Windows and `Drift-macos.dmg` on macOS by those exact names. Keep `pkgver` in `pkgbuild/PKGBUILD` and `setApplicationVersion` in `main.cpp` in step with the tag.
+`.github/workflows/windows.yml` builds the Rust app (`cargo build --release -p drift-slint`) into:
+- `Drift-setup-x64.exe` (Inno Setup, `windows/drift.iss`, version from `pkgver`) and `Drift-windows-x64.zip`: `drift.exe` with the C runtime linked in (`+crt-static`), and the bundled `mpv.exe`/`yt-dlp.exe`. `drift.iss`'s `[InstallDelete]` removes the Qt app's DLLs and plugin folders when it updates over a Qt install.
+- the Arch package (`pkgbuild/PKGBUILD`, cargo in `build()`).
+- `Drift-macos.dmg`: a universal `Drift.app` (`lipo` of the aarch64 and x86_64 builds, `macos/Info.plist` with its `${...}` placeholders filled by `sed`, `drift.icns`, ad-hoc signed, no bundled mpv/yt-dlp: those come from Homebrew).
+
+Each smoke-starts the binary for five seconds. Pushing a `v*` tag attaches all four to a release. The updater takes `Drift-setup-x64.exe` on Windows and `Drift-macos.dmg` on macOS by those exact names, so a Qt Drift updates itself to the Rust one. Keep `pkgver` in `pkgbuild/PKGBUILD` and `version` in `rust/drift-slint/Cargo.toml` in step with the tag (the workflow checks both), and `setApplicationVersion` in `main.cpp` with them.

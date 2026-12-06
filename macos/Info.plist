@@ -22,7 +22,7 @@
     <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <!-- drift:// links, which reach main.cpp as a QFileOpenEvent. -->
+    <!-- drift:// links, which reach Drift as a GURL Apple event (rust/drift-slint/src/links.rs). -->
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

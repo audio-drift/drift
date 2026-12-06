@@ -1,0 +1,28 @@
+[package]
+name = "drift-radio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "The radio behind Drift's Slint window: Backend from the C++ app on drift-core's queue, with YouTube Music, yt-dlp, mpv, settings and translations."
+publish = false
+
+[dependencies]
+drift-core = { path = "../drift-core" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1"
+# The system's TLS (SChannel, Security.framework, OpenSSL) and its root certificates:
+# no C crypto to build, and it works behind a proxy whose CA the system trusts.
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "native-tls-no-default"] }
+sys-locale = "0.3"
+# The updater checks the installer against the SHA-256 GitHub publishes.
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Omarchy's language file and theme are watched, as QFileSystemWatcher does.
+inotify = { version = "0.11", default-features = false }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Settings the Qt app kept in the registry, read once on the first run.
+winreg = "0.55"
