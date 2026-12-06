@@ -38,6 +38,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | Ctrl+L | Search or change playlist |
 | G | Moods and genres |
 | Esc | Close search results or moods and genres, leave the field |
+| D | Show the track in Discord, on by default |
 | ? | Show shortcuts |
 | Q | Quit |
 
@@ -51,8 +52,19 @@ playing the track Drift quit on, from the same second, and its radio after it.
 On Linux Drift is an MPRIS player, so the keyboard's media keys, `playerctl`,
 and Omarchy's media bar widget play, pause, and skip without switching to it.
 On Windows the media keys and the media flyout do the same, and on macOS the
-media keys and Control Center's Now Playing. On macOS closing the window
-minimizes it to the Dock instead, where a click brings it back.
+media keys and Control Center's Now Playing. On Windows a tray icon brings
+back a closed window, pauses, skips and quits, and Alt+X (play or pause),
+Alt+C (next) and Alt+V / Alt+B (volume down / up) work from any app, games
+included. On macOS closing the window minimizes it to the Dock instead, where a
+click brings it back.
+
+## Discord
+
+While a track plays, Drift shows it in your Discord status with its cover and
+a progress bar, and two buttons: "Listen in Drift", which opens the same track
+in a friend's Drift, and "Listen on YouTube Music". Pausing clears it, and D
+turns it off. It talks to the Discord app on the same computer, and to clients
+that stand in for it, such as Yapfast with its game activity sharing on.
 
 ## Build
 
@@ -98,3 +110,7 @@ keep `pkgver` in `pkgbuild/PKGBUILD` and the version in
 To build by hand: `cargo build --release -p drift-slint` in `rust/` (MSVC
 toolchain), and put `mpv.exe` and `yt-dlp.exe` beside `drift.exe` (or on
 `PATH`).
+
+An installed Drift checks GitHub for a new release at launch and once a day,
+downloads the installer, and offers "Restart and update"; the zip and the
+packages only point to the new release's page.
