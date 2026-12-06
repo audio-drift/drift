@@ -1,13 +1,12 @@
-//! Embeds the C++ app's translation catalogs (`src/i18n/<language>.json`),
-//! the one source for both apps' strings.
+//! Embeds the translation catalogs (`i18n/<language>.json`).
 
 use std::path::Path;
 
 fn main() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/i18n");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("i18n");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
-        .expect("src/i18n exists")
+        .expect("i18n exists")
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
