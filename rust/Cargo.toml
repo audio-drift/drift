@@ -1,8 +1,7 @@
 [workspace]
-members = ["drift-core", "drift-ffi", "drift-radio", "drift-slint"]
+members = ["drift-core", "drift-radio", "drift-slint"]
 resolver = "3"
 
-# drift-ffi is linked into drift.exe as a static library; the CLI's benchmarks use the same profile.
 [profile.release]
 opt-level = 3
 lto = "fat"

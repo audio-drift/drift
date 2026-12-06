@@ -1,5 +1,4 @@
-//! Randomness for the radio, injected so tests and the parity harness can
-//! seed it.
+//! Randomness for the radio, injected so tests can seed it.
 //!
 //! The C++ shuffled with `QRandomGenerator::global()`, which can't be
 //! seeded. Here the queue takes any [`RandomSource`]; [`SplitMix64`] is a
