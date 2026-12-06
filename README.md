@@ -39,7 +39,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | G | Moods and genres |
 | Esc | Close search results or moods and genres, leave the field |
 | D | Show the track in Discord, on by default |
-| B | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
+| S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
+| B | Report a bug |
 | ? | Show shortcuts |
 | Q | Quit |
 
@@ -63,7 +64,7 @@ click brings it back.
 
 Without an account YouTube streams music at about 130–160 kbps (Opus). With
 YouTube Premium (or YouTube Music Premium) it streams 256 kbps, and Drift gets
-it by borrowing your sign-in from a browser: press B and `yt-dlp` reads that
+it by borrowing your sign-in from a browser: press S and `yt-dlp` reads that
 browser's YouTube cookies for every track. Each press moves on to the next
 browser Drift finds (Firefox, Chrome, Chromium, Brave, Edge, Opera, Vivaldi,
 Whale, Safari), and after the last turns it off. Sign in to YouTube in that
@@ -95,7 +96,7 @@ bin/install    # makepkg -fsi, adds Drift to the app launcher
 ```
 
 Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted, unless
-you're signed in (B). Drift started as a Qt app; it is in the history before
+you're signed in (S). Drift started as a Qt app; it is in the history before
 the Rust port replaced it.
 
 ## macOS

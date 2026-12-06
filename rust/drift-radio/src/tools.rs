@@ -309,6 +309,13 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
     bytes
 }
 
+/// The last `count` lines yt-dlp printed, for the log.
+pub fn last_lines(output: &[u8], count: usize) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text.trim().lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
 /// The last line yt-dlp printed, without its "ERROR:", as the C++ app shows it.
 pub fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);

@@ -92,6 +92,11 @@
   "No browser found to take the YouTube sign-in from.": "Не найден браузер, из которого можно взять вход в YouTube.",
   "Not signed in to YouTube: regular quality from the next track.": "Без входа в YouTube: обычное качество со следующего трека.",
   "Signed in to YouTube through %1: Premium quality from the next track, if the account has it.": "Вход в YouTube через %1: качество Premium со следующего трека, если у аккаунта есть подписка.",
-  "Signed in through %1 (B: next browser)": "Вход через %1 (B — другой браузер)",
-  "Premium quality: sign in through a browser": "Качество Premium: вход через браузер"
+  "Signed in through %1 (S: next browser)": "Вход через %1 (S — другой браузер)",
+  "Premium quality: sign in through a browser": "Качество Premium: вход через браузер",
+  "Report a bug": "Сообщить об ошибке",
+  "Report": "Сообщить",
+  "Dismiss": "Скрыть",
+  "Drift closed because of an error last time": "В прошлый раз Drift закрылся из-за ошибки",
+  "Describe what happened and what you expected instead:": "Опишите, что произошло и чего вы ожидали:"
 }

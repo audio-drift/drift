@@ -209,6 +209,8 @@ pub struct Snapshot {
     pub playlist_url: String,
     /// `Previous` has somewhere to go.
     pub has_previous: bool,
+    /// The radio follows mix after mix from one searched song.
+    pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
     /// "Opus 256 kbps": the current track's stream, empty if mpv found it itself.
@@ -617,6 +619,7 @@ impl<I: Io> Backend<I> {
             genre: self.genre.title.clone(),
             playlist_url: self.playlist_url.clone(),
             has_previous: !self.history.is_empty(),
+            chain: self.chain,
             cover: self.cover.clone(),
             quality: self.quality.clone(),
             cookies: tools::browser_name(&self.cookies).to_owned(),
@@ -1057,12 +1060,15 @@ impl<I: Io> Backend<I> {
                 return;
             }
             Outcome::Finished { success, stdout, stderr } => {
-                if !success && self.cookies_unreadable(&stderr) {
-                    // Load it again without the sign-in.
-                    self.fetch = Some(token);
-                    let url = self.playlist_url.clone();
-                    self.io.fetch_playlist(token, &url);
-                    return;
+                if !success {
+                    crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
+                    if self.cookies_unreadable(&stderr) {
+                        // Load it again without the sign-in.
+                        self.fetch = Some(token);
+                        let url = self.playlist_url.clone();
+                        self.io.fetch_playlist(token, &url);
+                        return;
+                    }
                 }
                 let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
                 (success, seeds, stderr)
@@ -1289,16 +1295,23 @@ impl<I: Io> Backend<I> {
     }
 
     fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome) {
+        // A run killed for a skip fails too; only the one still wanted is worth noting.
         let pending = self.resolving.as_ref().is_some_and(|(resolving, _)| *resolving == token);
         let (url, quality) = match outcome {
-            Outcome::FailedToStart => (String::new(), String::new()),
-            Outcome::Finished { success, stderr, .. } if !success && pending && self.cookies_unreadable(&stderr) => {
-                // Resolved again, without the sign-in.
-                self.resolving = None;
-                self.resolve_next();
-                return;
+            Outcome::FailedToStart => {
+                crate::log::note("yt-dlp", "couldn't start it");
+                (String::new(), String::new())
             }
-            Outcome::Finished { success, stdout, .. } => {
+            Outcome::Finished { success, stdout, stderr } => {
+                if !success && pending {
+                    crate::log::note("yt-dlp", &format!("{id} failed:\n{}", tools::last_lines(&stderr, 5)));
+                    if self.cookies_unreadable(&stderr) {
+                        // Resolved again, without the sign-in.
+                        self.resolving = None;
+                        self.resolve_next();
+                        return;
+                    }
+                }
                 // `-O "%(acodec)s %(abr)d" -O urls`: the format, then the link.
                 let text = String::from_utf8_lossy(&stdout);
                 let url = text.lines().map(str::trim).find(|line| line.starts_with("http")).unwrap_or_default();
@@ -1445,6 +1458,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn track_ended(&mut self, failed: bool) {
+        if failed {
+            let how = if self.loaded_stream { "its stream" } else { "its page" };
+            crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
+        }
         if failed && self.loaded_stream {
             // A resolved stream link expires after a few hours; try the page instead.
             self.loaded_stream = false;
@@ -1648,6 +1665,9 @@ impl<I: Io> Backend<I> {
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
         if error != self.error {
+            if !error.is_empty() {
+                crate::log::note("error", error);
+            }
             error.clone_into(&mut self.error);
             self.emit(changed::ERROR);
         }

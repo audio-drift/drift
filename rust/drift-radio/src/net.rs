@@ -58,12 +58,16 @@ pub fn body(request: &Request) -> Value {
 /// Sends a request and returns the answer, or what went wrong.
 pub fn post(request: &Request) -> Result<Vec<u8>, String> {
     let url = format!("https://music.youtube.com/youtubei/v1/{}?prettyPrint=false", request.endpoint);
-    let mut response = agent()
+    let answer = agent()
         .post(&url)
         .header("Origin", "https://music.youtube.com")
         .send_json(body(request))
-        .map_err(|e| e.to_string())?;
-    response.body_mut().with_config().limit(32 << 20).read_to_vec().map_err(|e| e.to_string())
+        .and_then(|mut response| response.body_mut().with_config().limit(32 << 20).read_to_vec())
+        .map_err(|e| e.to_string());
+    if let Err(e) = &answer {
+        crate::log::note("net", &format!("{}: {e}", request.endpoint));
+    }
+    answer
 }
 
 /// A video's cover as YouTube serves it, a 320×180 JPEG.
@@ -87,12 +91,10 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
 
 /// A GET with Drift's user agent, which GitHub's API wants.
 pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
-    agent()
-        .get(url)
-        .header("User-Agent", user_agent)
-        .config()
-        .timeout_global(Some(timeout))
-        .build()
-        .call()
-        .map_err(|e| e.to_string())
+    let response =
+        agent().get(url).header("User-Agent", user_agent).config().timeout_global(Some(timeout)).build().call();
+    response.map_err(|e| {
+        crate::log::note("net", &format!("{url}: {e}"));
+        e.to_string()
+    })
 }
