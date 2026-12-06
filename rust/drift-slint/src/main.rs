@@ -90,6 +90,8 @@ fn main() {
         eprintln!("drift: {e}");
         std::process::exit(2);
     });
+    // A panic leaves crash.txt for the next launch to offer as a report.
+    drift_radio::log::catch_panics(VERSION);
     #[cfg(windows)]
     if !options.from_setup && smtc::setup_running() {
         // drift.iss's SetupMutex: the installer is replacing Drift's files right now.
@@ -103,6 +105,7 @@ fn main() {
     };
     if let Err(e) = run(options, listener) {
         eprintln!("drift: {e}");
+        drift_radio::log::note("drift", &e.to_string());
         std::process::exit(1);
     }
     instance::release();
@@ -110,6 +113,12 @@ fn main() {
 
 fn run(options: Options, listener: Option<interprocess::local_socket::Listener>) -> Result<(), slint::PlatformError> {
     let demo = options.demo.is_some();
+    if demo {
+        // Made-up tracks mustn't push the real run before out of the log.
+        drift_radio::log::off();
+    } else {
+        drift_radio::log::note("drift", &format!("Drift {VERSION} started"));
+    }
     let settings = Shared::new(if demo { Settings::in_memory() } else { Settings::open() });
     #[cfg(windows)]
     smtc::register_scheme();
@@ -141,6 +150,9 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     engine.send(Command::SetLanguage(i18n.language()));
     let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone()));
     app::install(Rc::clone(&app));
+    if !demo {
+        app.set_crash(drift_radio::log::take_crash());
+    }
 
     if let Some(listener) = listener {
         instance::serve(listener, |line| post(move |app| app.launched(&line)));

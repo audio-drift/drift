@@ -10,14 +10,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use drift_core::{Track, is_link, link_id};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, changed};
 use drift_radio::i18n::{self, I18n, arg};
+use drift_radio::report::{self, Report, redact};
 use drift_radio::theme::{self, Look};
-use drift_radio::updater::{Offer, Updater};
+use drift_radio::updater::{self, Offer, Updater};
 use drift_radio::{Command, CommandSender, Handle, Snapshot};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -64,6 +66,10 @@ pub struct App {
     look: Cell<Look>,
     offer: RefCell<Offer>,
     followers: RefCell<Vec<Follower>>,
+    /// What the last run's panic left, until it is reported or dismissed.
+    crash: RefCell<Option<String>>,
+    /// A report is being put together, so a second press doesn't open a second tab.
+    reporting: Arc<AtomicBool>,
 }
 
 impl App {
@@ -78,6 +84,8 @@ impl App {
             look: Cell::new(Look { accent: theme::accent(), radius: 0 }),
             offer: RefCell::default(),
             followers: RefCell::default(),
+            crash: RefCell::default(),
+            reporting: Arc::default(),
         }
     }
 
@@ -124,6 +132,7 @@ impl App {
             Ok(window) => window,
             Err(e) => {
                 eprintln!("drift: {e}");
+                drift_radio::log::note("window", &e.to_string());
                 return;
             }
         };
@@ -132,6 +141,7 @@ impl App {
         window.set_field_text(view.playlist_url.as_str().into());
         window.set_windows(cfg!(windows));
         window.set_discord(self.discord.enabled());
+        window.set_crashed(self.crash.borrow().is_some());
         set_offer(&window, &self.offer.borrow());
         set_look(&window, self.look.get());
         window.global::<Tr>().set_revision(self.revision.get());
@@ -222,6 +232,51 @@ impl App {
         }
     }
 
+    /// The crash the last run left, for the window to offer reporting.
+    pub fn set_crash(&self, crash: Option<String>) {
+        if let Some(window) = self.window() {
+            window.set_crashed(crash.is_some());
+        }
+        *self.crash.borrow_mut() = crash;
+    }
+
+    /// "Report a bug", from the window or the tray: a GitHub issue, filled in,
+    /// opened in the browser for the user to read and send. A crash goes into
+    /// one report only.
+    pub fn report_bug(&self) {
+        if self.reporting.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let view = self.engine.snapshot();
+        let home = report::home();
+        let crash = self.crash.take().map(|crash| redact(&crash, home.as_deref()));
+        self.set_crash(None);
+        let mut report = Report {
+            version: crate::VERSION.to_owned(),
+            language: self.i18n.language(),
+            track: report::track(&view),
+            mode: report::mode(&view),
+            error: view.error.clone(),
+            crash,
+            log_path: drift_radio::log::path()
+                .map(|p| redact(&p.display().to_string(), home.as_deref()))
+                .unwrap_or_default(),
+            ..Report::default()
+        };
+        let intro = self.i18n.tr("Describe what happened and what you expected instead:");
+        let reporting = Arc::clone(&self.reporting);
+        // The tools' versions take a moment; the window goes on meanwhile.
+        std::thread::spawn(move || {
+            let environment = report::environment();
+            report.os = environment.os;
+            report.mpv = environment.mpv;
+            report.ytdlp = environment.ytdlp;
+            report.log = drift_radio::log::tail(200).iter().map(|line| redact(line, home.as_deref())).collect();
+            updater::open_url(&report::issue_url(&report, &intro));
+            reporting.store(false, Ordering::Relaxed);
+        });
+    }
+
     /// Another launch's line: show the window, and play its link if it had one.
     pub fn launched(self: &Rc<Self>, line: &str) {
         let id = link_id(line);
@@ -286,6 +341,18 @@ impl App {
         window.on_install_update(move || {
             if let Some(app) = app.upgrade() {
                 app.install_update();
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_report_bug(move || {
+            if let Some(app) = app.upgrade() {
+                app.report_bug();
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_dismiss_crash(move || {
+            if let Some(app) = app.upgrade() {
+                app.set_crash(None);
             }
         });
         window.on_quit(|| {

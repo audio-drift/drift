@@ -206,6 +206,18 @@ fn missing_yt_dlp_is_reported() {
 }
 
 #[test]
+fn a_failed_playlist_goes_into_the_log() {
+    let mut backend = fresh(&settings());
+    backend.command(Command::Submit("https://music.youtube.com/playlist?list=PLlogged".into()));
+    let token = backend.io().fetches[0].0;
+    let stderr = b"WARNING: something\nERROR: [youtube:tab] PLlogged: This playlist does not exist\n".to_vec();
+    backend.handle(Message::Fetched(token, Outcome::Finished { success: false, stdout: Vec::new(), stderr }));
+    let log = crate::log::captured();
+    assert!(log.iter().any(|line| line.starts_with("[yt-dlp]") && line.contains("PLlogged: This playlist")));
+    assert!(log.iter().any(|line| line.starts_with("[error]") && line.contains("PLlogged: This playlist")));
+}
+
+#[test]
 fn failed_stream_is_resolved_once() {
     let mut backend = fresh(&settings());
     backend.add_radio(&track("s", "Seed", "A"), &[track("blocked", "Blocked Song", "B")]);

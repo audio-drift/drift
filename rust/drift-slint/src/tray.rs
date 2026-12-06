@@ -1,7 +1,7 @@
 //! The tray icon on Windows, as the C++ app's QSystemTrayIcon: a closed
 //! window keeps the music going, so the tray is the way back to it, or out.
 //! A click shows the window; the menu shows it, pauses, skips, installs an
-//! update and quits, in the window's language.
+//! update, reports a bug and quits, in the window's language.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -22,8 +22,9 @@ pub fn start(app: &Rc<App>) {
     let pause = MenuItem::new("", true, None);
     let next = MenuItem::new("", true, None);
     let update = MenuItem::new("", true, None);
+    let report = MenuItem::new("", true, None);
     let quit = MenuItem::new("", true, None);
-    if menu.append_items(&[&show, &pause, &next, &PredefinedMenuItem::separator(), &quit]).is_err() {
+    if menu.append_items(&[&show, &pause, &next, &PredefinedMenuItem::separator(), &report, &quit]).is_err() {
         return;
     }
     let icon = Icon::from_resource(ICON, None).ok();
@@ -39,7 +40,14 @@ pub fn start(app: &Rc<App>) {
             post(|app| app.show());
         }
     }));
-    let ids = [show.id().clone(), pause.id().clone(), next.id().clone(), update.id().clone(), quit.id().clone()];
+    let ids = [
+        show.id().clone(),
+        pause.id().clone(),
+        next.id().clone(),
+        update.id().clone(),
+        report.id().clone(),
+        quit.id().clone(),
+    ];
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let Some(item) = ids.iter().position(|id| *id == event.id) else { return };
         post(move |app| match item {
@@ -47,6 +55,7 @@ pub fn start(app: &Rc<App>) {
             1 => app.engine.send(drift_radio::Command::TogglePause),
             2 => app.engine.send(drift_radio::Command::Next),
             3 => app.install_update(),
+            4 => app.report_bug(),
             _ => {
                 let _ = slint::quit_event_loop();
             }
@@ -69,6 +78,7 @@ pub fn start(app: &Rc<App>) {
         pause.set_text(app.tr(if view.playing { "Pause" } else { "Play" }));
         next.set_text(app.tr("Next"));
         update.set_text(app.tr(if offer.ready { "Restart and update" } else { "Download the update" }));
+        report.set_text(app.tr("Report a bug"));
         quit.set_text(app.tr("Quit"));
         pause.set_enabled(has_track);
         next.set_enabled(has_track);

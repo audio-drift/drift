@@ -202,6 +202,8 @@ pub struct Snapshot {
     pub playlist_url: String,
     /// `Previous` has somewhere to go.
     pub has_previous: bool,
+    /// The radio follows mix after mix from one searched song.
+    pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
     /// What changed since the snapshot before: [`changed`] bits.
@@ -582,6 +584,7 @@ impl<I: Io> Backend<I> {
             genre: self.genre.title.clone(),
             playlist_url: self.playlist_url.clone(),
             has_previous: !self.history.is_empty(),
+            chain: self.chain,
             cover: self.cover.clone(),
             changed,
         }
@@ -1020,6 +1023,9 @@ impl<I: Io> Backend<I> {
                 return;
             }
             Outcome::Finished { success, stdout, stderr } => {
+                if !success {
+                    crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
+                }
                 let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
                 (success, seeds, stderr)
             }
@@ -1216,13 +1222,19 @@ impl<I: Io> Backend<I> {
         self.resolving = false;
         let id = std::mem::take(&mut self.resolving_id);
         let url = match outcome {
-            Outcome::FailedToStart => String::new(),
+            Outcome::FailedToStart => {
+                crate::log::note("yt-dlp", "couldn't start it");
+                String::new()
+            }
             Outcome::Finished { stdout, .. } if std::mem::take(&mut self.resolve_killed) => {
                 let _ = stdout;
                 self.resolve_next();
                 return;
             }
-            Outcome::Finished { success, stdout, .. } => {
+            Outcome::Finished { success, stdout, stderr } => {
+                if !success {
+                    crate::log::note("yt-dlp", &format!("{id} failed:\n{}", tools::last_lines(&stderr, 5)));
+                }
                 let text = String::from_utf8_lossy(&stdout);
                 let url = text.lines().next().unwrap_or_default().trim();
                 if success && url.starts_with("http") { url.to_owned() } else { String::new() }
@@ -1272,6 +1284,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn track_ended(&mut self, failed: bool) {
+        if failed {
+            let how = if self.loaded_stream { "its stream" } else { "its page" };
+            crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
+        }
         if failed && self.loaded_stream {
             // A resolved stream link expires after a few hours; try the page instead.
             self.loaded_stream = false;
@@ -1474,6 +1490,9 @@ impl<I: Io> Backend<I> {
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
         if error != self.error {
+            if !error.is_empty() {
+                crate::log::note("error", error);
+            }
             error.clone_into(&mut self.error);
             self.emit(changed::ERROR);
         }

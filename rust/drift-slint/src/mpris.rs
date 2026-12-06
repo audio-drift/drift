@@ -243,6 +243,7 @@ pub fn start(
         Ok(connection) => connection,
         Err(e) => {
             eprintln!("drift: couldn't register on the session bus: {e}");
+            drift_radio::log::note("mpris", &format!("couldn't register on the session bus: {e}"));
             return;
         }
     };
