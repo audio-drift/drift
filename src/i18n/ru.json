@@ -86,5 +86,9 @@
   "Playlists": "Плейлисты",
   "Radio from all of them": "Радио из всех",
   "Pick a playlist: its songs take turns, each followed by a couple like it": "Выберите плейлист — заиграют его песни, после каждой пара похожих",
-  "Any other genre: search for it and open Playlists.": "Любой другой жанр: найдите его и откройте «Плейлисты»."
+  "Any other genre: search for it and open Playlists.": "Любой другой жанр: найдите его и откройте «Плейлисты».",
+  "Previous track": "Предыдущий трек",
+  "Next track": "Следующий трек",
+  "Mute": "Выключить звук",
+  "Unmute": "Включить звук"
 }

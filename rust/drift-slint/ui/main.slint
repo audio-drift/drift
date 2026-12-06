@@ -138,6 +138,206 @@ component Tab inherits Rectangle {
     }
 }
 
+// A hint over a control the pointer rests on, with its key; `align` -1 puts
+// it at the control's left edge, 0 centered, 1 at its right edge.
+component Tip inherits Rectangle {
+    in property <string> text;
+    in property <string> key;
+    in property <bool> hovering;
+    in property <int> align;
+    // The control's width, to line up with it.
+    in property <length> anchor-width;
+    property <bool> shown;
+
+    x: root.align < 0 ? 0 : root.align > 0 ? root.anchor-width - self.width : (root.anchor-width - self.width) / 2;
+    y: -self.height - 6px;
+    width: tip-row.preferred-width;
+    height: tip-row.preferred-height;
+    visible: root.shown && root.hovering && root.text != "";
+    border-radius: min(Theme.radius, 6px);
+    background: #2c2c31f2;
+
+    changed hovering => {
+        if !root.hovering {
+            root.shown = false;
+        }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.hovering && !root.shown;
+        triggered => { root.shown = true; }
+    }
+
+    tip-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 13px;
+        }
+        if root.key != "": Text {
+            text: root.key;
+            color: Theme.accent;
+            font-size: 13px;
+            font-weight: 600;
+        }
+    }
+}
+
+// A button with a 16-unit icon: `icon` is filled, `outline` stroked (SVG path commands).
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> outline;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <string> key;
+    in property <int> tip-align;
+    callback clicked;
+
+    property <color> ink: !root.enabled ? #ffffff4d : root.primary ? Theme.accent-foreground : Theme.text;
+
+    width: root.primary ? 56px : 36px;
+    height: 36px;
+    border-radius: min(Theme.radius, self.height / 2);
+    background: !root.enabled ? (root.primary ? Theme.control.with-alpha(0.5) : transparent)
+        : root.primary ? (touch.pressed ? Theme.accent.darker(0.2) : touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
+        : (touch.pressed ? #ffffff24 : touch.has-hover ? #ffffff12 : transparent);
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+
+    if root.icon != "": Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon;
+        fill: root.ink;
+    }
+    if root.outline != "": Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.outline;
+        stroke: root.ink;
+        stroke-width: 1.5px;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Tip {
+        text: root.tip;
+        key: root.key;
+        align: root.tip-align;
+        anchor-width: root.width;
+        hovering: touch.has-hover;
+    }
+}
+
+// The volume: the speaker mutes and unmutes, the bar sets it, the wheel anywhere on it turns it.
+component VolumeControl inherits Rectangle {
+    in property <int> volume;
+    callback set-volume(int);
+    callback toggle-mute;
+
+    property <float> fraction: clamp(root.volume / 100, 0, 1);
+
+    // Under everything else, so a wheel over the speaker or the number turns it too.
+    TouchArea {
+        scroll-event(event) => {
+            if event.delta-y > 0 {
+                root.set-volume(min(100, root.volume + 5));
+            } else if event.delta-y < 0 {
+                root.set-volume(max(0, root.volume - 5));
+            }
+            accept
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        IconButton {
+            icon: "M 1 5.5 L 4 5.5 L 8 2 L 8 14 L 4 10.5 L 1 10.5 Z";
+            outline: root.volume == 0 ? "M 10.5 6 L 14.5 10 M 14.5 6 L 10.5 10"
+                : root.volume < 50 ? "M 10.5 5.5 A 3.5 3.5 0 0 1 10.5 10.5"
+                : "M 10.5 5.5 A 3.5 3.5 0 0 1 10.5 10.5 M 12.5 3 A 6.5 6.5 0 0 1 12.5 13";
+            tip: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute");
+            key: "M";
+            tip-align: 1;
+            clicked => { root.toggle-mute(); }
+        }
+
+        bar := Rectangle {
+            min-width: 32px;
+            max-width: 96px;
+            horizontal-stretch: 1;
+            accessible-role: slider;
+            accessible-label: Tr.tr("Volume");
+            accessible-value: root.volume;
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            accessible-value-step: 5;
+
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 4px;
+                border-radius: 2px;
+                background: #ffffff1f;
+            }
+            Rectangle {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: parent.width * root.fraction;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.text.with-alpha(0.8);
+            }
+            if bar-touch.has-hover || bar-touch.pressed: Rectangle {
+                x: parent.width * root.fraction - self.width / 2;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: Theme.text;
+            }
+
+            bar-touch := TouchArea {
+                mouse-cursor: pointer;
+                pointer-event(event) => {
+                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                        root.set-volume(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.set-volume(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                    }
+                }
+            }
+        }
+
+        Text {
+            width: 36px;
+            text: root.volume + "%";
+            color: Theme.text;
+            opacity: 0.6;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
 // A flat square button with a cross, to close the search's tabs.
 component CloseButton inherits Rectangle {
     callback clicked;
@@ -240,6 +440,7 @@ export component MainWindow inherits Window {
     in property <float> position;
     in property <float> duration;
     in property <int> volume;
+    in property <bool> has-previous;
     in property <bool> normalize: true;
     in property <image> cover;
     in property <bool> has-cover;
@@ -280,6 +481,7 @@ export component MainWindow inherits Window {
     callback seek(int);
     callback seek-to(int);
     callback change-volume(int);
+    callback set-volume(int);
     callback set-normalize(bool);
     callback set-discord(bool);
     callback install-update;
@@ -294,13 +496,24 @@ export component MainWindow inherits Window {
     property <bool> showing-genres: root.section == Section.genres;
     property <bool> showing-up-next: !root.showing-results && !root.showing-genres;
     property <bool> showing-playlists: root.tab == 1;
-    // Single-key shortcuts step aside while typing or picking a result.
-    property <bool> keys: !field.has-focus && !results-scope.has-focus;
+    // Single-key shortcuts step aside while typing; the results' list keeps only the arrows and Enter.
+    property <bool> keys: !field.has-focus;
+    // What M brings back.
+    property <int> unmuted-volume: 50;
 
     pure function clock(seconds: float) -> string {
         let whole = floor(max(seconds, 0));
         let s = mod(whole, 60);
         floor(whole / 60) + ":" + (s < 10 ? "0" : "") + s
+    }
+
+    function toggle-mute() {
+        if root.volume > 0 {
+            root.unmuted-volume = root.volume;
+            root.set-volume(0);
+        } else {
+            root.set-volume(max(root.unmuted-volume, 5));
+        }
     }
 
     function do-submit() {
@@ -417,6 +630,7 @@ export component MainWindow inherits Window {
             if key == "n" { root.next(); return accept; }
             if key == "p" { root.previous(); return accept; }
             if key == "x" { root.dislike(); return accept; }
+            if key == "m" { root.toggle-mute(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "g" { root.open(root.showing-genres ? Section.up-next : Section.genres); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
@@ -556,25 +770,47 @@ export component MainWindow inherits Window {
                     }
 
                     HorizontalLayout {
-                        spacing: 12px;
-                        Button {
-                            width: 112px;
+                        spacing: 4px;
+                        IconButton {
+                            icon: "M 2 2 L 4 2 L 4 14 L 2 14 Z M 14 2 L 14 14 L 5 8 Z";
+                            enabled: root.has-previous;
+                            tip: Tr.tr("Previous track");
+                            key: "P";
+                            tip-align: -1;
+                            clicked => { root.previous(); }
+                        }
+                        IconButton {
                             primary: true;
+                            icon: root.playing ? "M 3 2 L 7 2 L 7 14 L 3 14 Z M 9 2 L 13 2 L 13 14 L 9 14 Z" : "M 4 1.5 L 14 8 L 4 14.5 Z";
                             enabled: root.has-track;
-                            text: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                            tip: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                            key: "Space";
                             clicked => { root.toggle-pause(); }
                         }
-                        Button {
+                        IconButton {
+                            icon: "M 12 2 L 14 2 L 14 14 L 12 14 Z M 2 2 L 2 14 L 11 8 Z";
                             enabled: root.has-track;
-                            text: Tr.tr("Next");
+                            tip: Tr.tr("Next track");
+                            key: "N";
                             clicked => { root.next(); }
                         }
-                        Label {
+                        Rectangle { width: 8px; }
+                        IconButton {
+                            // A circle struck through.
+                            outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z M 3.4 3.4 L 12.6 12.6";
+                            enabled: root.has-track;
+                            tip: Tr.tr("Never play this track again");
+                            key: "X";
+                            clicked => { root.dislike(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        VolumeControl {
+                            min-width: 112px;
+                            max-width: 172px;
                             horizontal-stretch: 1;
-                            text: Tr.arg("Volume %1%", root.volume);
-                            horizontal-alignment: right;
-                            opacity: 0.6;
-                            overflow: elide;
+                            volume: root.volume;
+                            set-volume(volume) => { root.set-volume(volume); }
+                            toggle-mute => { root.toggle-mute(); }
                         }
                     }
                 }
@@ -829,6 +1065,10 @@ export component MainWindow inherits Window {
                     Row {
                         Label { text: "↑ ↓"; color: Theme.accent; font-weight: 600; }
                         Label { text: Tr.tr("Volume"); }
+                    }
+                    Row {
+                        Label { text: "M"; color: Theme.accent; font-weight: 600; }
+                        Label { text: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute"); }
                     }
                     Row {
                         Label { text: "L"; color: Theme.accent; font-weight: 600; }

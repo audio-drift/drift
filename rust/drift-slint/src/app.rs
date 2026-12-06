@@ -264,6 +264,7 @@ impl App {
         window.on_seek(send_with(|s| Command::Seek(i64::from(s))));
         window.on_seek_to(send_with(|s| Command::SeekTo(i64::from(s))));
         window.on_change_volume(send_with(|v| Command::ChangeVolume(i64::from(v))));
+        window.on_set_volume(send_with(|v| Command::SetVolume(i64::from(v))));
 
         let engine = self.sender();
         window.on_submit(move |text| engine.send(Command::Submit(text.into())));
@@ -396,6 +397,7 @@ pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_track_title(view.current.title.as_str().into());
         window.set_artist(view.current.artist.as_str().into());
         window.set_from_playlist(view.current.from_playlist);
+        window.set_has_previous(view.has_previous);
     }
     if changed(changed::CURRENT | changed::PLAYING) {
         window.set_playing(view.playing);
