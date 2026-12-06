@@ -1,7 +1,7 @@
 [package]
 name = "drift-slint"
 # Drift's version: the updater compares releases with it. Keep it with pkgver and the tag.
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.95"
 # Slint itself is GPL-3.0, royalty-free (with attribution) or commercial: see the README.
