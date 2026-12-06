@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -331,9 +331,107 @@ pub fn site_error(stderr: &[u8]) -> String {
     }
 }
 
+/// True if yt-dlp's error is one it gives once YouTube has changed and it hasn't caught up,
+/// which a newer yt-dlp fixes: rather than a video's own trouble (private, gone, region-locked,
+/// a bot check), it can't get at any of the formats, or asks to be updated itself
+/// ("Confirm you are on the latest version using yt-dlp -U").
+pub fn ytdlp_outdated(stderr: &[u8]) -> bool {
+    const SIGNS: &[&str] = &[
+        "the page needs to be reloaded",
+        "latest version using yt-dlp -u",
+        "signature extraction failed",
+        "nsig extraction failed",
+        "challenge solving failed",
+        "requested format is not available",
+        "only images are available",
+    ];
+    let text = String::from_utf8_lossy(stderr).to_lowercase();
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("error:"))
+        .any(|line| SIGNS.iter().any(|s| line.contains(s)))
+}
+
+/// The command that updates the yt-dlp Drift runs, for the window to show.
+pub fn ytdlp_update_command() -> String {
+    let found = find("yt-dlp");
+    let path = if found.is_absolute() { Some(found) } else { on_path(&found) };
+    let Some(path) = path else { return update_command(Path::new("yt-dlp"), false, false) };
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| path.parent() == Some(dir)));
+    update_command(&path, beside.unwrap_or(false), Path::new("/usr/bin/pacman").exists())
+}
+
+/// How yt-dlp at `path` is updated: by Homebrew or pacman if it came from them, as either
+/// refuses `yt-dlp -U`, and by itself otherwise; the copy beside Drift (Windows' and the
+/// portable zip's) by its full path, as it isn't on `PATH`; Windows' installs it per user,
+/// where it can update itself.
+pub fn update_command(path: &Path, beside_drift: bool, pacman: bool) -> String {
+    if cfg!(target_os = "macos") && HOMEBREW.iter().any(|dir| path.starts_with(dir)) {
+        return "brew upgrade yt-dlp".into();
+    }
+    if !cfg!(windows) && pacman && path.starts_with("/usr") && !path.starts_with("/usr/local") {
+        return "sudo pacman -Syu yt-dlp".into();
+    }
+    if beside_drift {
+        // PowerShell, Windows' own terminal, runs a quoted path only after "&".
+        let call = if cfg!(windows) { "& " } else { "" };
+        return format!("{call}\"{}\" -U", path.display());
+    }
+    "yt-dlp -U".into()
+}
+
+/// Where `file` is on `PATH`, as the system would run it.
+fn on_path(file: &Path) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(file)).find(|path| path.is_file())
+}
+
 /// The last line yt-dlp printed, without its "ERROR:", as the C++ app shows it.
 pub fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let line = text.trim().lines().last().unwrap_or_default().trim();
     line.strip_prefix("ERROR:").unwrap_or(line).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_a_newer_yt_dlp_fixes() {
+        assert!(ytdlp_outdated(b"ERROR: [youtube] a: The page needs to be reloaded.\n"));
+        assert!(ytdlp_outdated(b"ERROR: [youtube] a: Requested format is not available. Use --list-formats\n"));
+        assert!(ytdlp_outdated(
+            b"ERROR: [youtube] a: Something broke; please report this issue on https://github.com/yt-dlp/yt-dlp/issues?q= , \
+              filling out the appropriate issue template. Confirm you are on the latest version using yt-dlp -U\n"
+        ));
+        assert!(!ytdlp_outdated(b"ERROR: [youtube] a: Video unavailable\n"));
+        assert!(!ytdlp_outdated(b"ERROR: [youtube] a: Sign in to confirm you're not a bot.\n"));
+        assert!(!ytdlp_outdated(b"ERROR: Failed to decrypt with DPAPI\n"));
+        // Only its errors count, not a line of the video's description it echoed.
+        assert!(!ytdlp_outdated(b"the page needs to be reloaded\n"));
+    }
+
+    #[test]
+    fn site_errors_lose_the_extractor_and_the_id() {
+        assert_eq!(
+            site_error(b"ERROR: [youtube] 4TMd-FESjDA: The page needs to be reloaded.\n"),
+            "The page needs to be reloaded."
+        );
+        assert_eq!(site_error(b"WARNING: x\nERROR: Failed to decrypt with DPAPI\n"), "Failed to decrypt with DPAPI");
+        assert_eq!(site_error(b"something\n"), "something");
+    }
+
+    #[test]
+    fn yt_dlp_is_updated_as_it_was_installed() {
+        assert_eq!(update_command(Path::new("yt-dlp"), false, false), "yt-dlp -U");
+        if cfg!(target_os = "linux") {
+            assert_eq!(update_command(Path::new("/usr/bin/yt-dlp"), false, true), "sudo pacman -Syu yt-dlp");
+            assert_eq!(update_command(Path::new("/usr/bin/yt-dlp"), false, false), "yt-dlp -U");
+            assert_eq!(update_command(Path::new("/home/u/.local/bin/yt-dlp"), false, true), "yt-dlp -U");
+            assert_eq!(update_command(Path::new("/opt/drift/yt-dlp"), true, true), "\"/opt/drift/yt-dlp\" -U");
+        }
+        if cfg!(windows) {
+            let path = Path::new(r"C:\Users\u\AppData\Local\Programs\Drift\yt-dlp.exe");
+            assert_eq!(update_command(path, true, false), format!("& \"{}\" -U", path.display()));
+        }
+    }
 }
