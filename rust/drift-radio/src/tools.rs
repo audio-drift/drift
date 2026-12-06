@@ -316,6 +316,21 @@ pub fn last_lines(output: &[u8], count: usize) -> String {
     lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
+/// What yt-dlp's last error says, without "ERROR:" and the "[youtube] <id>:" it names
+/// the video with: "The page needs to be reloaded." The last line if it printed no error.
+pub fn site_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let Some(error) = text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim).next_back()
+    else {
+        return last_line(stderr);
+    };
+    let Some((_, rest)) = error.strip_prefix('[').and_then(|e| e.split_once("] ")) else { return error.to_owned() };
+    match rest.split_once(": ") {
+        Some((id, message)) if !id.contains(' ') && !message.is_empty() => message.to_owned(),
+        _ => rest.to_owned(),
+    }
+}
+
 /// The last line yt-dlp printed, without its "ERROR:", as the C++ app shows it.
 pub fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);

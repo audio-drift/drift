@@ -590,11 +590,63 @@ fn site_errors_are_not_blamed_on_cookies() {
     let settings = settings();
     settings.lock().set("cookies", "firefox");
     let mut backend = fresh(&settings);
-    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B"), track("b", "B", "B")]);
     let stderr = b"ERROR: [youtube] a: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
-    assert_eq!(backend.io().resolves, ["a"]);
+    // Tried without the sign-in, which fails as well: the sign-in isn't the trouble, and stays.
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
     assert_eq!(backend.io().cookies, "firefox");
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+}
+
+#[test]
+fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &[track("a", "A", "B"), track("b", "B", "B")]);
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] a: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    // Without it the track plays, so the sign-in is what failed: off until the next launch.
+    backend.resolved(Some("https://stream/a"));
+    assert_eq!(backend.io().loads, ["https://stream/a"]);
+    assert_eq!(backend.io().cookies, "");
+    assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "ytdl-raw-options", ""])));
+    assert!(backend.error().contains("Firefox") && backend.error().ends_with(": The page needs to be reloaded."));
+    assert_eq!(settings.lock().string("cookies"), "firefox");
+    // The next track goes without it from the start, and a failure there is no reason to try twice.
+    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a", "b", "s"]);
+}
+
+#[test]
+fn a_skip_during_the_try_without_the_sign_in_signs_in_again() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().resolves, ["m0", "m0"]);
+    assert_eq!(backend.io().cookies, "");
+    backend.command(Command::Next);
+    assert_eq!(backend.io().resolves, ["m0", "m0", "m1"]);
+    assert_eq!(backend.io().cookies, "firefox");
+    // The killed run ends with nothing, which says nothing about the sign-in.
+    backend.resolved_run(1, None);
+    assert_eq!(backend.io().cookies, "firefox");
+    assert!(backend.error().is_empty());
 }
 
 #[test]

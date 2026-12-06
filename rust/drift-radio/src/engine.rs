@@ -348,6 +348,9 @@ pub struct Backend<I: Io> {
     cookies: String,
     /// Its cookies couldn't be read this run, so yt-dlp goes without them.
     cookies_broken: bool,
+    /// A track yt-dlp failed on signed in, being resolved again without the sign-in:
+    /// that run's token and what the signed-in one said.
+    signed_out_retry: Option<(u64, String)>,
     quality: String,
     position: i64,
     duration: i64,
@@ -424,6 +427,7 @@ impl<I: Io> Backend<I> {
             normalize,
             cookies,
             cookies_broken: false,
+            signed_out_retry: None,
             quality: String::new(),
             position: 0,
             duration: 0,
@@ -1297,6 +1301,7 @@ impl<I: Io> Backend<I> {
     fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome) {
         // A run killed for a skip fails too; only the one still wanted is worth noting.
         let pending = self.resolving.as_ref().is_some_and(|(resolving, _)| *resolving == token);
+        let retry = self.signed_out_retry.take_if(|(retry, _)| *retry == token);
         let (url, quality) = match outcome {
             Outcome::FailedToStart => {
                 crate::log::note("yt-dlp", "couldn't start it");
@@ -1311,6 +1316,10 @@ impl<I: Io> Backend<I> {
                         self.resolve_next();
                         return;
                     }
+                    if retry.is_none() && self.signed_in() {
+                        self.retry_signed_out(id, tools::site_error(&stderr));
+                        return;
+                    }
                 }
                 // `-O "%(acodec)s %(abr)d" -O urls`: the format, then the link.
                 let text = String::from_utf8_lossy(&stdout);
@@ -1323,6 +1332,9 @@ impl<I: Io> Backend<I> {
                 }
             }
         };
+        if let Some((_, cause)) = retry {
+            self.signed_out_retry_ended(id, !url.is_empty(), pending, &cause);
+        }
         if pending {
             self.resolving = None;
             self.stream_resolved(id, url, quality);
@@ -1350,6 +1362,47 @@ impl<I: Io> Backend<I> {
             .map(|kbps| arg(&self.tr("%1 kbps"), &[&kbps.to_string()]))
             .unwrap_or_default();
         [codec, rate.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ")
+    }
+
+    /// yt-dlp's runs go through a browser's sign-in.
+    fn signed_in(&self) -> bool {
+        !self.cookies.is_empty() && !self.cookies_broken
+    }
+
+    /// Resolves `id` again without the sign-in, after yt-dlp failed on it signed in: YouTube
+    /// and yt-dlp break for signed-in accounts on their own at times ("The page needs to be
+    /// reloaded", a client only they use), and a sign-in should never leave the radio silent.
+    fn retry_signed_out(&mut self, id: &str, cause: String) {
+        crate::log::note("yt-dlp", &format!("{id}: trying again without the sign-in"));
+        self.io.set_cookies("");
+        let token = self.token();
+        self.io.resolve(token, id);
+        self.resolving = Some((token, id.to_owned()));
+        self.signed_out_retry = Some((token, cause));
+    }
+
+    /// The run [`retry_signed_out`](Self::retry_signed_out) started has ended. If it found the
+    /// link the sign-in is what failed, and it is left off until the next launch, as cookies
+    /// that can't be read are; if not, the track itself is the trouble, and the sign-in stays.
+    /// A run ended for a skip (`pending` false) that found nothing says nothing either way.
+    fn signed_out_retry_ended(&mut self, id: &str, found: bool, pending: bool, cause: &str) {
+        if !found {
+            if pending {
+                crate::log::note("yt-dlp", &format!("{id} failed without the sign-in too"));
+            }
+            self.io.set_cookies(&self.cookies);
+            return;
+        }
+        crate::log::note(
+            "yt-dlp",
+            &format!("{id} resolved without the sign-in, which stays off until the next launch"),
+        );
+        self.cookies_broken = true;
+        self.apply_cookies();
+        let browser = tools::browser_name(&self.cookies).to_owned();
+        let error =
+            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, cause]);
+        self.set_error(&error, false);
     }
 
     /// True if yt-dlp failed reading the browser's cookies: says so, and goes on without them.
@@ -1389,6 +1442,7 @@ impl<I: Io> Backend<I> {
         };
         self.cookies = next;
         self.cookies_broken = false;
+        self.signed_out_retry = None;
         self.settings.lock().set("cookies", self.cookies.as_str());
         self.apply_cookies();
         self.set_error("", false);
@@ -1452,6 +1506,10 @@ impl<I: Io> Backend<I> {
                 None => return,
             }
         };
+        if self.signed_out_retry.take().is_some() {
+            // The run without the sign-in was ended for a skip; the next one signs in again.
+            self.io.set_cookies(&self.cookies);
+        }
         let token = self.token();
         self.io.resolve(token, &id);
         self.resolving = Some((token, id));
