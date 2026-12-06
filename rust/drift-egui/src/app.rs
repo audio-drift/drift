@@ -11,7 +11,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, ViewportCommand, vec2,
 };
 
-use crate::engine::{Command, Handle, Snapshot};
+use drift_radio::{Command, Handle, Snapshot};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x10);
 const CARD: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x20);
@@ -24,7 +24,7 @@ const RADIUS: u8 = 8;
 #[derive(Default)]
 pub struct Options {
     /// Made-up tracks, no network, no mpv; the cover from this JPEG if given.
-    pub demo: Option<Option<Arc<ColorImage>>>,
+    pub demo: Option<Option<Arc<drift_radio::Cover>>>,
     /// Hide the window this long after it opens, to measure it hidden.
     pub hide_after: Option<Duration>,
     /// Skip the system fonts that fill in CJK and other scripts.
@@ -79,7 +79,8 @@ impl DriftApp {
                 widget.corner_radius = CornerRadius::same(RADIUS);
             }
         });
-        let engine = Handle::start(ctx.clone(), options.demo);
+        let repaint = ctx.clone();
+        let engine = Handle::start(Arc::new(move |_| repaint.request_repaint()), options.demo);
         if let Some(url) = options.play {
             engine.send(Command::PlayUrl(url));
         }
@@ -201,7 +202,9 @@ impl DriftApp {
     fn cover_texture(&mut self, ctx: &egui::Context, view: &Snapshot) -> Option<TextureHandle> {
         let (id, image) = view.cover.as_ref()?;
         if self.cover.as_ref().is_none_or(|(loaded, _)| loaded != id) {
-            let texture = ctx.load_texture(format!("cover-{id}"), ColorImage::clone(image), TextureOptions::LINEAR);
+            let side = image.side as usize;
+            let pixels = ColorImage::from_rgba_unmultiplied([side, side], &image.rgba);
+            let texture = ctx.load_texture(format!("cover-{id}"), pixels, TextureOptions::LINEAR);
             self.cover = Some((id.clone(), texture));
         }
         self.cover.as_ref().map(|(_, texture)| texture.clone())

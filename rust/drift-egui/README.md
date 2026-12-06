@@ -27,8 +27,11 @@ is the little of eframe a single window needs, on winit and egui-winit, with
 softbuffer putting the pixels on screen (GDI on Windows, shared memory on X11
 and Wayland). Nothing is drawn while the window is hidden.
 
-The Windows build (the `egui-prototype` job of the Release workflow, run by hand) comes with mpv.exe,
-yt-dlp.exe and `measure.ps1`, which compares it with a running Drift.
+The radio itself (the engine, mpv, YouTube Music, yt-dlp) is `../drift-radio`,
+shared with the Slint prototype (`../drift-slint`). The Windows build (the
+`ui-prototypes` job of the Release workflow, run by hand) comes with both,
+mpv.exe, yt-dlp.exe and `../measure.ps1`, which compares them with a running
+Drift.
 
 ## Measured on Linux
 

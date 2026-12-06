@@ -1,0 +1,27 @@
+[package]
+name = "drift-slint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+# Slint itself is GPL-3.0, royalty-free (with attribution) or commercial: see the README.
+license = "MIT"
+description = "A prototype of Drift's window in Slint, drawn on the CPU, to see what it costs in memory."
+publish = false
+
+[dependencies]
+drift-core = { path = "../drift-core" }
+drift-radio = { path = "../drift-radio" }
+# winit for the window, Slint's own software renderer for the pixels (softbuffer puts them on
+# screen): no OpenGL, no femtovg, no Skia, no accessibility bridge.
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+
+# Load fontconfig at run time, as egui's font provider does: the two share one fontconfig binding,
+# and drift-egui's dlopen feature would otherwise break Slint's fontique in a workspace build.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+
+[build-dependencies]
+slint-build = "1.19"

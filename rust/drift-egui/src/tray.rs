@@ -5,7 +5,7 @@ use eframe::egui::{Context, ViewportCommand};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::engine::{Command, CommandSender};
+use drift_radio::{Command, CommandSender};
 
 /// Keeps the icon in the tray while it lives.
 pub struct Tray {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["drift-core", "drift-ffi", "drift-egui"]
+members = ["drift-core", "drift-ffi", "drift-radio", "drift-egui", "drift-slint"]
 resolver = "3"
 
 # drift-ffi is linked into drift.exe as a static library; the CLI's benchmarks use the same profile.

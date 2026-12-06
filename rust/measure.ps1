@@ -1,14 +1,14 @@
-# Compares the memory and CPU of Drift (drift.exe) and the egui prototype
-# (drift-egui.exe). Start both, put them in the same state (the same song
-# playing, or both hidden in the tray), then run:
+# Compares the memory and CPU of Drift (drift.exe) and the Rust window
+# prototypes (drift-egui.exe, drift-slint.exe). Start them, put them in the
+# same state (the same song playing, or all hidden in the tray), then run:
 #
 #   powershell -ExecutionPolicy Bypass -File measure.ps1 [-Seconds 30]
 #
 # Working set is what Task Manager's details tab shows as "Working set";
-# private is memory only that process holds (commit). mpv is separate in both.
+# private is memory only that process holds (commit). mpv is separate in all of them.
 param([int]$Seconds = 30)
 
-$names = 'drift', 'drift-egui', 'mpv'
+$names = 'drift', 'drift-egui', 'drift-slint', 'mpv'
 $first = @{}
 $stats = @{}
 for ($i = 0; $i -le $Seconds; $i++) {

@@ -1,0 +1,398 @@
+// Drift's window, laid out as src/Main.qml and drift-egui: the search field,
+// the track playing with its cover, the progress bar and buttons, then either
+// the search results or what's up next. Same single-key shortcuts. The Rust
+// side only sets the properties below from the engine's snapshot and answers
+// the callbacks.
+
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct Row {
+    title: string,
+    artist: string,
+    length: string,
+}
+
+global Theme {
+    out property <color> background: #0e0e10;
+    out property <color> card: #1c1c20;
+    out property <color> control: #2a2a30;
+    out property <color> control-hover: #36363e;
+    out property <color> text: #e8e8ea;
+    out property <color> weak: #8c8c94;
+    out property <color> error: #ff6b6b;
+    // Omarchy's accent would come from ~/.local/state/omarchy/current, as theme.cpp reads it.
+    out property <color> accent: #7aa2f7;
+    out property <length> radius: 8px;
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    min-width: 64px;
+    preferred-width: label.preferred-width + 28px;
+    height: 32px;
+    border-radius: Theme.radius;
+    background: !root.primary ? (touch.has-hover && root.enabled ? Theme.control-hover : Theme.control)
+        : root.enabled ? (touch.pressed ? Theme.accent.darker(0.15) : Theme.accent) : Theme.accent.with-alpha(0.45);
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? black : root.enabled ? Theme.text : Theme.weak;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The track's progress: drags show where it will go, the release seeks there.
+component SeekBar inherits Rectangle {
+    in property <float> value;
+    in property <float> maximum;
+    in property <bool> enabled;
+    out property <float> shown: touch.pressed ? root.dragged : root.value;
+    callback seek(float);
+
+    // Set from the pointer's moves, so the clock beside the bar doesn't depend on the bar's width.
+    property <float> dragged;
+
+    property <float> fraction: root.maximum > 0 ? clamp(root.shown / root.maximum, 0, 1) : 0;
+    height: 20px;
+
+    Rectangle {
+        y: (root.height - self.height) / 2;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.control;
+    }
+
+    Rectangle {
+        x: 0;
+        y: (root.height - self.height) / 2;
+        width: root.width * root.fraction;
+        height: 6px;
+        border-radius: 3px;
+        background: root.enabled ? Theme.accent : Theme.control;
+    }
+
+    if root.enabled: Rectangle {
+        x: root.width * root.fraction - self.width / 2;
+        y: (root.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Theme.text;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        moved => {
+            root.dragged = clamp(self.mouse-x / root.width, 0, 1) * root.maximum;
+        }
+        pointer-event(event) => {
+            if event.button != PointerEventButton.left {
+                return;
+            }
+            root.dragged = clamp(self.mouse-x / root.width, 0, 1) * root.maximum;
+            if event.kind == PointerEventKind.up {
+                root.seek(root.dragged);
+            }
+        }
+    }
+}
+
+component Weak inherits Text {
+    color: Theme.weak;
+    overflow: elide;
+}
+
+export component MainWindow inherits Window {
+    // The engine's snapshot.
+    in property <string> track-title;
+    in property <string> artist;
+    in property <string> origin;
+    in property <string> status;
+    in property <string> error;
+    in property <bool> has-track;
+    in property <bool> playing;
+    in property <float> position;
+    in property <float> duration;
+    in property <float> volume: 100;
+    in property <image> cover;
+    in property <bool> has-cover;
+    // Search results rather than what's up next.
+    in property <bool> picking;
+    in property <[Row]> rows;
+
+    callback submit(string);
+    callback play-result(int);
+    callback clear-results;
+    callback toggle-pause;
+    callback next;
+    callback previous;
+    callback dislike;
+    callback seek(float);
+    callback seek-to(float);
+    callback change-volume(float);
+    callback quit;
+    pure callback is-link(string) -> bool;
+
+    property <bool> help;
+
+    pure function clock(seconds: float) -> string {
+        let whole = floor(max(seconds, 0));
+        let s = mod(whole, 60);
+        floor(whole / 60) + ":" + (s < 10 ? "0" : "") + s
+    }
+
+    title: "Drift";
+    preferred-width: 720px;
+    preferred-height: 560px;
+    min-width: 520px;
+    min-height: 500px;
+    background: Theme.background;
+    default-font-size: 15px;
+    forward-focus: shortcuts;
+
+    shortcuts := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && (event.text == "l" || event.text == "L") {
+                field.focus();
+                field.select-all();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if root.help {
+                    root.help = false;
+                } else if root.picking {
+                    root.clear-results();
+                }
+                shortcuts.focus();
+                return accept;
+            }
+            if field.has-focus || event.modifiers.control || event.modifiers.alt {
+                return reject;
+            }
+            if event.text == " " { root.toggle-pause(); return accept; }
+            if event.text == "n" { root.next(); return accept; }
+            if event.text == "p" { root.previous(); return accept; }
+            if event.text == "x" { root.dislike(); return accept; }
+            if event.text == Key.LeftArrow { root.seek(-10); return accept; }
+            if event.text == Key.RightArrow { root.seek(10); return accept; }
+            if event.text == Key.UpArrow { root.change-volume(5); return accept; }
+            if event.text == Key.DownArrow { root.change-volume(-5); return accept; }
+            if event.text == "?" { root.help = !root.help; return accept; }
+            if event.text == "q" { root.quit(); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                field := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Playlist link or song search";
+                    accepted(text) => {
+                        if text != "" {
+                            root.submit(text);
+                        }
+                        shortcuts.focus();
+                    }
+                }
+                Button {
+                    width: 120px;
+                    primary: true;
+                    enabled: field.text != "";
+                    text: root.is-link(field.text) ? "Start radio" : "Search";
+                    clicked => {
+                        root.submit(field.text);
+                        shortcuts.focus();
+                    }
+                }
+            }
+
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.error;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 20px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                Rectangle {
+                    width: 132px;
+                    height: 132px;
+                    border-radius: Theme.radius;
+                    background: Theme.card;
+                    clip: true;
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+                    TouchArea {
+                        clicked => { root.toggle-pause(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    if root.has-track: Text {
+                        text: root.origin;
+                        color: Theme.accent;
+                        font-size: 13px;
+                    }
+                    Text {
+                        text: root.has-track || root.track-title != "" ? root.track-title : "Paste a playlist link or search for a song";
+                        color: Theme.text;
+                        font-size: 22px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if root.artist != "": Weak { text: root.artist; }
+                    if root.status != "": Weak {
+                        text: root.status;
+                        font-size: 13px;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                Weak {
+                    width: 44px;
+                    text: root.clock(seek-bar.shown);
+                    vertical-alignment: center;
+                }
+                seek-bar := SeekBar {
+                    horizontal-stretch: 1;
+                    value: root.position;
+                    maximum: max(root.duration, 1);
+                    enabled: root.duration > 0;
+                    seek(seconds) => { root.seek-to(seconds); }
+                }
+                Weak {
+                    width: 44px;
+                    text: root.clock(root.duration);
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                Button {
+                    width: 120px;
+                    primary: true;
+                    text: root.playing ? "Pause" : "Play";
+                    clicked => { root.toggle-pause(); }
+                }
+                Button {
+                    enabled: root.has-track;
+                    text: "Next";
+                    clicked => { root.next(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Weak {
+                    text: "Volume " + round(root.volume) + "%";
+                    vertical-alignment: center;
+                }
+                Weak {
+                    text: "? for shortcuts";
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+
+            Weak {
+                text: root.picking ? "Pick a song to play endless radio like it" : "Up next";
+                font-size: 13px;
+            }
+
+            if root.help: GridLayout {
+                spacing-horizontal: 24px;
+                spacing-vertical: 6px;
+                Row {
+                    Text { text: "Space"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Pause or play"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "N / P"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Next / previous"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "X"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Never play this song again"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "← →"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Back or ahead 10 s"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "↑ ↓"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Volume"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "Ctrl+L"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Search"; color: Theme.text; horizontal-stretch: 1; }
+                }
+                Row {
+                    Text { text: "Q"; color: Theme.accent; horizontal-stretch: 0; }
+                    Text { text: "Quit"; color: Theme.text; horizontal-stretch: 1; }
+                }
+            }
+            if root.help: Rectangle { vertical-stretch: 1; }
+
+            if !root.help: ListView {
+                vertical-stretch: 1;
+                for row[index] in root.rows: Rectangle {
+                    height: 40px;
+                    border-radius: 4px;
+                    background: root.picking && touch.has-hover ? #ffffff10 : transparent;
+                    touch := TouchArea {
+                        enabled: root.picking;
+                        mouse-cursor: root.picking ? pointer : default;
+                        clicked => { root.play-result(index); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text {
+                            text: row.title;
+                            color: Theme.text;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                            max-width: self.preferred-width;
+                        }
+                        Weak {
+                            text: row.artist;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Weak {
+                            text: row.length;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

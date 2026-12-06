@@ -9,12 +9,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod engine;
-mod mpv;
-mod net;
 mod raster;
 mod soft;
-mod tools;
 #[cfg(windows)]
 mod tray;
 
@@ -30,7 +26,7 @@ fn options() -> Result<app::Options, String> {
                 let image = match cover {
                     Some(path) => {
                         let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-                        Some(net::decode_cover(&bytes).ok_or_else(|| format!("{path}: not a JPEG"))?)
+                        Some(drift_radio::net::decode_cover(&bytes).ok_or_else(|| format!("{path}: not a JPEG"))?)
                     }
                     None => None,
                 };

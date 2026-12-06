@@ -13,10 +13,21 @@ use std::thread;
 use std::time::Duration;
 
 use drift_core::{Mode, RadioQueue, SplitMix64, Track, is_link};
-use eframe::egui::{ColorImage, Context};
 
 use crate::mpv::{self, Mpv};
 use crate::{net, tools};
+
+/// Asks the window to redraw with this new state; called from the engine's thread.
+pub type Repaint = Arc<dyn Fn(&Arc<Snapshot>) + Send + Sync>;
+
+/// A cover, square, as RGBA bytes (not premultiplied), row by row.
+#[derive(Debug)]
+pub struct Cover {
+    /// Its width and height in pixels.
+    pub side: u32,
+    /// `side * side * 4` bytes.
+    pub rgba: Vec<u8>,
+}
 
 /// Refill the queue below this many tracks (`kLowWater`).
 const LOW_WATER: usize = 5;
@@ -74,7 +85,7 @@ pub struct Snapshot {
     /// The last thing that went wrong, empty if nothing.
     pub error: String,
     /// The current track's cover and its id.
-    pub cover: Option<(String, Arc<ColorImage>)>,
+    pub cover: Option<(String, Arc<Cover>)>,
     /// A playlist's radio rather than one song's.
     pub from_playlist: bool,
 }
@@ -86,7 +97,7 @@ enum Message {
     Mix(u64, Track, Result<Vec<Track>, String>),
     Retry(u64),
     Resolved(String, Result<String, String>),
-    Cover(String, Option<Arc<ColorImage>>),
+    Cover(String, Option<Arc<Cover>>),
     Mpv(mpv::Event),
     Tick,
     Quit(Sender<()>),
@@ -101,13 +112,13 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Starts the engine; it repaints `ctx` after each change. `demo` fills
+    /// Starts the engine; it calls `repaint` after each change, unless hidden. `demo` fills
     /// it with made-up tracks and plays nothing, for measuring the window alone.
-    pub fn start(ctx: Context, demo: Option<Option<Arc<ColorImage>>>) -> Self {
+    pub fn start(repaint: Repaint, demo: Option<Option<Arc<Cover>>>) -> Self {
         let (send, receive) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot { volume: 100.0, ..Snapshot::default() })));
         let hidden = Arc::new(AtomicBool::new(false));
-        let mut engine = Engine::new(ctx, send.clone(), Arc::clone(&snapshot), Arc::clone(&hidden));
+        let mut engine = Engine::new(repaint, send.clone(), Arc::clone(&snapshot), Arc::clone(&hidden));
         if let Some(cover) = demo {
             engine.demo(cover);
         }
@@ -124,14 +135,13 @@ impl Handle {
     }
 
     /// A sender for other threads (the tray).
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn sender(&self) -> CommandSender {
-        CommandSender(self.send.clone(), Arc::clone(&self.hidden))
+        CommandSender(self.send.clone(), Arc::clone(&self.hidden), Arc::clone(&self.snapshot))
     }
 
-    /// While the window is hidden the engine stops asking it to repaint.
-    /// eframe skips painting a hidden window on Windows and macOS, but on X11
-    /// it can't tell, and would paint each second for nobody.
+    /// While the window is hidden the engine stops asking it to repaint: a
+    /// toolkit can't always tell (eframe on X11), and would paint each second
+    /// for nobody.
     pub fn set_hidden(&self, hidden: bool) {
         self.hidden.store(hidden, Ordering::Relaxed);
     }
@@ -157,11 +167,9 @@ impl Drop for Handle {
 }
 
 /// Sends commands from any thread.
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone)]
-pub struct CommandSender(Sender<Message>, Arc<AtomicBool>);
+pub struct CommandSender(Sender<Message>, Arc<AtomicBool>, Arc<Mutex<Arc<Snapshot>>>);
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl CommandSender {
     /// Asks the engine for something.
     pub fn send(&self, command: Command) {
@@ -171,6 +179,11 @@ impl CommandSender {
     /// As [`Handle::set_hidden`].
     pub fn set_hidden(&self, hidden: bool) {
         self.1.store(hidden, Ordering::Relaxed);
+    }
+
+    /// The latest state, as [`Handle::snapshot`].
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// Stops the engine and mpv, waiting until they are.
@@ -187,7 +200,7 @@ fn stop(send: &Sender<Message>) {
 }
 
 struct Engine {
-    ctx: Context,
+    repaint: Repaint,
     hidden: Arc<AtomicBool>,
     send: Sender<Message>,
     shared: Arc<Mutex<Arc<Snapshot>>>,
@@ -210,9 +223,14 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(ctx: Context, send: Sender<Message>, shared: Arc<Mutex<Arc<Snapshot>>>, hidden: Arc<AtomicBool>) -> Self {
+    fn new(
+        repaint: Repaint,
+        send: Sender<Message>,
+        shared: Arc<Mutex<Arc<Snapshot>>>,
+        hidden: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            ctx,
+            repaint,
             hidden,
             send,
             shared,
@@ -259,9 +277,10 @@ impl Engine {
 
     fn publish(&mut self) {
         self.view.upcoming = self.radio.queue().iter().take(50).cloned().collect();
-        *self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(self.view.clone());
+        let snapshot = Arc::new(self.view.clone());
+        *self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&snapshot);
         if !self.hidden.load(Ordering::Relaxed) {
-            self.ctx.request_repaint();
+            (self.repaint)(&snapshot);
         }
     }
 
@@ -564,7 +583,7 @@ impl Engine {
     }
 
     /// Made-up tracks in several scripts and a fake clock, with no mpv and no network.
-    fn demo(&mut self, cover: Option<Arc<ColorImage>>) {
+    fn demo(&mut self, cover: Option<Arc<Cover>>) {
         self.demo = true;
         let titles = [
             ("Waka Waka (This Time for Africa)", "Shakira"),

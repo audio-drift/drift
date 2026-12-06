@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use drift_core::{Track, simd};
-use eframe::egui::ColorImage;
+
+use crate::engine::Cover;
 use serde_json::{Value, json};
 
 fn agent() -> &'static ureq::Agent {
@@ -40,16 +41,16 @@ pub fn mix(seed: &Track) -> Result<Vec<Track>, String> {
 }
 
 /// A video's cover, cropped square as the window shows it.
-pub fn cover(id: &str) -> Option<Arc<ColorImage>> {
+pub fn cover(id: &str) -> Option<Arc<Cover>> {
     let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
     let bytes = agent().get(&url).call().ok()?.body_mut().read_to_vec().ok()?;
     decode_cover(&bytes)
 }
 
 /// Decodes a JPEG and crops its middle square.
-pub fn decode_cover(bytes: &[u8]) -> Option<Arc<ColorImage>> {
+pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
     let side = image.width().min(image.height());
     let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side).to_rgba8();
-    Some(Arc::new(ColorImage::from_rgba_unmultiplied([side as usize, side as usize], square.as_raw())))
+    Some(Arc::new(Cover { side, rgba: square.into_raw() }))
 }

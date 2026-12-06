@@ -120,7 +120,7 @@ impl Drop for Mpv {
 }
 
 fn socket_path() -> PathBuf {
-    let name = format!("drift-egui-mpv-{}", std::process::id());
+    let name = format!("drift-proto-mpv-{}", std::process::id());
     if cfg!(windows) {
         PathBuf::from(format!(r"\\.\pipe\{name}"))
     } else {
