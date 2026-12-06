@@ -66,7 +66,15 @@ pub enum Outcome {
 
 /// A yt-dlp running on a thread of its own, which can be killed.
 #[derive(Clone, Default)]
-pub struct Job(Arc<Mutex<Option<Child>>>);
+pub struct Job(Arc<Mutex<Option<Running>>>);
+
+struct Running {
+    child: Child,
+    /// On Windows yt-dlp.exe unpacks itself and runs as a second process, which killing
+    /// the first one leaves going, holding its output open; the job ends both.
+    #[cfg(windows)]
+    tree: Option<tree::Tree>,
+}
 
 impl Job {
     /// Runs yt-dlp with `args` and calls `done` with how it ended, on its thread.
@@ -82,13 +90,19 @@ impl Job {
             }
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
+        #[cfg(windows)]
+        let tree = tree::Tree::of(&child);
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running {
+            child,
+            #[cfg(windows)]
+            tree,
+        });
         thread::spawn(move || {
             let errors = thread::spawn(move || read_all(stderr));
             let stdout = read_all(stdout);
             let stderr = errors.join().unwrap_or_default();
-            let child = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let success = child.and_then(|mut c| c.wait().ok()).is_some_and(|s| s.success());
+            let running = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let success = running.and_then(|mut r| r.child.wait().ok()).is_some_and(|s| s.success());
             done(Outcome::Finished { success, stdout, stderr });
         });
         job
@@ -96,8 +110,74 @@ impl Job {
 
     /// Ends the run; `done` still comes, as a failure.
     pub fn kill(&self) {
-        if let Some(child) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            let _ = child.kill();
+        if let Some(running) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            #[cfg(windows)]
+            if let Some(tree) = &running.tree {
+                tree.kill();
+            }
+            let _ = running.child.kill();
+        }
+    }
+}
+
+/// A Windows job holding a process and every process it starts, so they end together.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod tree {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject,
+    };
+
+    pub struct Tree(HANDLE);
+
+    // SAFETY: a job handle can be used and closed from any thread.
+    unsafe impl Send for Tree {}
+
+    impl Tree {
+        /// Puts `child`, and what it starts from now on, in a job that ends with its handle.
+        pub fn of(child: &Child) -> Option<Self> {
+            // SAFETY: no security attributes and no name, as CreateJobObjectW allows.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            // Owned from here, so closed on every way out.
+            let tree = Self(job);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
+            // SAFETY: the job is open; the information is a local of the size given, read during the call only.
+            let set = unsafe {
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size)
+            };
+            // SAFETY: both handles are open: the job here, the process by the Child that owns it.
+            if set == 0 || unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0 {
+                return None;
+            }
+            Some(tree)
+        }
+
+        /// Ends every process in the job.
+        pub fn kill(&self) {
+            // SAFETY: the job is open until drop.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: the job was opened by CreateJobObjectW and is closed once; what is left in it ends.
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 }

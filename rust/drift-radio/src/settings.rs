@@ -137,9 +137,24 @@ impl Settings {
 
     /// Removes a key, or every key under `key/` too, as `QSettings::remove` does, and saves.
     pub fn remove(&mut self, key: &str) {
+        self.forget(key);
+        self.save();
+    }
+
+    /// Sets and removes several values, and saves once: a skip changes five, and each save writes the whole file.
+    pub fn update(&mut self, set: Vec<(&str, Value)>, remove: &[&str]) {
+        for (key, value) in set {
+            self.values.insert(key.to_owned(), value);
+        }
+        for key in remove {
+            self.forget(key);
+        }
+        self.save();
+    }
+
+    fn forget(&mut self, key: &str) {
         let prefix = format!("{key}/");
         self.values.retain(|k, _| k != key && !k.starts_with(&prefix));
-        self.save();
     }
 
     fn save(&self) {
@@ -409,6 +424,23 @@ mod tests {
         let mut again = again;
         again.remove("last");
         assert!(!Settings::at(&path).contains("last/track"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn updates_several_at_once() {
+        let dir = std::env::temp_dir().join(format!("drift-settings-update-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = Settings::at(&path);
+        settings.set("last/genre", vec!["Chill", "p", "", "", ""]);
+        settings.update(
+            vec![("last/track", Value::from(vec!["b", "Other", "Y"])), ("last/position", 0.into())],
+            &["last/genre"],
+        );
+        let again = Settings::at(&path);
+        assert_eq!(again.strings("last/track"), ["b", "Other", "Y"]);
+        assert_eq!(again.int("last/position", 9), 0);
+        assert!(!again.contains("last/genre"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

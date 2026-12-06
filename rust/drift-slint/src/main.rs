@@ -132,7 +132,17 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
         return Ok(());
     }
 
-    slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
+    let backend = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into());
+    // Drift's icon in the title bar and the taskbar, from drift.exe. It goes in with the window's
+    // attributes: at launch the winit window is only created once the event loop runs, after show().
+    #[cfg(windows)]
+    let backend = backend.with_winit_window_attributes_hook(|attributes| {
+        use slint::winit_030::winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+        use slint::winit_030::winit::window::Icon;
+        let icon = || Icon::from_resource(tray::ICON, None).ok();
+        attributes.with_window_icon(icon()).with_taskbar_icon(icon())
+    });
+    backend.select()?;
     // Matches the window to drift.desktop, so the compositor and the launcher pick up the installed icon.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id("drift")?;

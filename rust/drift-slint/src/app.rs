@@ -147,14 +147,6 @@ impl App {
         window.global::<Tr>().set_revision(self.revision.get());
         copy(&window, &view, true);
         let _ = window.show();
-        #[cfg(windows)]
-        {
-            use slint::winit_030::{WinitWindowAccessor, winit};
-            use winit::platform::windows::IconExtWindows;
-            window.window().with_winit_window(|w| {
-                w.set_window_icon(winit::window::Icon::from_resource(crate::tray::ICON, None).ok());
-            });
-        }
         window.invoke_focus_content();
         *self.window.borrow_mut() = Some(window);
     }

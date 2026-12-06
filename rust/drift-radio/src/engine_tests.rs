@@ -10,7 +10,9 @@ struct FakeIo {
     posts: Vec<(u64, Request)>,
     fetches: Vec<(u64, String)>,
     resolves: Vec<String>,
+    resolve_tokens: Vec<u64>,
     killed_resolves: usize,
+    covers: Vec<String>,
     loads: Vec<String>,
     commands: Vec<Value>,
     refills: Vec<Duration>,
@@ -24,8 +26,9 @@ impl Io for FakeIo {
         self.fetches.push((token, url.to_owned()));
     }
     fn kill_fetch(&mut self) {}
-    fn resolve(&mut self, id: &str) {
+    fn resolve(&mut self, token: u64, id: &str) {
         self.resolves.push(id.to_owned());
+        self.resolve_tokens.push(token);
     }
     fn kill_resolve(&mut self) {
         self.killed_resolves += 1;
@@ -39,7 +42,9 @@ impl Io for FakeIo {
     fn refill_after(&mut self, delay: Duration) {
         self.refills.push(delay);
     }
-    fn fetch_cover(&mut self, _: &str) {}
+    fn fetch_cover(&mut self, id: &str) {
+        self.covers.push(id.to_owned());
+    }
 }
 
 fn settings() -> settings::Shared {
@@ -69,9 +74,17 @@ impl Backend<FakeIo> {
         self.handle(Message::Reply(token, Err("Connection refused".into())));
     }
 
+    /// The last yt-dlp started ends, with this link or failing.
     fn resolved(&mut self, url: Option<&str>) {
+        self.resolved_run(self.io.resolves.len() - 1, url);
+    }
+
+    /// The yt-dlp started `index`th ends.
+    fn resolved_run(&mut self, index: usize, url: Option<&str>) {
+        let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
         let stdout = url.map(|u| format!("{u}\n").into_bytes()).unwrap_or_default();
-        self.handle(Message::Resolved(Outcome::Finished { success: url.is_some(), stdout, stderr: Vec::new() }));
+        let outcome = Outcome::Finished { success: url.is_some(), stdout, stderr: Vec::new() };
+        self.handle(Message::Resolved(token, id, outcome));
     }
 
     fn view(&self) -> Snapshot {
@@ -271,14 +284,17 @@ fn skipping_loads_only_resolved_streams() {
     backend.command(Command::Next);
     assert_eq!(backend.current().id, "t3");
     assert_eq!(backend.io().killed_resolves, 2);
-    backend.resolved(None); // the killed run for t1
-    assert_eq!(backend.io().resolves, ["t1", "t3"]);
+    // Each skip starts the track's own yt-dlp at once, without waiting for the killed one to go.
+    assert_eq!(backend.io().resolves, ["t1", "t2", "t3"]);
+    backend.resolved_run(0, None);
+    backend.resolved_run(1, None);
+    assert_eq!(backend.io().resolves.len(), 3);
     backend.resolved(Some("https://stream/t3"));
     assert_eq!(backend.io().loads, ["https://stream/t3"]);
     // The next tracks are resolved while it plays, so skipping to them needs no yt-dlp.
     backend.resolved(Some("https://stream/t4"));
     backend.resolved(Some("https://stream/t5"));
-    assert_eq!(backend.io().resolves[..4], ["t1", "t3", "t4", "t5"]);
+    assert_eq!(backend.io().resolves[..5], ["t1", "t2", "t3", "t4", "t5"]);
     backend.command(Command::Next);
     backend.command(Command::Next);
     assert_eq!(backend.io().loads, ["https://stream/t3", "https://stream/t4", "https://stream/t5"]);
@@ -461,4 +477,46 @@ fn snapshots_share_lists_that_did_not_change() {
     let second = backend.snapshot(&first, changes);
     assert!(Arc::ptr_eq(&first.genres, &second.genres));
     assert!(Arc::ptr_eq(&first.upcoming, &second.upcoming));
+}
+
+#[test]
+fn a_killed_resolve_that_found_its_link_still_serves_previous() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "m1");
+    assert_eq!(backend.io().resolves, ["m0", "m1"]);
+    // m0's yt-dlp had its link before the kill reached it.
+    backend.resolved_run(0, Some("https://stream/m0"));
+    assert!(backend.io().loads.is_empty());
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "m0");
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    assert_eq!(backend.io().resolves.iter().filter(|r| *r == "m0").count(), 1);
+}
+
+#[test]
+fn covers_of_the_next_tracks_are_ready_before_a_skip() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    assert_eq!(backend.io().covers, ["m0", "m1", "m2"]);
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.io().covers, ["m0", "m1", "m2", "m3"]);
+    let cover = |side| Some(Arc::new(Cover { side, rgba: vec![0; (side * side * 4) as usize] }));
+    backend.handle(Message::Cover("m0".into(), cover(1)));
+    backend.handle(Message::Cover("m1".into(), cover(2)));
+    backend.take_changes();
+    backend.command(Command::Next);
+    assert!(backend.take_changes() & changed::COVER != 0);
+    assert_eq!(backend.view().cover.map(|(id, c)| (id, c.side)), Some(("m1".to_owned(), 2)));
+    // Neither is fetched again, m0 is kept for P, and the new next track's cover is asked for.
+    assert_eq!(backend.io().covers, ["m0", "m1", "m2", "m3", "m4"]);
+    backend.command(Command::Previous);
+    assert_eq!(backend.view().cover.map(|(id, _)| id), Some("m0".to_owned()));
+    assert_eq!(backend.io().covers.len(), 5);
 }

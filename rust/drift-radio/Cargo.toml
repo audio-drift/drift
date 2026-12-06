@@ -27,4 +27,11 @@ libc = "0.2"
 # Settings the Qt app kept in the registry, read once on the first run.
 winreg = "0.55"
 # Discord's pipe is read with a time limit, by asking how many bytes wait in it.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes"] }
+# yt-dlp.exe runs as two processes; a job object ends them both.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

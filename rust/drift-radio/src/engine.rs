@@ -7,7 +7,7 @@
 //! Everything it does to the world (YouTube Music, yt-dlp, mpv, timers)
 //! goes through [`Io`], so tests drive it with a fake that only records.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -226,8 +226,8 @@ pub enum Message {
     Reply(u64, Result<Vec<u8>, String>),
     /// The playlist's yt-dlp run with this token ended.
     Fetched(u64, Outcome),
-    /// The stream resolve ended.
-    Resolved(Outcome),
+    /// The stream resolve with this token, for this video, ended.
+    Resolved(u64, String, Outcome),
     /// From mpv.
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup is over.
@@ -247,7 +247,7 @@ pub trait Io {
     /// Kills that run.
     fn kill_fetch(&mut self);
     /// Runs `yt-dlp -g` for a video; the end comes as [`Message::Resolved`].
-    fn resolve(&mut self, id: &str);
+    fn resolve(&mut self, token: u64, id: &str);
     /// Kills that run.
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
@@ -306,9 +306,8 @@ pub struct Backend<I: Io> {
     results: Vec<Track>,
     playlists: Vec<Playlist>,
 
-    resolving: bool,
-    resolving_id: String,
-    resolve_killed: bool,
+    /// The token and video of the yt-dlp resolving a stream.
+    resolving: Option<(u64, String)>,
     streams: HashMap<String, Stream>,
     awaiting_stream: bool,
 
@@ -333,6 +332,10 @@ pub struct Backend<I: Io> {
     volume: i64,
     resume_at: i64,
     cover: Option<(String, Arc<Cover>)>,
+    /// Covers of the tracks a skip or P reaches next, so they show at once.
+    covers: HashMap<String, Arc<Cover>>,
+    /// Covers being fetched.
+    cover_requests: HashSet<String>,
     demo: bool,
 
     changed: u32,
@@ -377,9 +380,7 @@ impl<I: Io> Backend<I> {
             genre_seeds: Vec::new(),
             results: Vec::new(),
             playlists: Vec::new(),
-            resolving: false,
-            resolving_id: String::new(),
-            resolve_killed: false,
+            resolving: None,
             streams: HashMap::new(),
             awaiting_stream: false,
             playlist_url,
@@ -403,6 +404,8 @@ impl<I: Io> Backend<I> {
             volume,
             resume_at: 0,
             cover: None,
+            covers: HashMap::new(),
+            cover_requests: HashSet::new(),
             demo: false,
             changed: 0,
         };
@@ -435,10 +438,14 @@ impl<I: Io> Backend<I> {
             Message::Command(command) => self.command(command),
             Message::Reply(token, result) => self.reply(token, result),
             Message::Fetched(token, outcome) => self.playlist_loaded(token, outcome),
-            Message::Resolved(outcome) => self.resolve_finished(outcome),
+            Message::Resolved(token, id, outcome) => self.resolve_finished(token, &id, outcome),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => self.refill(),
             Message::Cover(id, cover) => {
+                self.cover_requests.remove(&id);
+                if let Some(cover) = &cover {
+                    self.covers.insert(id.clone(), Arc::clone(cover));
+                }
                 if id == self.current.id {
                     self.cover = cover.map(|c| (id, c));
                     self.emit(changed::COVER);
@@ -1139,6 +1146,29 @@ impl<I: Io> Backend<I> {
             self.play_next();
         } else {
             self.resolve_next();
+            self.prefetch_covers();
+        }
+    }
+
+    fn fetch_cover(&mut self, id: &str) {
+        if !id.is_empty() && !self.cover_requests.contains(id) {
+            self.cover_requests.insert(id.to_owned());
+            self.io.fetch_cover(id);
+        }
+    }
+
+    /// Fetches the covers of the next tracks, and lets go of those no skip or P reaches now.
+    fn prefetch_covers(&mut self) {
+        if self.demo {
+            return;
+        }
+        let next: Vec<String> = self.radio.queue().iter().take(PREFETCH).map(|t| t.id.clone()).collect();
+        let (current, history) = (&self.current.id, &self.history);
+        self.covers
+            .retain(|id, _| id == current || next.contains(id) || history.iter().rev().take(2).any(|t| t.id == *id));
+        let missing: Vec<String> = next.into_iter().filter(|id| !self.covers.contains_key(id)).collect();
+        for id in missing {
+            self.fetch_cover(&id);
         }
     }
 
@@ -1160,28 +1190,31 @@ impl<I: Io> Backend<I> {
         self.radio.set_current(self.current.clone());
         self.resume_at = 0;
         {
-            let mut s = self.settings.lock();
-            s.set("last/track", vec![self.current.id.clone(), self.current.title.clone(), self.current.artist.clone()]);
-            s.set("last/fromPlaylist", self.current.from_playlist);
-            s.set("last/chain", self.chain);
+            let c = &self.current;
+            let mut set = vec![
+                ("last/track", json!([c.id, c.title, c.artist])),
+                ("last/fromPlaylist", json!(c.from_playlist)),
+                ("last/chain", json!(self.chain)),
+                ("last/position", json!(0)),
+            ];
+            let mut remove = Vec::new();
             if self.genre.title.is_empty() {
-                s.remove("last/genre");
+                remove.push("last/genre");
             } else {
                 let g = &self.genre;
-                s.set(
-                    "last/genre",
-                    vec![g.title.clone(), g.params.clone(), g.query.clone(), g.region.clone(), g.playlist.clone()],
-                );
+                set.push(("last/genre", json!([g.title, g.params, g.query, g.region, g.playlist])));
             }
-            s.set("last/position", 0);
+            self.settings.lock().update(set, &remove);
         }
         self.load_current();
         self.position = 0;
         self.duration = self.current.duration as i64;
         self.set_status("");
-        self.cover = None;
         let id = self.current.id.clone();
-        self.io.fetch_cover(&id);
+        self.cover = self.covers.get(&id).map(|cover| (id.clone(), Arc::clone(cover)));
+        if self.cover.is_none() {
+            self.fetch_cover(&id);
+        }
         self.emit(
             changed::CURRENT
                 | changed::POSITION
@@ -1192,6 +1225,7 @@ impl<I: Io> Backend<I> {
         );
         self.refill();
         self.resolve_next();
+        self.prefetch_covers();
     }
 
     fn load_current(&mut self) {
@@ -1212,27 +1246,24 @@ impl<I: Io> Backend<I> {
         self.loaded_stream = false;
         self.io.mpv_command(json!(["stop"]));
         self.io.mpv_command(json!(["set_property", "pause", false]));
-        if self.resolving && self.resolving_id != self.current.id {
-            self.resolve_killed = true;
+        // The track playing comes first: the resolve for a later one is ended, and this one's starts at once
+        // rather than once that yt-dlp has gone, which on a quick run of skips held each up by seconds.
+        if self.resolving.as_ref().is_some_and(|(_, id)| *id != self.current.id) {
+            self.resolving = None;
             self.io.kill_resolve();
         }
     }
 
-    fn resolve_finished(&mut self, outcome: Outcome) {
-        self.resolving = false;
-        let id = std::mem::take(&mut self.resolving_id);
+    fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome) {
         let url = match outcome {
             Outcome::FailedToStart => {
                 crate::log::note("yt-dlp", "couldn't start it");
                 String::new()
             }
-            Outcome::Finished { stdout, .. } if std::mem::take(&mut self.resolve_killed) => {
-                let _ = stdout;
-                self.resolve_next();
-                return;
-            }
             Outcome::Finished { success, stdout, stderr } => {
-                if !success {
+                // A run killed for a skip fails too; only the one still wanted is worth noting.
+                let wanted = self.resolving.as_ref().is_some_and(|(pending, _)| *pending == token);
+                if !success && wanted {
                     crate::log::note("yt-dlp", &format!("{id} failed:\n{}", tools::last_lines(&stderr, 5)));
                 }
                 let text = String::from_utf8_lossy(&stdout);
@@ -1240,7 +1271,13 @@ impl<I: Io> Backend<I> {
                 if success && url.starts_with("http") { url.to_owned() } else { String::new() }
             }
         };
-        self.stream_resolved(&id, url);
+        if self.resolving.as_ref().is_some_and(|(pending, _)| *pending == token) {
+            self.resolving = None;
+            self.stream_resolved(id, url);
+        } else if !url.is_empty() {
+            // A run ended for a skip that found its link anyway: P or the queue may still want it.
+            self.stream_resolved(id, url);
+        }
     }
 
     fn stream_resolved(&mut self, id: &str, url: String) {
@@ -1256,7 +1293,7 @@ impl<I: Io> Backend<I> {
     }
 
     fn resolve_next(&mut self) {
-        if self.resolving || self.demo {
+        if self.resolving.is_some() || self.demo {
             return;
         }
         let id = if self.awaiting_stream {
@@ -1278,9 +1315,9 @@ impl<I: Io> Backend<I> {
                 None => return,
             }
         };
-        self.resolving = true;
-        self.resolving_id.clone_from(&id);
-        self.io.resolve(&id);
+        let token = self.token();
+        self.io.resolve(token, &id);
+        self.resolving = Some((token, id));
     }
 
     fn track_ended(&mut self, failed: bool) {
@@ -1613,13 +1650,14 @@ impl Io for RealIo {
         self.fetch.kill();
     }
 
-    fn resolve(&mut self, id: &str) {
+    fn resolve(&mut self, token: u64, id: &str) {
         let send = self.send.clone();
         let url = tools::watch_url(id);
         let args =
             ["-f", "bestaudio/best", "-g", "--no-playlist", "--no-warnings", "--", &url].map(str::to_owned).to_vec();
+        let id = id.to_owned();
         self.resolve = tools::Job::ytdlp(args, move |outcome| {
-            let _ = send.send(Message::Resolved(outcome));
+            let _ = send.send(Message::Resolved(token, id, outcome));
         });
     }
 
@@ -1810,15 +1848,22 @@ fn run(
                 Err(_) => return,
             }
         };
-        match message {
-            Inbox::Message(message) => backend.handle(message),
-            Inbox::Quit(done) => {
-                backend.shutdown();
-                // Ends mpv.
-                drop(backend);
-                let _ = done.send(());
-                return;
+        // What came in meanwhile, a run of skips say, is handled before one snapshot of it all.
+        let (mut next, mut handled) = (Some(message), 0);
+        while let Some(message) = next {
+            match message {
+                Inbox::Message(message) => backend.handle(message),
+                Inbox::Quit(done) => {
+                    backend.shutdown();
+                    // Ends mpv.
+                    drop(backend);
+                    let _ = done.send(());
+                    return;
+                }
             }
+            // A window that never empties still sees changes.
+            handled += 1;
+            next = if handled < 64 { mailbox.try_recv().ok() } else { None };
         }
         publish(&mut backend);
     }

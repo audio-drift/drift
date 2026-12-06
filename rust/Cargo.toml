@@ -1,10 +1,12 @@
 [workspace]
-members = ["drift-core", "drift-ffi", "drift-radio", "drift-slint"]
+members = ["drift-core", "drift-radio", "drift-slint"]
 resolver = "3"
 
-# drift-ffi is linked into drift.exe as a static library; the CLI's benchmarks use the same profile.
+# No LTO, 16 codegen units: CI rebuilds the workspace crates in ~17 s instead of ~2.5 min
+# (fat LTO with one unit, single-threaded), for a binary ~7 MB larger (25 MB against 19).
+# The parser benchmarks in migration/ were measured with fat LTO.
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = false
+codegen-units = 16
 panic = "abort"

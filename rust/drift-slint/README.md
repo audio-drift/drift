@@ -19,7 +19,7 @@ over the Qt app's settings, and a Qt Drift updates itself to it.
   (`?` for the list, including Russian layout keys), tabs, up next, the
   genre grid, the help overlay and the update banner, in Omarchy's accent and
   Hyprland's rounding, both followed live, and in the language of
-  `~/.config/omarchy/language` (the same `src/i18n` catalogs, built in),
+  `~/.config/omarchy/language` (the `drift-radio/i18n` catalogs, built in),
   also followed live. Closing it while a track plays drops the whole window
   (and `malloc_trim`s) and keeps the radio; it comes back from a second
   launch, the tray or MPRIS's Raise. On macOS it is minimized instead, since
