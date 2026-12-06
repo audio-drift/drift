@@ -1,0 +1,54 @@
+#!/bin/sh
+# Packs rust/target/release/drift into drift_<version>_<arch>.deb at the top of the tree, for
+# Debian, Ubuntu and their kin. Build it first (cd rust && cargo build --release -p drift-slint)
+# on the oldest system the package is for: drift needs a glibc and an OpenSSL at least as new as
+# the ones it was built with. Needs dpkg-dev (dpkg-shlibdeps).
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+
+version=$(sed -n 's/^pkgver=//p' pkgbuild/PKGBUILD)
+arch=$(dpkg --print-architecture)
+deb="drift_${version}_${arch}.deb"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+root="$work/root"
+
+install -Dm755 rust/target/release/drift "$root/usr/bin/drift"
+strip "$root/usr/bin/drift"
+install -Dm644 pkgbuild/drift.desktop "$root/usr/share/applications/drift.desktop"
+install -Dm644 pkgbuild/drift.svg "$root/usr/share/icons/hicolor/scalable/apps/drift.svg"
+install -Dm644 LICENSE "$root/usr/share/doc/drift/copyright"
+
+# The libraries drift links against (libc6, libgcc-s1, libssl3), as packages. dpkg-shlibdeps
+# only runs where a debian/control is.
+mkdir -p "$work/debian"
+touch "$work/debian/control"
+shlibs=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/drift | sed -n 's/^shlibs:Depends=//p')
+
+# winit opens Wayland's and xkbcommon's libraries itself, and X11's under an X session; fontconfig
+# is opened at run time too. yt-dlp is only recommended: the distributions' own falls behind
+# YouTube, and a newer one on PATH (pipx, ~/.local/bin) does as well.
+mkdir -p "$root/DEBIAN"
+cat > "$root/DEBIAN/control" <<EOF
+Package: drift
+Version: $version-1
+Architecture: $arch
+Maintainer: Drift <https://github.com/audio-drift/drift/issues>
+Installed-Size: $(du -sk "$root/usr" | cut -f1)
+Depends: $shlibs, mpv, libfontconfig1, libwayland-client0, libxkbcommon0
+Recommends: yt-dlp, libx11-6, libxcursor1, libxi6, libxkbcommon-x11-0
+Suggests: python3-secretstorage
+Section: sound
+Priority: optional
+Homepage: https://github.com/audio-drift/drift
+Description: Endless YouTube Music radio from one of your playlists
+ Paste a YouTube Music playlist link, search for a song or pick a mood or
+ genre, and Drift keeps playing related music, through mpv and yt-dlp.
+EOF
+
+# xz: the zstd that newer dpkg-deb picks by default isn't read by every dpkg.
+dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
+dpkg-deb --info "$deb"
+echo "$ROOT/$deb"

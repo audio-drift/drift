@@ -1,6 +1,6 @@
 # Builds Drift (rust/drift-slint) for Windows as an installer and a portable zip: drift.exe and
 # the mpv and yt-dlp it drives, side by side so nothing else has to be installed. Also the macOS
-# disk image and the Arch package.
+# disk image, the Arch package and the .deb.
 name: Release
 
 on:
@@ -16,6 +16,7 @@ on:
       - rust/**
       - src/i18n/**
       - pkgbuild/**
+      - bin/deb
       - windows/**
       - macos/**
       - LICENSE
@@ -158,6 +159,52 @@ jobs:
           name: drift-arch-x86_64
           path: pkgbuild/drift-[0-9]*.pkg.tar.zst
 
+  # The .deb (bin/deb) for Debian, Ubuntu and their kin. Built on the oldest Ubuntu runner: drift
+  # needs a glibc and an OpenSSL at least as new as the ones it was built with, and 22.04's
+  # (2.35, OpenSSL 3) take in Ubuntu 22.04 and later, Debian 12 and later, Mint 21 and later.
+  deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config dpkg-dev xvfb
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          # Its own key misses the workspace Cargo.toml, where the release profile is.
+          key: ${{ hashFiles('rust/Cargo.toml') }}
+
+      - name: Build
+        run: cargo build --release --locked -p drift-slint --manifest-path rust/Cargo.toml
+
+      - name: Package
+        run: bin/deb
+
+      # apt resolves the package's Depends as a user's would, then the installed drift has to
+      # open a window (an X one, under Xvfb) and keep running.
+      - name: Install and start
+        run: |
+          sudo apt-get install -y ./drift_*.deb
+          xvfb-run -a drift &
+          sleep 5
+          pgrep -x drift || { echo "drift exited"; exit 1; }
+          pkill -x drift
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-deb-amd64
+          compression-level: 0
+          path: drift_*.deb
+
   # Drift.app for Intel and Apple silicon, in a disk image. mpv and yt-dlp come from Homebrew
   # on the Mac it runs on.
   macos:
@@ -217,7 +264,7 @@ jobs:
   # One publish after the builds, so the parallel jobs don't race to create the release.
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, arch, macos]
+    needs: [build, arch, deb, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

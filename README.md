@@ -99,6 +99,22 @@ Needs `mpv` and `yt-dlp`. The playlist must be public or unlisted, unless
 you're signed in (S). Drift started as a Qt app; it is in the history before
 the Rust port replaced it.
 
+## Debian, Ubuntu
+
+The `Release` workflow builds `drift_<version>_amd64.deb` for Ubuntu 22.04
+and later, Debian 12 and later and the distributions built on them (Mint 21,
+Pop!_OS 22.04, ...):
+
+```sh
+sudo apt install ./drift_*_amd64.deb
+```
+
+apt brings `mpv` along, and `yt-dlp` too, but the distributions' `yt-dlp`
+often falls behind YouTube; if tracks don't start, install the current one
+(`pipx install yt-dlp`, or its release binary in `~/.local/bin`), which Drift
+takes from `PATH`. `bin/deb` packs the `drift` built in `rust/target/release`
+into a `.deb`.
+
 ## macOS
 
 The `Release` workflow builds
@@ -122,7 +138,8 @@ installer that needs no admin rights and adds Drift to the Start menu, and
 `mpv.exe` and `yt-dlp.exe` beside `drift.exe`. Run it from the Actions tab,
 or push a `v*` tag to attach both to a release. Drift follows the Windows
 display language. The installer script is `windows/drift.iss`.
-The same tag also gets the Arch package (`drift-<version>-x86_64.pkg.tar.zst`);
+The same tag also gets the Arch package (`drift-<version>-x86_64.pkg.tar.zst`)
+and the `.deb` (`drift_<version>_amd64.deb`);
 keep `pkgver` in `pkgbuild/PKGBUILD` and the version in
 `rust/drift-slint/Cargo.toml` in step with the tag.
 
