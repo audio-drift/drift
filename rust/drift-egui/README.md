@@ -17,27 +17,41 @@ cargo run --release -p drift-egui                          # the real thing
 cargo run --release -p drift-egui -- --demo [cover.jpg]    # made-up tracks, no network, no mpv
 cargo run --release -p drift-egui -- --play <file or URL>  # one thing in mpv, outside the radio
 # --hide-after <seconds> hides the window, --no-system-fonts skips the font fallback
+# --gl draws through eframe and OpenGL instead of the CPU
 ```
+
+It draws on the CPU by default, as Qt Drift does with Qt Quick's software
+renderer: `src/raster.rs` fills egui's triangles (edge functions, the
+top-left rule, bilinear texels, premultiplied blending), and `src/soft.rs`
+is the little of eframe a single window needs, on winit and egui-winit, with
+softbuffer putting the pixels on screen (GDI on Windows, shared memory on X11
+and Wayland). Nothing is drawn while the window is hidden.
 
 The Windows build (the `egui-prototype` job of the Release workflow, run by hand) comes with mpv.exe,
 yt-dlp.exe and `measure.ps1`, which compares it with a running Drift.
 
 ## Measured on Linux
 
-Xvfb, 720×560, Mesa 25.2, process alone (mpv runs apart in both), median of
-three runs, the CPU over 20 s after 8 s of warm-up. Qt Drift is the C++ app
-as built, with two Qt 6.5 properties removed so the container's Qt 6.4 loads
-its QML.
+Xvfb, 720×560, Mesa 25.2, process alone (mpv runs apart in all of them),
+median of three runs, the CPU over 10–20 s after 6–8 s of warm-up. Qt Drift
+is the C++ app as built, with two Qt 6.5 properties removed so the
+container's Qt 6.4 loads its QML.
 
-| | RSS | private | anonymous | CPU |
-|---|---:|---:|---:|---:|
-| Qt Drift, empty window | 67 MB | 53 MB | 15 MB | 0 % |
-| egui, empty window | 121 MB | 78 MB | 41 MB | 0 % |
-| egui, demo: cover, CJK titles, 30 rows | 124 MB | 81 MB | 41 MB | 1.5 % |
-| egui, the same, window hidden | 124 MB | 81 MB | 41 MB | 0 % |
-| egui, playing a file through mpv | 116 MB | 72 MB | 38 MB | 1.2 % |
+| | RSS | private | anonymous | threads | CPU |
+|---|---:|---:|---:|---:|---:|
+| Qt Drift, empty window | 67 MB | 53 MB | 15 MB | 6 | 0 % |
+| **egui on the CPU**, empty window | **19 MB** | **14 MB** | 3 MB | 3 | 0 % |
+| egui on the CPU, demo: cover, CJK titles, 30 rows | 22 MB | 17 MB | 4 MB | 3 | 1.3 % |
+| egui on the CPU, the same, window hidden | 22 MB | 17 MB | 4 MB | 3 | 0 % |
+| egui on the CPU, playing a file through mpv | 19 MB | 12 MB | 3 MB | 4 | 1 % |
+| egui on OpenGL (`--gl`), empty window | 121 MB | 78 MB | 41 MB | 12 | 0 % |
+| egui on OpenGL, demo | 124 MB | 81 MB | 41 MB | 12 | 1.5 % |
+| egui on OpenGL, playing a file through mpv | 116 MB | 72 MB | 38 MB | 13 | 1.2 % |
 
-Where egui's memory goes (`/proc/<pid>/smaps`, demo):
+The demo redraws the whole window once a second (the clock), so its CPU is
+the rasterizer's; a real track does the same.
+
+Where OpenGL egui's memory goes (`/proc/<pid>/smaps`, demo):
 
 | | private | RSS |
 |---|---:|---:|
@@ -46,13 +60,11 @@ Where egui's memory goes (`/proc/<pid>/smaps`, demo):
 | drift-egui itself | 8 MB | 8 MB |
 | CJK font (memory-mapped, pages in use only) | 2 MB | 2 MB |
 
-So on this machine most of the difference is OpenGL, not egui: there is no
-GPU here, and Mesa's software OpenGL compiles its shaders with LLVM. Qt Drift
-doesn't touch OpenGL at all, as `main.cpp` picks Qt Quick's software renderer.
-eframe has no software renderer, so egui always pays for a GPU driver, and
-how much is the driver's: on Windows that is the number to measure. The
-content costs little (3 MB for a cover, 30 rows and CJK); the system fonts
-are mapped, not read. Hiding the window frees nothing (the GL context and
-textures stay), but it stops all drawing: 0 % CPU.
+So most of what egui cost on OpenGL was the driver, not egui: there is no GPU
+here, and Mesa's software OpenGL compiles its shaders with LLVM, and it also
+keeps 9 threads. On the CPU the same window is about a third of Qt Drift's.
+The framebuffer (720×560×4, 1.6 MB, shared with the X server) is counted in
+RSS; at 2× scale or a large window it grows with the pixels, and so does the
+time a frame takes.
 
 The binary is 11 MB (9.5 MB stripped), with no Qt beside it.

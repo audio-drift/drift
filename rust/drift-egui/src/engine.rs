@@ -136,6 +136,11 @@ impl Handle {
         self.hidden.store(hidden, Ordering::Relaxed);
     }
 
+    /// As set by [`Self::set_hidden`] or the tray.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden.load(Ordering::Relaxed)
+    }
+
     /// The latest state.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         Arc::clone(&self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner))

@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use crate::engine::{Command, Handle, Snapshot};
 
-const BACKGROUND: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x10);
+pub const BACKGROUND: Color32 = Color32::from_rgb(0x0e, 0x0e, 0x10);
 const CARD: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x20);
 const ERROR: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 /// Omarchy's accent would come from `~/.local/state/omarchy/current`, as `theme.cpp` reads it.
@@ -31,6 +31,8 @@ pub struct Options {
     pub no_system_fonts: bool,
     /// Play this file or URL in mpv at once.
     pub play: Option<String>,
+    /// Draw with OpenGL through eframe rather than on the CPU.
+    pub gl: bool,
 }
 
 /// Drift's window.
@@ -50,8 +52,7 @@ pub struct DriftApp {
 
 impl DriftApp {
     /// Styles egui like Drift's Material dark theme and starts the engine.
-    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
-        let ctx = &cc.egui_ctx;
+    pub fn new(ctx: &egui::Context, options: Options) -> Self {
         ctx.set_visuals(egui::Visuals::dark());
         ctx.all_styles_mut(|style| {
             style.text_styles = [
@@ -310,8 +311,14 @@ fn clock(seconds: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-impl eframe::App for DriftApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl DriftApp {
+    /// True while the window is hidden in the tray (or by `--hide-after`).
+    pub fn hidden(&self) -> bool {
+        self.engine.is_hidden()
+    }
+
+    /// What runs before each frame, and alone while the window is hidden.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         if self.hide_at.is_some_and(|at| Instant::now() >= at) {
             self.hide_at = None;
             self.engine.set_hidden(true);
@@ -328,7 +335,8 @@ impl eframe::App for DriftApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// The frame itself.
+    pub fn draw(&mut self, ui: &mut Ui) {
         let view = self.engine.snapshot();
         let panel = egui::Frame::central_panel(ui.style()).fill(BACKGROUND).inner_margin(Margin::same(24));
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
@@ -349,5 +357,15 @@ impl eframe::App for DriftApp {
                 self.list(ui, &view);
             }
         });
+    }
+}
+
+impl eframe::App for DriftApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
     }
 }
