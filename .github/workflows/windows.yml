@@ -48,6 +48,9 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p drift-slint --target x86_64-pc-windows-msvc --manifest-path rust/Cargo.toml
 
+      # dumpbin, below.
+      - uses: ilammy/msvc-dev-cmd@v1
+
       - name: Bundle
         shell: pwsh
         env:
@@ -56,6 +59,11 @@ jobs:
           $dist = "dist/Drift"
           New-Item -ItemType Directory $dist | Out-Null
           Copy-Item rust/target/x86_64-pc-windows-msvc/release/drift.exe $dist
+
+          # Only DLLs every Windows 10 has: the runner has the Visual C++ runtime, a user may not.
+          $dlls = dumpbin /nologo /dependents "$dist/drift.exe" | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          $dlls
+          if ($dlls -match '^(vcruntime|msvcp)') { throw "drift.exe needs the Visual C++ runtime" }
 
           # A window that can't be made (no renderer, a missing system DLL) ends drift.exe right away.
           $p = Start-Process "$dist/drift.exe" -PassThru
