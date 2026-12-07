@@ -1,0 +1,12 @@
+/* Light */
+:root {
+  color-scheme: light;
+  --background: #f4f4f6;
+  --surface: #ffffff;
+  --control: #e4e4e9;
+  --control-hover: #d8d8de;
+  --text: #1a1a1e;
+  --accent: auto;
+  --error: #d32f2f;
+  --background-dim: 45%;
+}

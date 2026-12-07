@@ -24,6 +24,9 @@ interprocess = "2"
 # screen): no OpenGL, no femtovg, no Skia, no accessibility bridge. winit's own window is reached
 # for bringing it to the front.
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
+# The system's file dialog, for a background picture: Windows' own, macOS' NSOpenPanel, and on
+# Linux the XDG desktop portal (libdbus, opened at run time) or zenity; no GTK.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 # Load fontconfig at run time: nothing to link against, and one binding shared with any other crate.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

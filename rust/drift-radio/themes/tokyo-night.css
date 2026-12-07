@@ -1,0 +1,12 @@
+/* Tokyo Night */
+:root {
+  color-scheme: dark;
+  --background: #1a1b26;
+  --surface: #24283b;
+  --control: #2f3549;
+  --control-hover: #3b4261;
+  --text: #c0caf5;
+  --accent: #7aa2f7;
+  --error: #f7768e;
+  --radius: 8px;
+}

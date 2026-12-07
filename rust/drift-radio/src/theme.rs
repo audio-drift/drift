@@ -1,8 +1,11 @@
-//! Omarchy's look, as `theme.cpp` reads it for the C++ app: the accent from
-//! the current theme's `colors.toml`, and the window rounding Hyprland
-//! applies, asked of `hyprctl` and asked again whenever Hyprland reloads its
-//! configuration (a theme switch does). Without Omarchy the accent is
-//! Omarchy's default yellow and the corners stay sharp.
+//! The system's look, which a theme's `auto` takes (see `themes.rs`): the
+//! accent and the window rounding. On Linux they are Omarchy's, as `theme.cpp`
+//! reads them for the C++ app: the accent from the current theme's
+//! `colors.toml`, and the rounding Hyprland applies, asked of `hyprctl` and
+//! asked again whenever Hyprland reloads its configuration (a theme switch
+//! does). On Windows the accent is the one in Personalization, on macOS the one
+//! in Appearance settings. Otherwise the accent is Omarchy's default yellow and
+//! the corners stay sharp.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,13 +34,17 @@ impl Default for Look {
 impl Look {
     /// Black on a light accent, white on a dark one (WCAG relative luminance).
     pub fn dark_foreground(&self) -> bool {
-        let linear = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        let [r, g, b] = self.accent;
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.179
+        is_light(self.accent)
     }
+}
+
+/// True if black reads better than white on this colour (WCAG relative luminance).
+pub fn is_light([r, g, b]: [u8; 3]) -> bool {
+    let linear = |v: u8| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) > 0.179
 }
 
 /// `~/.local/state/omarchy/current`.
@@ -77,9 +84,56 @@ fn accent_of(line: &str) -> Option<[u8; 3]> {
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
-/// The accent of the current Omarchy theme.
+/// The system's accent: the current Omarchy theme's on Linux, the
+/// Personalization one on Windows, the Appearance one on macOS.
 pub fn accent() -> [u8; 3] {
+    #[cfg(windows)]
+    if let Some(accent) = windows_accent() {
+        return accent;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(accent) = macos_accent() {
+        return accent;
+    }
     current_dir().map_or(DEFAULT_ACCENT, |dir| read_accent(&dir.join("theme/colors.toml")))
+}
+
+/// DWM's `AccentColor`, 0xAABBGGRR.
+#[cfg(windows)]
+fn windows_accent() -> Option<[u8; 3]> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let dwm = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Microsoft\\Windows\\DWM").ok()?;
+    let abgr: u32 = dwm.get_value("AccentColor").ok()?;
+    let [r, g, b, _] = abgr.to_le_bytes();
+    Some([r, g, b])
+}
+
+/// `AppleAccentColor`, as dark mode draws it; unset is the multicolour default, blue.
+#[cfg(target_os = "macos")]
+fn macos_accent() -> Option<[u8; 3]> {
+    let output = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleAccentColor"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(apple_accent(String::from_utf8_lossy(&output.stdout).trim().parse().ok()))
+}
+
+/// The colour for `AppleAccentColor`'s number.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn apple_accent(number: Option<i32>) -> [u8; 3] {
+    match number {
+        Some(-1) => [0x98, 0x98, 0x9d],
+        Some(0) => [0xff, 0x45, 0x3a],
+        Some(1) => [0xff, 0x9f, 0x0a],
+        Some(2) => [0xff, 0xd6, 0x0a],
+        Some(3) => [0x32, 0xd7, 0x4b],
+        Some(5) => [0xbf, 0x5a, 0xf2],
+        Some(6) => [0xff, 0x37, 0x5f],
+        _ => [0x0a, 0x84, 0xff],
+    }
 }
 
 /// The Hyprland instance Drift runs under, if any.
@@ -163,6 +217,14 @@ mod tests {
     fn picks_a_readable_foreground() {
         assert!(Look::default().dark_foreground());
         assert!(!Look { accent: [0x1e, 0x3a, 0x8a], radius: 0 }.dark_foreground());
+    }
+
+    #[test]
+    fn knows_apples_accents() {
+        assert_eq!(apple_accent(None), [0x0a, 0x84, 0xff]);
+        assert_eq!(apple_accent(Some(2)), DEFAULT_ACCENT);
+        assert!(is_light([0xff; 3]));
+        assert!(!is_light([0; 3]));
     }
 
     #[test]

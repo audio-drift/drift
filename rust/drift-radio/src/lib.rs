@@ -7,6 +7,7 @@
 // Only mpv's "end with Drift" on Linux needs a system call; it allows itself.
 #![deny(unsafe_code)]
 
+pub mod backdrop;
 pub mod discord;
 pub mod engine;
 pub mod i18n;
@@ -16,6 +17,7 @@ pub mod net;
 pub mod report;
 pub mod settings;
 pub mod theme;
+pub mod themes;
 pub mod tools;
 pub mod updater;
 pub mod watch;

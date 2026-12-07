@@ -1,0 +1,12 @@
+/* Gruvbox */
+:root {
+  color-scheme: dark;
+  --background: #282828;
+  --surface: #3c3836;
+  --control: #504945;
+  --control-hover: #665c54;
+  --text: #ebdbb2;
+  --accent: #fabd2f;
+  --error: #fb4934;
+  --radius: 4px;
+}

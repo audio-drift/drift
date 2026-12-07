@@ -1,0 +1,12 @@
+/* Nord */
+:root {
+  color-scheme: dark;
+  --background: #2e3440;
+  --surface: #3b4252;
+  --control: #434c5e;
+  --control-hover: #4c566a;
+  --text: #eceff4;
+  --accent: #88c0d0;
+  --error: #bf616a;
+  --radius: 8px;
+}

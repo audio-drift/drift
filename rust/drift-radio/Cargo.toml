@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 drift-core = { path = "../drift-core" }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde_json = "1"
 # The system's TLS (SChannel, Security.framework, OpenSSL) and its root certificates:
 # no C crypto to build, and it works behind a proxy whose CA the system trusts.

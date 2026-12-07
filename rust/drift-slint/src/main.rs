@@ -37,7 +37,7 @@ use drift_radio::engine::Options as EngineOptions;
 use drift_radio::i18n::{self, I18n};
 use drift_radio::settings::{Settings, Shared};
 use drift_radio::updater::Updater;
-use drift_radio::{Command, Cover, Handle, theme, watch};
+use drift_radio::{Command, Cover, Handle, theme, themes, watch};
 
 use app::{App, post};
 
@@ -158,7 +158,7 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     );
     // Moods and genres are named in the window's language.
     engine.send(Command::SetLanguage(i18n.language()));
-    let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone()));
+    let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone(), settings.clone()));
     app::install(Rc::clone(&app));
     if !demo {
         app.set_crash(drift_radio::log::take_crash());
@@ -181,6 +181,14 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
                 app.accent_changed();
             });
         },
+    );
+    // The user's themes, followed live where files can be watched (Linux); elsewhere Appearance reads them when it opens.
+    if !demo && let Some(dir) = themes::themes_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    watch::watch(
+        || themes::themes_dir().map(|dir| themes::watched_paths(&dir)).unwrap_or_default(),
+        || post(|app| app.reload_themes()),
     );
     // Hyprland's rounding comes from hyprctl, which may take a moment; the window doesn't wait.
     let rounding = || {

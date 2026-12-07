@@ -1,5 +1,6 @@
 //! The app around the window, as `main.cpp` holds it together for the C++
-//! one: the engine, Discord, the updater, the language and Omarchy's look,
+//! one: the engine, Discord, the updater, the language, the theme and the
+//! background,
 //! and the window itself, which is built when shown and dropped when closed
 //! while a track plays, so a radio in the background keeps only the engine.
 //!
@@ -8,22 +9,35 @@
 //! through Slint's event loop.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use drift_core::{Track, is_link, link_id};
+use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, changed};
 use drift_radio::i18n::{self, I18n, arg};
 use drift_radio::report::{self, Report, redact};
+use drift_radio::settings::Shared;
 use drift_radio::theme::{self, Look};
+use drift_radio::themes::{self, Backdrop, Palette, Rgba};
 use drift_radio::updater::{self, Offer, Updater};
 use drift_radio::{Command, CommandSender, Handle, Snapshot};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::{GenreButton, GenreSection, MainWindow, SongRow, Theme, Tr, UpRow};
+use crate::{GenreButton, GenreSection, MainWindow, SongRow, Theme, ThemeCard, Tr, UpRow};
+
+/// The theme's id.
+const THEME: &str = "theme";
+/// "theme" (the theme's own background), "none", "cover" or "image".
+const BACKGROUND: &str = "background";
+const BACKGROUND_IMAGE: &str = "background/image";
+/// Set once the user moves the slider; until then the theme's.
+const BACKGROUND_BLUR: &str = "background/blur";
+const BACKGROUND_DIM: &str = "background/dim";
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -64,6 +78,13 @@ pub struct App {
     pub updater: Updater,
     revision: Cell<i32>,
     look: Cell<Look>,
+    settings: Shared,
+    /// Drift's themes and the user's.
+    themes: RefCell<Vec<themes::Theme>>,
+    /// The background the window shows or is getting ready, and a count that
+    /// leaves a picture finished after another was asked for unshown.
+    backdrop: RefCell<Option<(Backdrop, u32)>>,
+    backdrop_generation: Cell<u64>,
     offer: RefCell<Offer>,
     followers: RefCell<Vec<Follower>>,
     /// What the last run's panic left, until it is reported or dismissed.
@@ -73,7 +94,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(engine: Handle, i18n: I18n, discord: Discord, updater: Updater) -> Self {
+    pub fn new(engine: Handle, i18n: I18n, discord: Discord, updater: Updater, settings: Shared) -> Self {
         Self {
             window: RefCell::default(),
             engine,
@@ -82,6 +103,10 @@ impl App {
             updater,
             revision: Cell::new(0),
             look: Cell::new(Look { accent: theme::accent(), radius: 0 }),
+            settings,
+            themes: RefCell::new(themes::list(themes::themes_dir().as_deref())),
+            backdrop: RefCell::default(),
+            backdrop_generation: Cell::new(0),
             offer: RefCell::default(),
             followers: RefCell::default(),
             crash: RefCell::default(),
@@ -115,6 +140,9 @@ impl App {
     pub fn apply(&self, view: &Snapshot) {
         if let Some(window) = self.window() {
             copy(&window, view, false);
+            if view.changed(changed::COVER) && self.backdrop().0 == Backdrop::Cover {
+                self.refresh_backdrop(true);
+            }
         }
         for follower in self.followers.borrow().iter() {
             follower(self, view);
@@ -140,15 +168,17 @@ impl App {
         let view = self.engine.snapshot();
         window.set_field_text(view.playlist_url.as_str().into());
         window.set_windows(cfg!(windows));
+        window.set_drops(!cfg!(target_os = "linux"));
         window.set_discord(self.discord.enabled());
         window.set_crashed(self.crash.borrow().is_some());
         set_offer(&window, &self.offer.borrow());
-        set_look(&window, self.look.get());
+        self.paint(&window);
         window.global::<Tr>().set_revision(self.revision.get());
         copy(&window, &view, true);
         let _ = window.show();
         window.invoke_focus_content();
         *self.window.borrow_mut() = Some(window);
+        self.refresh_backdrop(true);
     }
 
     /// The window was closed: with a track the radio goes on without it.
@@ -166,7 +196,10 @@ impl App {
         }
         // Not from inside the window's own callback.
         slint::Timer::single_shot(Duration::ZERO, || {
-            with_app(|app| drop(app.window.take()));
+            with_app(|app| {
+                drop(app.window.take());
+                app.backdrop.take();
+            });
             trim();
         });
         CloseRequestResponse::HideWindow
@@ -186,12 +219,247 @@ impl App {
         }
     }
 
-    /// The accent or the rounding changed, or may have.
+    /// The system's accent or rounding changed, or may have.
     pub fn set_look(&self, look: Look) {
         if look != self.look.replace(look)
             && let Some(window) = self.window()
         {
-            set_look(&window, look);
+            self.paint(&window);
+        }
+    }
+
+    /// The theme in use.
+    fn theme(&self) -> (String, Palette) {
+        let id = self.settings.lock().string(THEME);
+        let themes = self.themes.borrow();
+        themes::find(&themes, &id)
+            .map_or_else(|| (themes::DEFAULT.to_owned(), Palette::default()), |t| (t.id.clone(), t.palette.clone()))
+    }
+
+    /// The background in use, its blur and its dimming in percent: the theme's unless the user chose.
+    fn backdrop(&self) -> (Backdrop, u32, u32) {
+        let (_, palette) = self.theme();
+        let settings = self.settings.lock();
+        let backdrop = match settings.string(BACKGROUND).as_str() {
+            "none" => Backdrop::None,
+            "cover" => Backdrop::Cover,
+            "image" => match settings.string(BACKGROUND_IMAGE) {
+                path if path.is_empty() => Backdrop::None,
+                path => Backdrop::Image(PathBuf::from(path)),
+            },
+            _ => palette.backdrop,
+        };
+        let percent = |key: &str, max: i64, theirs: u32| {
+            if settings.contains(key) { u32::try_from(settings.int(key, 0).clamp(0, max)).unwrap_or(0) } else { theirs }
+        };
+        (backdrop, percent(BACKGROUND_BLUR, 100, palette.blur), percent(BACKGROUND_DIM, 100, palette.dim))
+    }
+
+    /// The theme's accent, or the system's; a light system accent darkened in a light theme, to read as text.
+    fn accent(&self, palette: &Palette) -> Rgba {
+        let [r, g, b] = self.look.get().accent;
+        let darker = |v: u8| (f32::from(v) * 0.7) as u8;
+        palette.accent.unwrap_or(if palette.light && theme::is_light([r, g, b]) {
+            [darker(r), darker(g), darker(b), 0xff]
+        } else {
+            [r, g, b, 0xff]
+        })
+    }
+
+    /// Puts the theme, the system's look and the background's settings in the window.
+    fn paint(&self, window: &MainWindow) {
+        let (id, palette) = self.theme();
+        let look = self.look.get();
+        let theme = window.global::<Theme>();
+        theme.set_background(color(palette.background));
+        theme.set_card(color(palette.surface));
+        theme.set_control(color(palette.control));
+        theme.set_control_hover(color(palette.control_hover));
+        theme.set_text(color(palette.text));
+        theme.set_error(color(palette.error));
+        let accent = self.accent(&palette);
+        theme.set_accent(color(accent));
+        let [r, g, b, _] = accent;
+        let foreground = if theme::is_light([r, g, b]) { [0, 0, 0, 0xff] } else { [0xff; 4] };
+        theme.set_accent_foreground(color(palette.accent_text.unwrap_or(foreground)));
+        theme.set_radius(palette.radius.unwrap_or(look.radius) as f32);
+        theme.set_light(palette.light);
+
+        let cards: Vec<ThemeCard> = self
+            .themes
+            .borrow()
+            .iter()
+            .map(|t| ThemeCard {
+                id: t.id.as_str().into(),
+                name: t.name.as_str().into(),
+                background: color(t.palette.background),
+                surface: color(t.palette.surface),
+                accent: color(self.accent(&t.palette)),
+                text: color(t.palette.text),
+            })
+            .collect();
+        window.set_themes(model(cards));
+        window.set_current_theme(id.into());
+
+        let (backdrop, blur, dim) = self.backdrop();
+        let mode = self.settings.lock().string(BACKGROUND);
+        let mode = if matches!(mode.as_str(), "none" | "cover" | "image") { mode } else { "theme".to_owned() };
+        window.set_background_mode(mode.into());
+        let file = match &backdrop {
+            Backdrop::Image(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        window.set_background_file(file.into());
+        window.set_background_blur(i32::try_from(blur).unwrap_or(0));
+        window.set_background_dim(i32::try_from(dim).unwrap_or(0));
+        theme.set_backdrop_dim(dim as f32 / 100.0);
+    }
+
+    /// Gets the background picture ready, on a thread, if it changed or `again`.
+    fn refresh_backdrop(&self, again: bool) {
+        let Some(window) = self.window() else { return };
+        let (backdrop, blur, _) = self.backdrop();
+        let wanted = Some((backdrop.clone(), blur));
+        if !again && *self.backdrop.borrow() == wanted {
+            return;
+        }
+        *self.backdrop.borrow_mut() = wanted;
+        let generation = self.backdrop_generation.get() + 1;
+        self.backdrop_generation.set(generation);
+        window.set_background_error(SharedString::new());
+        let work: Box<dyn FnOnce() -> Result<Picture, String> + Send> = match backdrop {
+            Backdrop::None => {
+                clear_backdrop(&window);
+                return;
+            }
+            Backdrop::Cover => match self.engine.snapshot().cover.clone() {
+                Some((_, cover)) => {
+                    Box::new(move || backdrop::from_cover(&cover, blur).ok_or_else(|| "a broken cover".to_owned()))
+                }
+                None => {
+                    clear_backdrop(&window);
+                    return;
+                }
+            },
+            Backdrop::Image(path) => Box::new(move || {
+                backdrop::load(&path, blur).map_err(|e| {
+                    drift_radio::log::note("theme", &format!("{}: {e}", path.display()));
+                    e
+                })
+            }),
+        };
+        std::thread::spawn(move || {
+            let picture = work();
+            post(move |app| app.show_backdrop(generation, picture));
+        });
+    }
+
+    fn show_backdrop(&self, generation: u64, picture: Result<Picture, String>) {
+        if generation != self.backdrop_generation.get() {
+            return;
+        }
+        let Some(window) = self.window() else { return };
+        match picture {
+            Ok(picture) => {
+                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    &picture.rgba,
+                    picture.width,
+                    picture.height,
+                );
+                let theme = window.global::<Theme>();
+                theme.set_backdrop(slint::Image::from_rgba8(pixels));
+                theme.set_has_backdrop(true);
+            }
+            Err(e) => {
+                clear_backdrop(&window);
+                window.set_background_error(arg(&self.i18n.tr("Can't open the picture: %1"), &[&e]).into());
+            }
+        }
+    }
+
+    /// The theme picked in Appearance.
+    pub fn pick_theme(&self, id: &str) {
+        self.settings.lock().set(THEME, id);
+        self.repaint();
+    }
+
+    /// "theme", "none", "cover" or "image" (the picture chosen last).
+    pub fn set_background(&self, mode: &str) {
+        let has_image = !self.settings.lock().string(BACKGROUND_IMAGE).is_empty();
+        if mode == "image" && !has_image {
+            self.choose_image();
+            return;
+        }
+        self.settings.lock().set(BACKGROUND, mode);
+        self.repaint();
+    }
+
+    /// A picture from disk becomes the background.
+    pub fn set_image(&self, path: &Path) {
+        self.settings.lock().update(
+            vec![(BACKGROUND, "image".into()), (BACKGROUND_IMAGE, path.to_string_lossy().into_owned().into())],
+            &[],
+        );
+        self.repaint();
+        self.refresh_backdrop(true);
+    }
+
+    /// The system's file dialog, for a picture.
+    pub fn choose_image(&self) {
+        let start = {
+            let settings = self.settings.lock();
+            let last = PathBuf::from(settings.string(BACKGROUND_IMAGE));
+            last.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf)
+        };
+        let title = self.i18n.tr("Pick a background picture");
+        let mut dialog =
+            rfd::AsyncFileDialog::new().set_title(title).add_filter(self.i18n.tr("Pictures"), backdrop::EXTENSIONS);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        let picked = dialog.pick_file();
+        let _ = slint::spawn_local(async move {
+            if let Some(file) = picked.await {
+                let path = file.path().to_path_buf();
+                with_app(|app| app.set_image(&path));
+            }
+        });
+    }
+
+    pub fn set_blur(&self, blur: i32) {
+        self.settings.lock().set(BACKGROUND_BLUR, blur.clamp(0, 100));
+        self.repaint();
+    }
+
+    pub fn set_dim(&self, dim: i32) {
+        self.settings.lock().set(BACKGROUND_DIM, dim.clamp(0, 100));
+        self.repaint();
+    }
+
+    /// The themes folder in the file manager, with an example theme in it the first time.
+    pub fn open_themes_folder(&self) {
+        let Some(dir) = themes::themes_dir() else { return };
+        if let Err(e) = themes::ensure_dir(&dir) {
+            drift_radio::log::note("theme", &format!("{}: {e}", dir.display()));
+        }
+        themes::open_folder(&dir);
+        self.reload_themes();
+    }
+
+    /// The themes folder changed, or may have.
+    pub fn reload_themes(&self) {
+        let themes = themes::list(themes::themes_dir().as_deref());
+        if *self.themes.borrow() != themes {
+            *self.themes.borrow_mut() = themes;
+            self.repaint();
+        }
+    }
+
+    /// The theme or the background changed: the window shows it.
+    fn repaint(&self) {
+        if let Some(window) = self.window() {
+            self.paint(&window);
+            self.refresh_backdrop(false);
         }
     }
 
@@ -335,6 +603,64 @@ impl App {
             }
         });
         let app = Rc::downgrade(self);
+        window.on_pick_theme(move |id| {
+            if let Some(app) = app.upgrade() {
+                app.pick_theme(&id);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_set_background(move |mode| {
+            if let Some(app) = app.upgrade() {
+                app.set_background(&mode);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_choose_image(move || {
+            if let Some(app) = app.upgrade() {
+                app.choose_image();
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_set_blur(move |blur| {
+            if let Some(app) = app.upgrade() {
+                app.set_blur(blur);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_set_dim(move |dim| {
+            if let Some(app) = app.upgrade() {
+                app.set_dim(dim);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_open_themes_folder(move || {
+            if let Some(app) = app.upgrade() {
+                app.open_themes_folder();
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_reload_themes(move || {
+            if let Some(app) = app.upgrade() {
+                app.reload_themes();
+            }
+        });
+        // A picture dropped onto the window becomes its background (X11, Windows and macOS: winit has no drops on Wayland).
+        {
+            use slint::winit_030::winit::event::WindowEvent;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            let app = Rc::downgrade(self);
+            window.window().on_winit_window_event(move |_, event| {
+                if let WindowEvent::DroppedFile(path) = event
+                    && is_picture(path)
+                    && let Some(app) = app.upgrade()
+                {
+                    app.set_image(path);
+                    return EventResult::PreventDefault;
+                }
+                EventResult::Propagate
+            });
+        }
+        let app = Rc::downgrade(self);
         window.on_install_update(move || {
             if let Some(app) = app.upgrade() {
                 app.install_update();
@@ -386,16 +712,21 @@ fn trim() {
     }
 }
 
-fn set_look(window: &MainWindow, look: Look) {
+fn color([r, g, b, a]: Rgba) -> slint::Color {
+    slint::Color::from_argb_u8(a, r, g, b)
+}
+
+fn clear_backdrop(window: &MainWindow) {
     let theme = window.global::<Theme>();
-    let [r, g, b] = look.accent;
-    theme.set_accent(slint::Color::from_rgb_u8(r, g, b));
-    theme.set_accent_foreground(if look.dark_foreground() {
-        slint::Color::from_rgb_u8(0, 0, 0)
-    } else {
-        slint::Color::from_rgb_u8(255, 255, 255)
-    });
-    theme.set_radius(look.radius as f32);
+    theme.set_has_backdrop(false);
+    theme.set_backdrop(slint::Image::default());
+}
+
+/// A file a background can be made of, by its extension.
+fn is_picture(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| backdrop::EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
 fn set_offer(window: &MainWindow, offer: &Offer) {

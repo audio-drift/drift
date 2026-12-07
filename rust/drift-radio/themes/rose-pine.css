@@ -1,0 +1,12 @@
+/* Rosé Pine */
+:root {
+  color-scheme: dark;
+  --background: #191724;
+  --surface: #1f1d2e;
+  --control: #26233a;
+  --control-hover: #403d52;
+  --text: #e0def4;
+  --accent: #ebbcba;
+  --error: #eb6f92;
+  --radius: 10px;
+}

@@ -1,0 +1,12 @@
+/* Catppuccin Mocha */
+:root {
+  color-scheme: dark;
+  --background: #1e1e2e;
+  --surface: #313244;
+  --control: #45475a;
+  --control-hover: #585b70;
+  --text: #cdd6f4;
+  --accent: #cba6f7;
+  --error: #f38ba8;
+  --radius: 10px;
+}
