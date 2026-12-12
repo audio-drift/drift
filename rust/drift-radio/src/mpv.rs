@@ -78,6 +78,8 @@ impl Mpv {
             "--audio-display=no".into(),
             "--no-terminal".into(),
             "--ytdl-format=bestaudio/best".into(),
+            // A stream link that fails is no page for yt-dlp: running it anyway held the next try up by seconds.
+            "--script-opts=ytdl_hook-exclude=googlevideo.com/videoplayback".into(),
             "--demuxer-max-bytes=1MiB".into(),
             "--demuxer-max-back-bytes=256KiB".into(),
             "--load-scripts=no".into(),

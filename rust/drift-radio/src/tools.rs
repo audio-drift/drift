@@ -309,6 +309,12 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
     bytes
 }
 
+/// The stream link in what a resolve printed, empty if there is none.
+pub fn stream_link(stdout: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines().map(str::trim).find(|line| line.starts_with("http")).unwrap_or_default().to_owned()
+}
+
 /// The last `count` lines yt-dlp printed, for the log.
 pub fn last_lines(output: &[u8], count: usize) -> String {
     let text = String::from_utf8_lossy(output);
@@ -329,6 +335,15 @@ pub fn site_error(stderr: &[u8]) -> String {
         Some((id, message)) if !id.contains(' ') && !message.is_empty() => message.to_owned(),
         _ => rest.to_owned(),
     }
+}
+
+/// True if yt-dlp failed because YouTube plays the video only to signed-in adults, so mpv's try at
+/// its page would fail the same way.
+pub fn age_restricted(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_lowercase();
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("error:"))
+        .any(|line| line.contains("confirm your age") || line.contains("age-restricted"))
 }
 
 /// True if yt-dlp's error is one it gives once YouTube has changed and it hasn't caught up,
@@ -502,6 +517,23 @@ mod tests {
         );
         assert_eq!(site_error(b"WARNING: x\nERROR: Failed to decrypt with DPAPI\n"), "Failed to decrypt with DPAPI");
         assert_eq!(site_error(b"something\n"), "something");
+    }
+
+    #[test]
+    fn age_restriction_is_told_from_other_sign_ins() {
+        assert!(age_restricted(
+            b"ERROR: [youtube] tRAmPLYjbGg: Sign in to confirm your age. This video may be inappropriate for some users.\n"
+        ));
+        assert!(!age_restricted(b"ERROR: [youtube] a: Sign in to confirm you\xe2\x80\x99re not a bot.\n"));
+        assert!(!age_restricted(
+            b"WARNING: [youtube] a: This video is age-restricted\nERROR: [youtube] a: Private video\n"
+        ));
+    }
+
+    #[test]
+    fn the_stream_link_follows_the_format() {
+        assert_eq!(stream_link(b"opus 128\r\nhttps://stream/a\r\n"), "https://stream/a");
+        assert_eq!(stream_link(b"opus 128\n"), "");
     }
 
     #[test]
