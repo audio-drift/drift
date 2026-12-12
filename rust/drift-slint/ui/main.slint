@@ -1,7 +1,8 @@
 // Drift's window, compact: the search row, the error, crash and update
 // lines, the track playing with its cover and, beside it, the progress bar
-// and buttons, then tabs for Up next, moods and genres and, while there are
-// search results, their songs and playlists; the shortcuts over everything.
+// and buttons, then tabs for Up next, moods and genres, the liked songs and,
+// while there are search results, their songs and playlists; the shortcuts
+// over everything.
 // The Rust side copies the engine's snapshot into the properties below and
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
@@ -9,7 +10,7 @@
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // What the tabs under the player show.
-export enum Section { up-next, genres, results }
+export enum Section { up-next, genres, liked, results }
 
 export struct SongRow {
     title: string,
@@ -22,6 +23,13 @@ export struct UpRow {
     title: string,
     artist: string,
     from-playlist: bool,
+    length: string,
+}
+
+export struct LikedRow {
+    id: string,
+    title: string,
+    artist: string,
     length: string,
 }
 
@@ -366,8 +374,9 @@ component VolumeControl inherits Rectangle {
     }
 }
 
-// A flat square button with a cross, to close the search's tabs.
+// A flat square button with a cross, to close the search's tabs or take a song off a list.
 component CloseButton inherits Rectangle {
+    out property <bool> hovered: touch.has-hover;
     callback clicked;
 
     width: 32px;
@@ -599,6 +608,10 @@ export component MainWindow inherits Window {
     in property <string> artist;
     in property <bool> from-playlist;
     in property <string> genre;
+    // The track playing is liked, and the liked songs lead the radio.
+    in property <bool> liked;
+    in property <bool> likes-radio;
+    in property <[LikedRow]> likes;
     in property <string> status;
     in property <string> error;
     in property <bool> playing;
@@ -642,7 +655,7 @@ export component MainWindow inherits Window {
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
-    // The tab under the player: Up next, moods and genres, or the search's results.
+    // The tab under the player: Up next, moods and genres, the liked songs, or the search's results.
     in-out property <Section> section;
     in-out property <bool> help;
     // The Appearance panel: themes and the background.
@@ -664,6 +677,10 @@ export component MainWindow inherits Window {
     callback next;
     callback previous;
     callback dislike;
+    callback toggle-like;
+    callback unlike(string);
+    callback play-likes;
+    callback play-liked(string);
     callback seek(int);
     callback seek-to(int);
     callback change-volume(int);
@@ -694,8 +711,11 @@ export component MainWindow inherits Window {
     out property <bool> searching: root.results.length > 0 || root.playlists.length > 0;
     property <bool> showing-results: root.searching && root.section == Section.results;
     property <bool> showing-genres: root.section == Section.genres;
-    property <bool> showing-up-next: !root.showing-results && !root.showing-genres;
+    property <bool> showing-liked: root.section == Section.liked;
+    property <bool> showing-up-next: !root.showing-results && !root.showing-genres && !root.showing-liked;
     property <bool> showing-playlists: root.tab == 1;
+    // What the radio's own songs come from, empty for a playlist.
+    property <string> source: root.likes-radio ? Tr.tr("Liked") : root.genre;
     // Single-key shortcuts step aside while typing; the results' list keeps only the arrows and Enter.
     property <bool> keys: !field.has-focus;
     // What M brings back.
@@ -743,7 +763,7 @@ export component MainWindow inherits Window {
         root.submit(field.text);
     }
 
-    // Up next or moods and genres; the search's results stay in their tabs.
+    // Up next, moods and genres or the liked songs; the search's results stay in their tabs.
     function open(section: Section) {
         if section == Section.genres {
             root.load-genres();
@@ -803,7 +823,7 @@ export component MainWindow inherits Window {
     title: root.track-title != "" ? root.track-title + " — Drift" : "Drift";
     preferred-width: 720px;
     preferred-height: 560px;
-    min-width: 520px;
+    min-width: 600px;
     min-height: 440px;
     background: Theme.background;
     default-font-size: 15px;
@@ -856,14 +876,16 @@ export component MainWindow inherits Window {
                 return reject;
             }
             let key = root.latin(event.text);
-            // Holding N, P or X would skip or dislike a track every few dozen milliseconds.
-            if event.repeat && (key == "n" || key == "p" || key == "x") { return accept; }
+            // Holding N, P, X or H would skip, dislike or like a track every few dozen milliseconds.
+            if event.repeat && (key == "n" || key == "p" || key == "x" || key == "h") { return accept; }
             if key == "?" { root.help = !root.help; return accept; }
             if key == "q" { root.quit(); return accept; }
             if key == " " { root.toggle-pause(); return accept; }
             if key == "n" { root.next(); return accept; }
             if key == "p" { root.previous(); return accept; }
             if key == "x" { root.dislike(); return accept; }
+            if key == "h" { root.toggle-like(); return accept; }
+            if key == "f" { root.open(root.showing-liked ? Section.up-next : Section.liked); return accept; }
             if key == "m" { root.toggle-mute(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "r" { root.set-repeat(!root.repeat); return accept; }
@@ -998,7 +1020,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 12px;
                         if root.has-track: Label {
-                            text: root.from-playlist ? (root.genre != "" ? root.genre : Tr.tr("From your playlist")) : Tr.tr("Radio");
+                            text: root.from-playlist ? (root.source != "" ? root.source : Tr.tr("From your playlist")) : Tr.tr("Radio");
                             color: Theme.accent;
                             font-size: 13px;
                             overflow: elide;
@@ -1093,6 +1115,17 @@ export component MainWindow inherits Window {
                             clicked => { root.set-repeat(!root.repeat); }
                         }
                         IconButton {
+                            // A heart, filled once the track is liked.
+                            property <string> heart: "M 8 14 L 2.6 8.6 A 3.3 3.3 0 0 1 2.6 3.9 A 3.3 3.3 0 0 1 7.3 3.9 L 8 4.6 L 8.7 3.9 A 3.3 3.3 0 0 1 13.4 3.9 A 3.3 3.3 0 0 1 13.4 8.6 Z";
+                            icon: root.liked ? self.heart : "";
+                            outline: self.heart;
+                            active: root.liked;
+                            enabled: root.has-track;
+                            tip: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track");
+                            key: "H";
+                            clicked => { root.toggle-like(); }
+                        }
+                        IconButton {
                             // A circle struck through.
                             outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z M 3.4 3.4 L 12.6 12.6";
                             enabled: root.has-track;
@@ -1113,7 +1146,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Up next, moods and genres, and while there are search results, their two tabs.
+            // Up next, moods and genres, the liked songs, and while there are search results, their two tabs.
             VerticalLayout {
                 HorizontalLayout {
                     Tab {
@@ -1125,6 +1158,11 @@ export component MainWindow inherits Window {
                         text: Tr.tr("Moods and genres");
                         current: root.showing-genres;
                         clicked => { root.open(Section.genres); }
+                    }
+                    Tab {
+                        text: Tr.tr("Liked");
+                        current: root.showing-liked;
+                        clicked => { root.open(Section.liked); }
                     }
                     if root.searching: Rectangle {
                         width: 17px;
@@ -1159,7 +1197,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Search results, moods and genres, or Up next, one at a time in the space left.
+            // Search results, moods and genres, the liked songs, or Up next, one at a time in the space left.
             Rectangle {
                 vertical-stretch: 1;
 
@@ -1290,6 +1328,71 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                VerticalLayout {
+                    visible: root.showing-liked;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        min-height: 36px;
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.likes.length == 0
+                                ? Tr.tr("Press H or the heart while a track plays to keep it here")
+                                : Tr.tr("Pick a song to play endless radio like it");
+                            font-size: 13px;
+                            opacity: 0.6;
+                            overflow: elide;
+                        }
+                        // The liked songs take turns, each followed by a few like it.
+                        if root.likes.length > 0: Button {
+                            flat: true;
+                            highlighted: true;
+                            text: Tr.tr("Radio from all of them");
+                            clicked => {
+                                root.play-likes();
+                                root.open(Section.up-next);
+                            }
+                        }
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.likes: Rectangle {
+                            height: 40px;
+                            border-radius: min(4px, Theme.radius);
+                            background: liked-touch.has-hover || remove.hovered ? Theme.hover-soft : transparent;
+                            liked-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.play-liked(row.id);
+                                    root.open(Section.up-next);
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                Label {
+                                    horizontal-stretch: 1;
+                                    text: row.artist != "" ? row.title + "  ·  " + row.artist : row.title;
+                                    overflow: elide;
+                                }
+                                Label {
+                                    text: row.length;
+                                    opacity: 0.5;
+                                }
+                                remove := CloseButton {
+                                    // The row's height, so a click just off the cross doesn't play the song.
+                                    height: 40px;
+                                    accessible-label: Tr.arg("Remove %1 from Liked", row.title);
+                                    clicked => { root.unlike(row.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 ListView {
                     visible: root.showing-up-next;
                     for row[index] in root.upcoming: Rectangle {
@@ -1308,7 +1411,7 @@ export component MainWindow inherits Window {
                                 opacity: 0.85;
                             }
                             if row.from-playlist: Label {
-                                text: root.genre != "" ? root.genre : Tr.tr("playlist");
+                                text: root.source != "" ? root.source : Tr.tr("playlist");
                                 color: Theme.accent;
                                 font-size: 12px;
                             }
@@ -1362,6 +1465,14 @@ export component MainWindow inherits Window {
                         Row {
                             Label { text: "X"; color: Theme.accent; font-weight: 600; }
                             Label { text: Tr.tr("Never play this track again"); }
+                        }
+                        Row {
+                            Label { text: "H"; color: Theme.accent; font-weight: 600; }
+                            Label { text: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track"); }
+                        }
+                        Row {
+                            Label { text: "F"; color: Theme.accent; font-weight: 600; }
+                            Label { text: Tr.tr("Liked songs and their radio"); }
                         }
                         Row {
                             Label { text: "← →"; color: Theme.accent; font-weight: 600; }

@@ -140,6 +140,28 @@ fn queue_edges() {
 }
 
 #[test]
+fn seeds_come_and_go_within_a_pass() {
+    let songs: Vec<Track> = ["a", "b", "c", "d"].iter().map(|id| Track::new(*id, *id, "")).collect();
+    for seed in 0..20 {
+        let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::new(seed));
+        radio.set_seeds(songs.clone());
+        let mut led: Vec<String> = (0..2).filter_map(|_| radio.next_seed().map(|t| t.id.clone())).collect();
+        // One that had its turn goes, one that waits for it goes, and a new one joins.
+        let waiting = songs.iter().map(|t| t.id.clone()).find(|id| !led.contains(id)).unwrap_or_default();
+        assert!(radio.remove_seed(&led[0]) && radio.remove_seed(&waiting));
+        assert!(!radio.remove_seed("unknown"));
+        radio.add_seed(Track::new("e", "e", ""));
+        led.extend((0..2).filter_map(|_| radio.next_seed().map(|t| t.id.clone())));
+        assert_eq!(radio.cycle(), 0);
+        led.push(waiting);
+        led.sort();
+        assert_eq!(led, ["a", "b", "c", "d", "e"]);
+        radio.next_seed();
+        assert_eq!(radio.cycle(), 1);
+    }
+}
+
+#[test]
 fn chain_start_and_going_back() {
     // A searched song starts its own chain and leads the queue once.
     let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(3));

@@ -161,6 +161,8 @@ pub fn track(snapshot: &Snapshot) -> String {
 pub fn mode(snapshot: &Snapshot) -> String {
     if snapshot.chain {
         "radio from a searched song".into()
+    } else if snapshot.likes_radio {
+        "liked songs".into()
     } else if !snapshot.genre.is_empty() {
         format!("mood or genre: {}", snapshot.genre)
     } else if !snapshot.playlist_url.is_empty() {

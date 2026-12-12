@@ -17,6 +17,7 @@ use drift_core::{Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tr
 use serde_json::{Value, json};
 
 use crate::i18n::{I18n, arg};
+use crate::likes::Likes;
 use crate::mpv::{self, Failure};
 use crate::net::Request;
 use crate::settings;
@@ -68,6 +69,8 @@ const PREFETCH: usize = 3;
 const STREAM_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 /// How many more links a track gets when YouTube refuses the one yt-dlp found.
 const MORE_LINKS: u32 = 2;
+/// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
+const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
 const NORMALIZE: &str = "dynaudnorm=r=0.15";
 
@@ -118,6 +121,14 @@ pub enum Command {
     Previous,
     /// Skip this track and keep it out of every radio.
     Dislike,
+    /// Likes the current track, or takes its like back.
+    ToggleLike,
+    /// Takes back the like of the song with this id.
+    Unlike(String),
+    /// Radio from the liked songs, in turn.
+    PlayLikes,
+    /// Endless radio of songs like this liked one, by its id.
+    PlayLiked(String),
     /// Plays this track from Up next and rebuilds Up next from its radio.
     PlayQueued(usize),
     /// Jump by this many seconds.
@@ -172,7 +183,7 @@ pub mod changed {
     pub const ERROR: u32 = 1 << 8;
     /// The moods and genres, or their loading.
     pub const GENRES: u32 = 1 << 9;
-    /// The mood or genre playing.
+    /// The mood or genre playing, or whether the liked songs are.
     pub const GENRE: u32 = 1 << 10;
     /// Loudness leveling.
     pub const NORMALIZE: u32 = 1 << 11;
@@ -186,6 +197,8 @@ pub mod changed {
     pub const COOKIES: u32 = 1 << 15;
     /// Repeating the current track.
     pub const REPEAT: u32 = 1 << 16;
+    /// The liked songs.
+    pub const LIKES: u32 = 1 << 17;
 }
 
 /// What the window shows: a copy, swapped whole on each change. The lists
@@ -224,6 +237,12 @@ pub struct Snapshot {
     pub loading_genres: bool,
     /// The mood or genre the radio plays, empty for a playlist or a song.
     pub genre: String,
+    /// The liked songs, the newest like first.
+    pub likes: Arc<Vec<Track>>,
+    /// The current track is one of them.
+    pub liked: bool,
+    /// The radio plays from them.
+    pub likes_radio: bool,
     /// The playlist link last started.
     pub playlist_url: String,
     /// `Previous` has somewhere to go.
@@ -347,6 +366,9 @@ pub struct Backend<I: Io> {
     genre: Genre,
     genre_playlists: Vec<String>,
     genre_seeds: Vec<Track>,
+    likes: Likes,
+    /// The liked songs lead the radio.
+    likes_radio: bool,
     results: Vec<Track>,
     playlists: Vec<Playlist>,
 
@@ -444,6 +466,8 @@ impl<I: Io> Backend<I> {
             genre: Genre::default(),
             genre_playlists: Vec::new(),
             genre_seeds: Vec::new(),
+            likes: Likes::in_memory(),
+            likes_radio: false,
             results: Vec::new(),
             playlists: Vec::new(),
             resolving: None,
@@ -490,6 +514,12 @@ impl<I: Io> Backend<I> {
         backend.io.mpv_command(json!(["set_property", "loop-file", loop_file(repeat)]));
         backend.apply_cookies();
         backend
+    }
+
+    /// The liked songs, as their file left them; without this they are empty and never saved.
+    pub fn set_likes(&mut self, likes: Likes) {
+        self.likes = likes;
+        self.emit(changed::LIKES);
     }
 
     /// The effects, for tests.
@@ -549,6 +579,8 @@ impl<I: Io> Backend<I> {
                 | Command::SetVolume(_)
                 | Command::SetNormalize(_)
                 | Command::SetRepeat(_)
+                | Command::ToggleLike
+                | Command::Unlike(_)
         );
         if self.demo && !local {
             return;
@@ -570,6 +602,10 @@ impl<I: Io> Backend<I> {
             Command::Next => self.next(),
             Command::Previous => self.previous(),
             Command::Dislike => self.dislike(),
+            Command::ToggleLike => self.toggle_like(),
+            Command::Unlike(id) => self.unlike(&id),
+            Command::PlayLikes => self.play_likes(),
+            Command::PlayLiked(id) => self.play_liked(&id),
             Command::PlayQueued(index) => self.play_queued(index),
             Command::Seek(seconds) => self.seek(seconds),
             Command::SeekTo(seconds) => self.seek_to(seconds),
@@ -580,7 +616,7 @@ impl<I: Io> Backend<I> {
             Command::NextBrowser => self.next_browser(),
             Command::SetLanguage(language) => self.set_language(&language),
             Command::PlayUrl(url) => {
-                self.current = Track::new("file", url.clone(), "");
+                self.current = Track::new(FILE, url.clone(), "");
                 self.loaded_stream = true;
                 self.io.mpv_load(&url);
                 self.emit(changed::CURRENT | changed::PLAYING);
@@ -616,6 +652,9 @@ impl<I: Io> Backend<I> {
             self.current.title.clone_from(&self.radio.current().title);
             self.current.artist.clone_from(&self.radio.current().artist);
             self.emit(changed::CURRENT);
+            if self.likes.name(&self.current) {
+                self.emit(changed::LIKES);
+            }
         }
         self.queue_changed();
     }
@@ -672,6 +711,9 @@ impl<I: Io> Backend<I> {
             genres: if share(changed::GENRES) { Arc::clone(&previous.genres) } else { Arc::new(self.genre_sections()) },
             loading_genres: self.genres_request.is_some(),
             genre: self.genre.title.clone(),
+            likes: Arc::clone(self.likes.tracks()),
+            liked: self.likes.get(&self.current.id).is_some(),
+            likes_radio: self.likes_radio,
             playlist_url: self.playlist_url.clone(),
             has_previous: !self.history.is_empty(),
             chain: self.chain,
@@ -756,7 +798,8 @@ impl<I: Io> Backend<I> {
         self.genre_request = None;
         self.genre_playlists.clear();
         self.genre_seeds.clear();
-        if !std::mem::take(&mut self.genre).title.is_empty() {
+        let likes_radio = std::mem::take(&mut self.likes_radio);
+        if !std::mem::take(&mut self.genre).title.is_empty() || likes_radio {
             self.emit(changed::GENRE);
         }
         self.set_seeds(Vec::new());
@@ -1012,7 +1055,7 @@ impl<I: Io> Backend<I> {
     }
 
     fn resume(&mut self) {
-        let (saved, from_playlist, position, saved_genre, chain) = {
+        let (saved, from_playlist, position, saved_genre, chain, likes_radio) = {
             let s = self.settings.lock();
             (
                 s.strings("last/track"),
@@ -1020,6 +1063,7 @@ impl<I: Io> Backend<I> {
                 s.int("last/position", 0),
                 s.strings("last/genre"),
                 s.bool("last/chain", true),
+                s.bool("last/likes", false),
             )
         };
         if saved.len() != 3 || saved[0].is_empty() {
@@ -1043,17 +1087,22 @@ impl<I: Io> Backend<I> {
         };
         let has_genre = !genre.title.is_empty()
             && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty());
-        if chain || (!has_genre && self.playlist_url.is_empty()) {
+        let nothing_to_resume =
+            if likes_radio { self.likes.tracks().is_empty() } else { !has_genre && self.playlist_url.is_empty() };
+        if chain || nothing_to_resume {
             self.play_song(track);
         } else {
             // The track plays while the playlist or genre loads, whose songs then follow it.
-            if has_genre {
+            if likes_radio {
+                self.lead_with_likes();
+            } else if has_genre {
                 self.start_genre(genre);
+                self.resuming = true;
             } else {
                 let url = self.playlist_url.clone();
                 self.start(&url);
+                self.resuming = true;
             }
-            self.resuming = true;
             self.radio.mark_seen(&track);
             self.radio.push_back(track);
             self.play_next();
@@ -1074,6 +1123,71 @@ impl<I: Io> Backend<I> {
         self.radio.set_chain_seed(song);
         self.waiting = true;
         self.refill();
+    }
+
+    /// The liked songs become the radio's, with nothing of it queued yet.
+    fn lead_with_likes(&mut self) {
+        self.clear_results();
+        self.reset();
+        self.likes_radio = true;
+        self.emit(changed::GENRE);
+        let seeds = self.likes.tracks().iter().cloned().map(|track| Track { from_playlist: true, ..track }).collect();
+        self.set_seeds(seeds);
+    }
+
+    fn play_likes(&mut self) {
+        if self.likes.tracks().is_empty() {
+            return;
+        }
+        self.lead_with_likes();
+        self.waiting = true;
+        self.refill();
+    }
+
+    fn play_liked(&mut self, id: &str) {
+        if let Some(song) = self.likes.get(id).cloned() {
+            self.play_song(song);
+        }
+    }
+
+    fn toggle_like(&mut self) {
+        let mut track = self.current.clone();
+        if track.id.is_empty() || track.id == FILE {
+            return;
+        }
+        if self.likes.get(&track.id).is_some() {
+            self.unlike(&track.id);
+            return;
+        }
+        track.from_playlist = false;
+        // A track from a link or the last run came without its length; mpv knows it by now.
+        if track.duration <= 0.0 {
+            track.duration = self.duration as f64;
+        }
+        if self.radio.undislike(&track.id) {
+            self.save_dislikes();
+        }
+        self.likes.add(track.clone());
+        if self.likes_radio {
+            // The last song unliked went on leading the radio alone; this one takes over, unless it is that song.
+            let unliked = self.radio.seeds().iter().find(|seed| self.likes.get(&seed.id).is_none()).cloned();
+            if self.radio.seeds().iter().all(|seed| seed.id != track.id) {
+                self.radio.add_seed(Track { from_playlist: true, ..track });
+            }
+            if let Some(unliked) = unliked {
+                self.radio.remove_seed(&unliked.id);
+            }
+        }
+        self.emit(changed::LIKES);
+    }
+
+    fn unlike(&mut self, id: &str) {
+        if self.likes.remove(id) {
+            if self.likes_radio {
+                self.radio.remove_seed(id);
+            }
+            self.emit(changed::LIKES);
+        }
     }
 
     fn save_dislikes(&mut self) {
@@ -1287,6 +1401,7 @@ impl<I: Io> Backend<I> {
                 ("last/track", json!([c.id, c.title, c.artist])),
                 ("last/fromPlaylist", json!(c.from_playlist)),
                 ("last/chain", json!(self.chain)),
+                ("last/likes", json!(self.likes_radio)),
                 ("last/position", json!(0)),
             ];
             let mut remove = Vec::new();
@@ -1845,6 +1960,7 @@ impl<I: Io> Backend<I> {
             return;
         }
         let id = self.current.id.clone();
+        self.unlike(&id);
         self.radio.dislike(id);
         self.save_dislikes();
         self.next();
@@ -1979,6 +2095,9 @@ impl<I: Io> Backend<I> {
             })
             .collect();
         self.query = "demo".into();
+        for i in [12, 8, 5, 2, 0] {
+            self.likes.add(Track { from_playlist: false, ..track(i) });
+        }
         let genre = |section: &str, title: &str| Genre {
             title: title.into(),
             section: section.into(),
@@ -2205,6 +2324,8 @@ impl Handle {
         let demo = options.demo.is_some();
         if let Some(cover) = options.demo {
             backend.demo(cover);
+        } else {
+            backend.set_likes(Likes::open());
         }
         let shared = Arc::clone(&snapshot);
         let thread = thread::Builder::new()
