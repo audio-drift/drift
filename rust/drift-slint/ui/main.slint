@@ -7,7 +7,7 @@
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
 
-import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // What the tabs under the player show.
 export enum Section { up-next, genres, liked, results }
@@ -46,6 +46,7 @@ export struct ThemeCard {
     surface: color,
     accent: color,
     text: color,
+    text-muted: color,
 }
 
 export struct GenreSection {
@@ -66,6 +67,20 @@ export global Theme {
     in property <color> control: #2c2c31;
     in property <color> control-hover: #38383e;
     in property <color> text: #ffffff;
+    // Secondary text (the artist, headings, hints) and the faintest (lengths, the status).
+    in property <color> text-muted: #ffffffa6;
+    in property <color> text-faint: #ffffff80;
+    // The search field's background, and selected text in it.
+    in property <color> input: #ffffff0f;
+    in property <color> selection: #ffd60a;
+    in property <color> selection-text: black;
+    // Borders and lines; the bars' empty and filled parts (the volume's own, as it isn't the accent); a liked track's heart.
+    in property <color> border: #ffffff14;
+    in property <color> track: #ffffff1f;
+    in property <color> progress: #ffd60a;
+    in property <color> volume-fill: #ffffffcc;
+    in property <color> volume-knob: #ffffff;
+    in property <color> like: #ffd60a;
     in property <color> error: #ff6b6b;
     // The picture under the window's controls, and how much of the background colour lies over it.
     in property <image> backdrop;
@@ -75,8 +90,6 @@ export global Theme {
     out property <color> hover-soft: self.text.with-alpha(0.04);
     out property <color> hover: self.text.with-alpha(0.07);
     out property <color> pressed: self.text.with-alpha(0.14);
-    out property <color> track: self.text.with-alpha(0.12);
-    out property <color> line: self.text.with-alpha(0.08);
     out property <color> disabled: self.text.with-alpha(0.3);
 }
 
@@ -99,6 +112,146 @@ export global Tr {
 component Label inherits Text {
     color: Theme.text;
     vertical-alignment: center;
+}
+
+// The search field. std-widgets' LineEdit takes its colours from the style alone,
+// so this one is drawn here, in the theme's: its text, background and selection.
+component SearchField inherits Rectangle {
+    in property <string> placeholder-text;
+    in-out property <string> text <=> input.text;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted();
+
+    public function select-all() {
+        input.select-all();
+    }
+
+    min-width: 160px;
+    height: 36px;
+    horizontal-stretch: 1;
+    border-radius: min(Theme.radius, 8px);
+    background: Theme.input;
+    border-width: 1px;
+    border-color: Theme.border;
+    forward-focus: input;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 4px;
+
+        area := Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                vertical-alignment: center;
+                text: root.text == "" && input.preedit-text == "" ? root.placeholder-text : "";
+                color: Theme.text-muted;
+                font-size: input.font-size;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            ContextMenuArea {
+                Menu {
+                    MenuItem {
+                        title: Tr.tr("Undo");
+                        activated => { input.undo(); }
+                    }
+                    MenuItem {
+                        title: Tr.tr("Redo");
+                        activated => { input.redo(); }
+                    }
+                    MenuSeparator { }
+                    MenuItem {
+                        title: Tr.tr("Cut");
+                        enabled: input.has-selection;
+                        activated => { input.cut(); }
+                    }
+                    MenuItem {
+                        title: Tr.tr("Copy");
+                        enabled: input.has-selection;
+                        activated => { input.copy(); }
+                    }
+                    MenuItem {
+                        title: Tr.tr("Paste");
+                        activated => { input.paste(); }
+                    }
+                    MenuItem {
+                        title: Tr.tr("Select all");
+                        enabled: root.text != "";
+                        activated => { input.select-all(); }
+                    }
+                }
+
+                // Wider than the field when the text is: it slides to keep the cursor in sight.
+                input := TextInput {
+                    property <length> computed-x;
+
+                    x: min(0px, max(area.width - self.width - self.text-cursor-width, self.computed-x));
+                    width: max(area.width - self.text-cursor-width, self.preferred-width);
+                    height: 100%;
+                    vertical-alignment: center;
+                    single-line: true;
+                    color: Theme.text;
+                    selection-background-color: Theme.selection;
+                    selection-foreground-color: Theme.selection-text;
+                    accessible-placeholder-text: root.placeholder-text;
+
+                    cursor-position-changed(position) => {
+                        if position.x + self.computed-x < 0px {
+                            self.computed-x = -position.x;
+                        } else if position.x + self.computed-x > area.width - self.text-cursor-width {
+                            self.computed-x = area.width - position.x - self.text-cursor-width;
+                        }
+                    }
+                    accepted => { root.accepted(); }
+                }
+            }
+        }
+
+        // Clears the field, while it has focus and something in it.
+        if root.text != "" && input.has-focus: Rectangle {
+            width: 24px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: min(Theme.radius, self.height / 2);
+            background: clear.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: Tr.tr("Clear");
+
+            Path {
+                width: 8px;
+                height: 8px;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                commands: "M 0 0 L 10 10 M 10 0 L 0 10";
+                stroke: clear.has-hover ? Theme.text : Theme.text-muted;
+                stroke-width: 1.5px;
+            }
+
+            clear := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.text = "";
+                    input.focus();
+                }
+            }
+        }
+    }
+
+    // The accent under the field while it has focus, as LineEdit's.
+    if input.has-focus: Rectangle {
+        x: max(parent.border-radius, 4px);
+        y: parent.height - self.height;
+        width: parent.width - 2 * self.x;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
 }
 
 // Material's buttons without their shadows: raised (`solid`), accent-filled
@@ -152,7 +305,7 @@ component Tab inherits Rectangle {
     label := Text {
         text: root.text;
         font-weight: 500;
-        color: root.current ? Theme.accent : Theme.text.with-alpha(0.7);
+        color: root.current ? Theme.accent : Theme.text-muted;
         overflow: elide;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -227,13 +380,14 @@ component IconButton inherits Rectangle {
     in property <bool> primary;
     // A toggle that is on: drawn in the accent.
     in property <bool> active;
+    in property <color> active-color: Theme.accent;
     in property <bool> enabled: true;
     in property <string> tip;
     in property <string> key;
     in property <int> tip-align;
     callback clicked;
 
-    property <color> ink: !root.enabled ? Theme.disabled : root.primary ? Theme.accent-foreground : root.active ? Theme.accent : Theme.text;
+    property <color> ink: !root.enabled ? Theme.disabled : root.primary ? Theme.accent-foreground : root.active ? root.active-color : Theme.text;
 
     width: root.primary ? 56px : 36px;
     height: 36px;
@@ -337,7 +491,7 @@ component VolumeControl inherits Rectangle {
                 width: parent.width * root.fraction;
                 height: 4px;
                 border-radius: 2px;
-                background: Theme.text.with-alpha(0.8);
+                background: Theme.volume-fill;
             }
             if bar-touch.has-hover || bar-touch.pressed: Rectangle {
                 x: parent.width * root.fraction - self.width / 2;
@@ -345,7 +499,7 @@ component VolumeControl inherits Rectangle {
                 width: 12px;
                 height: 12px;
                 border-radius: 6px;
-                background: Theme.text;
+                background: Theme.volume-knob;
             }
 
             bar-touch := TouchArea {
@@ -366,8 +520,7 @@ component VolumeControl inherits Rectangle {
         Text {
             width: 36px;
             text: root.volume + "%";
-            color: Theme.text;
-            opacity: 0.6;
+            color: Theme.text-muted;
             horizontal-alignment: right;
             vertical-alignment: center;
         }
@@ -429,7 +582,7 @@ component SeekBar inherits Rectangle {
         width: root.width * root.fraction;
         height: 4px;
         border-radius: 2px;
-        background: root.enabled ? Theme.accent : Theme.track;
+        background: root.enabled ? Theme.progress : Theme.track;
     }
 
     if root.enabled: Rectangle {
@@ -438,7 +591,7 @@ component SeekBar inherits Rectangle {
         width: touch.pressed ? 20px : 16px;
         height: self.width;
         border-radius: self.width / 2;
-        background: Theme.accent;
+        background: Theme.progress;
     }
 
     touch := TouchArea {
@@ -470,7 +623,7 @@ component ThemeSwatch inherits Rectangle {
     border-radius: min(Theme.radius, 8px);
     background: root.theme.background;
     border-width: root.current ? 2px : 1px;
-    border-color: root.current ? Theme.accent : touch.has-hover ? Theme.text.with-alpha(0.4) : Theme.track;
+    border-color: root.current ? Theme.accent : touch.has-hover ? Theme.text.with-alpha(0.4) : Theme.border;
     clip: true;
     accessible-role: button;
     accessible-label: root.theme.name;
@@ -491,7 +644,7 @@ component ThemeSwatch inherits Rectangle {
         width: 64px;
         height: 6px;
         border-radius: 3px;
-        background: root.theme.text.with-alpha(0.85);
+        background: root.theme.text;
     }
     Rectangle {
         x: 54px;
@@ -499,7 +652,7 @@ component ThemeSwatch inherits Rectangle {
         width: 40px;
         height: 6px;
         border-radius: 3px;
-        background: root.theme.text.with-alpha(0.35);
+        background: root.theme.text-muted;
     }
     Rectangle {
         x: 54px;
@@ -562,7 +715,7 @@ component Slider inherits Rectangle {
         width: root.width * root.fraction;
         height: 4px;
         border-radius: 2px;
-        background: Theme.accent;
+        background: Theme.progress;
     }
     Rectangle {
         x: root.width * root.fraction - self.width / 2;
@@ -570,7 +723,7 @@ component Slider inherits Rectangle {
         width: touch.pressed ? 18px : 14px;
         height: self.width;
         border-radius: self.width / 2;
-        background: Theme.accent;
+        background: Theme.progress;
     }
 
     touch := TouchArea {
@@ -598,7 +751,7 @@ component Slider inherits Rectangle {
 
 component Clock inherits Label {
     width: 44px;
-    opacity: 0.7;
+    color: Theme.text-muted;
 }
 
 export component MainWindow inherits Window {
@@ -908,8 +1061,7 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 spacing: 12px;
 
-                field := LineEdit {
-                    horizontal-stretch: 1;
+                field := SearchField {
                     placeholder-text: Tr.tr("Playlist link or song search");
                     accepted => { root.do-submit(); }
                 }
@@ -962,7 +1114,7 @@ export component MainWindow inherits Window {
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                     text: Tr.tr("Drift closed because of an error last time");
-                    opacity: 0.7;
+                    color: Theme.text-muted;
                     overflow: elide;
                 }
                 Button {
@@ -982,7 +1134,7 @@ export component MainWindow inherits Window {
                 Label {
                     horizontal-stretch: 1;
                     text: Tr.arg(root.update-ready ? "Drift %1 is ready to install" : "Drift %1 is out", root.update-version);
-                    opacity: 0.7;
+                    color: Theme.text-muted;
                     overflow: elide;
                 }
                 Button {
@@ -1031,7 +1183,7 @@ export component MainWindow inherits Window {
                             text: root.status;
                             horizontal-alignment: right;
                             font-size: 13px;
-                            opacity: 0.5;
+                            color: Theme.text-faint;
                             overflow: elide;
                         }
                     }
@@ -1049,14 +1201,14 @@ export component MainWindow inherits Window {
                         Label {
                             horizontal-stretch: 1;
                             text: root.artist;
-                            opacity: 0.7;
+                            color: Theme.text-muted;
                             overflow: elide;
                         }
                         // The stream's codec and bitrate.
                         if root.quality != "": Label {
                             text: root.quality;
                             font-size: 13px;
-                            opacity: 0.5;
+                            color: Theme.text-faint;
                         }
                     }
 
@@ -1120,6 +1272,7 @@ export component MainWindow inherits Window {
                             icon: root.liked ? self.heart : "";
                             outline: self.heart;
                             active: root.liked;
+                            active-color: Theme.like;
                             enabled: root.has-track;
                             tip: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track");
                             key: "H";
@@ -1193,7 +1346,7 @@ export component MainWindow inherits Window {
                 }
                 Rectangle {
                     height: 1px;
-                    background: Theme.line;
+                    background: Theme.border;
                 }
             }
 
@@ -1214,7 +1367,7 @@ export component MainWindow inherits Window {
                                 ? Tr.tr("Pick a playlist: its songs take turns, each followed by a couple like it")
                                 : Tr.tr("Pick a song to play endless radio like it");
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                             overflow: elide;
                         }
                         // The three playlists that match best, together, as one of the moods and genres.
@@ -1275,7 +1428,7 @@ export component MainWindow inherits Window {
                                     }
                                     Label {
                                         text: row.length;
-                                        opacity: 0.5;
+                                        color: Theme.text-faint;
                                     }
                                 }
                             }
@@ -1295,7 +1448,7 @@ export component MainWindow inherits Window {
 
                         if root.loading-genres: Label {
                             text: Tr.tr("Loading moods and genres…");
-                            opacity: 0.5;
+                            color: Theme.text-faint;
                         }
 
                         for section in root.genres: VerticalLayout {
@@ -1304,7 +1457,7 @@ export component MainWindow inherits Window {
                             Label {
                                 text: section.title;
                                 font-size: 13px;
-                                opacity: 0.6;
+                                color: Theme.text-muted;
                             }
                             FlexboxLayout {
                                 spacing: 6px;
@@ -1323,7 +1476,7 @@ export component MainWindow inherits Window {
                             text: Tr.tr("Any other genre: search for it and open Playlists.");
                             wrap: word-wrap;
                             font-size: 13px;
-                            opacity: 0.5;
+                            color: Theme.text-faint;
                         }
                     }
                 }
@@ -1341,7 +1494,7 @@ export component MainWindow inherits Window {
                                 ? Tr.tr("Press H or the heart while a track plays to keep it here")
                                 : Tr.tr("Pick a song to play endless radio like it");
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                             overflow: elide;
                         }
                         // The liked songs take turns, each followed by a few like it.
@@ -1380,7 +1533,7 @@ export component MainWindow inherits Window {
                                 }
                                 Label {
                                     text: row.length;
-                                    opacity: 0.5;
+                                    color: Theme.text-faint;
                                 }
                                 remove := CloseButton {
                                     // The row's height, so a click just off the cross doesn't play the song.
@@ -1408,7 +1561,6 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                                 text: row.title + "  ·  " + row.artist;
                                 overflow: elide;
-                                opacity: 0.85;
                             }
                             if row.from-playlist: Label {
                                 text: root.source != "" ? root.source : Tr.tr("playlist");
@@ -1417,7 +1569,7 @@ export component MainWindow inherits Window {
                             }
                             Label {
                                 text: row.length;
-                                opacity: 0.5;
+                                color: Theme.text-faint;
                             }
                         }
                     }
@@ -1609,7 +1761,7 @@ export component MainWindow inherits Window {
                         Label {
                             text: Tr.tr("Theme");
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                         }
                         FlexboxLayout {
                             spacing: 8px;
@@ -1623,7 +1775,7 @@ export component MainWindow inherits Window {
                             text: Tr.tr("A theme is a CSS file. Copy one into the themes folder, change its colours, and it shows up here.");
                             wrap: word-wrap;
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                         }
                         HorizontalLayout {
                             spacing: 8px;
@@ -1643,7 +1795,7 @@ export component MainWindow inherits Window {
                         Label {
                             text: Tr.tr("Background");
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                         }
                         FlexboxLayout {
                             spacing: 8px;
@@ -1678,13 +1830,13 @@ export component MainWindow inherits Window {
                             text: root.background-file;
                             overflow: elide;
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                         }
                         if root.drops: Label {
                             text: Tr.tr("A picture can also be dropped onto the window.");
                             wrap: word-wrap;
                             font-size: 13px;
-                            opacity: 0.6;
+                            color: Theme.text-muted;
                         }
                         GridLayout {
                             spacing-horizontal: 16px;
@@ -1702,7 +1854,7 @@ export component MainWindow inherits Window {
                                     text: blur-slider.shown + " px";
                                     min-width: 48px;
                                     horizontal-alignment: right;
-                                    opacity: 0.6;
+                                    color: Theme.text-muted;
                                 }
                             }
                             Row {
@@ -1718,7 +1870,7 @@ export component MainWindow inherits Window {
                                 Label {
                                     text: dim-slider.shown + "%";
                                     horizontal-alignment: right;
-                                    opacity: 0.6;
+                                    color: Theme.text-muted;
                                 }
                             }
                         }
