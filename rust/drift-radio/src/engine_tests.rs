@@ -707,7 +707,7 @@ fn browsers_take_turns_and_are_saved() {
     let mut backend = fresh(&settings);
     assert!(backend.io().commands.contains(&json!(["set_property", "ytdl-raw-options", ""])));
     backend.command(Command::NextBrowser);
-    assert!(backend.error().contains("No browser"));
+    assert!(backend.error().is_empty() && backend.view().status.contains("No browser"));
     backend.io().browsers = vec!["firefox".into(), "chromium".into()];
     backend.command(Command::NextBrowser);
     assert!(backend.error().is_empty());
@@ -730,7 +730,7 @@ fn browsers_take_turns_and_are_saved() {
 }
 
 #[test]
-fn unreadable_cookies_are_dropped_for_the_run() {
+fn unreadable_cookies_are_dropped_without_an_error() {
     let settings = settings();
     settings.lock().set("cookies", "chrome");
     let mut backend = fresh(&settings);
@@ -740,12 +740,43 @@ fn unreadable_cookies_are_dropped_for_the_run() {
     let stderr =
         b"ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
-    // Tried again at once, without the sign-in, and the window says why.
+    // Tried again at once, without the sign-in, which nobody asked about just now.
     assert_eq!(backend.io().resolves, ["a", "a"]);
     assert_eq!(backend.io().cookies, "");
-    assert!(backend.error().contains("Chrome") && backend.error().contains("DPAPI"));
-    // The setting stays: the browser may work next time.
-    assert_eq!(settings.lock().string("cookies"), "chrome");
+    assert!(backend.error().is_empty() && backend.view().status.is_empty());
+    assert!(backend.view().cookies.is_empty());
+    // Chrome never gives them up on Windows, so the next launch doesn't try.
+    assert!(!settings.lock().contains("cookies"));
+}
+
+#[test]
+fn cookies_that_may_be_read_next_time_stay_chosen() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    backend.resolved_output(false, Vec::new(), b"ERROR: could not find firefox cookies database\n".to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.io().cookies, "");
+    assert!(backend.error().is_empty());
+    assert_eq!(settings.lock().string("cookies"), "firefox");
+}
+
+#[test]
+fn a_sign_in_just_chosen_is_said_not_to_work() {
+    let settings = settings();
+    let mut backend = fresh(&settings);
+    backend.io().browsers = vec!["chrome".into(), "edge".into()];
+    backend.command(Command::NextBrowser);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
+    backend.resolved_output(false, Vec::new(), b"ERROR: Failed to decrypt with DPAPI.\n".to_vec());
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.view().status, "The YouTube sign-in from Chrome didn't work, playing without it.");
+    assert!(backend.view().cookies.is_empty());
+    // S goes on to the next browser, not back to the one that failed.
+    backend.command(Command::NextBrowser);
+    assert_eq!(backend.io().cookies, "edge");
+    assert_eq!(settings.lock().string("cookies"), "edge");
 }
 
 #[test]
@@ -783,31 +814,12 @@ fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
     assert_eq!(backend.io().loads, ["https://stream/a"]);
     assert_eq!(backend.io().cookies, "");
     assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "ytdl-raw-options", ""])));
-    // An error an update of yt-dlp fixes: the window says so, and how.
-    assert_eq!(
-        backend.error(),
-        "yt-dlp seems out of date: YouTube won't play with it signed in through Firefox (The page needs to be \
-         reloaded.), so Drift plays without the sign-in for now. Update it with “sudo pacman -Syu yt-dlp”."
-    );
+    assert!(backend.error().is_empty());
     assert_eq!(settings.lock().string("cookies"), "firefox");
     // The next track goes without it from the start, and a failure there is no reason to try twice.
     assert_eq!(backend.io().resolves, ["a", "a", "b"]);
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
     assert_eq!(backend.io().resolves, ["a", "a", "b", "s"]);
-}
-
-#[test]
-fn a_sign_in_that_fails_for_its_own_reasons_is_said_to() {
-    let settings = settings();
-    settings.lock().set("cookies", "firefox");
-    let mut backend = fresh(&settings);
-    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
-    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] a: Account cookies are no longer valid.\n".to_vec());
-    backend.resolved(Some("https://stream/a"));
-    assert_eq!(
-        backend.error(),
-        "Couldn't use the YouTube sign-in from Firefox, playing without it: Account cookies are no longer valid."
-    );
 }
 
 #[test]

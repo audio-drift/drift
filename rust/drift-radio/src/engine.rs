@@ -399,8 +399,10 @@ pub struct Backend<I: Io> {
     repeat: bool,
     /// yt-dlp's name of the browser signed in through, the `cookies` setting.
     cookies: String,
-    /// Its cookies couldn't be read this run, so yt-dlp goes without them.
+    /// The sign-in didn't work this run, so yt-dlp goes without it.
     cookies_broken: bool,
+    /// It was turned on in this run, so the window says if it doesn't work.
+    cookies_chosen: bool,
     /// A track yt-dlp failed on signed in, being resolved again without the sign-in:
     /// that run's token, what the signed-in one said, and whether that said yt-dlp is out of date.
     signed_out_retry: Option<(u64, String, bool)>,
@@ -493,6 +495,7 @@ impl<I: Io> Backend<I> {
             repeat,
             cookies,
             cookies_broken: false,
+            cookies_chosen: false,
             signed_out_retry: None,
             ytdlp_outdated: false,
             ytdlp_updating: false,
@@ -719,7 +722,7 @@ impl<I: Io> Backend<I> {
             chain: self.chain,
             cover: self.cover.clone(),
             quality: self.quality.clone(),
-            cookies: tools::browser_name(&self.cookies).to_owned(),
+            cookies: if self.signed_in() { tools::browser_name(&self.cookies).to_owned() } else { String::new() },
             changed,
         }
     }
@@ -1516,8 +1519,8 @@ impl<I: Io> Backend<I> {
         if pending && !url.is_empty() {
             self.ytdlp_outdated = false;
         }
-        if let Some((_, cause, outdated)) = retry {
-            self.signed_out_retry_ended(id, !url.is_empty(), pending, &cause, outdated);
+        if retry.is_some() {
+            self.signed_out_retry_ended(id, !url.is_empty(), pending);
         }
         if refused && !url.is_empty() {
             if pending && self.another_link(id) {
@@ -1615,8 +1618,7 @@ impl<I: Io> Backend<I> {
     /// link the sign-in is what failed, and it is left off until the next launch, as cookies
     /// that can't be read are; if not, the track itself is the trouble, and the sign-in stays.
     /// A run ended for a skip (`pending` false) that found nothing says nothing either way.
-    /// If yt-dlp's error was one an update fixes, the window says to update it too.
-    fn signed_out_retry_ended(&mut self, id: &str, found: bool, pending: bool, cause: &str, outdated: bool) {
+    fn signed_out_retry_ended(&mut self, id: &str, found: bool, pending: bool) {
         if !found {
             if pending {
                 crate::log::note("yt-dlp", &format!("{id} failed without the sign-in too"));
@@ -1628,19 +1630,7 @@ impl<I: Io> Backend<I> {
             "yt-dlp",
             &format!("{id} resolved without the sign-in, which stays off until the next launch"),
         );
-        self.cookies_broken = true;
-        self.apply_cookies();
-        let browser = tools::browser_name(&self.cookies).to_owned();
-        let error = if outdated && self.ytdlp_latest {
-            let text = self.tr("YouTube won't play with yt-dlp signed in through %1, though it is the latest one (%2), so Drift plays without the sign-in for now.");
-            arg(&text, &[&browser, cause])
-        } else if outdated {
-            let text = self.tr("yt-dlp seems out of date: YouTube won't play with it signed in through %1 (%2), so Drift plays without the sign-in for now. Update it with “%3”.");
-            arg(&text, &[&browser, cause, &self.io.ytdlp_update()])
-        } else {
-            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, cause])
-        };
-        self.set_error(&error, false);
+        self.drop_sign_in();
     }
 
     /// yt-dlp failed in a way a newer one fixes: the window says how to update it, and keeps
@@ -1703,19 +1693,30 @@ impl<I: Io> Backend<I> {
         self.resolve_next();
     }
 
-    /// True if yt-dlp failed reading the browser's cookies: says so, and goes on without them.
+    /// True if yt-dlp failed reading the browser's cookies, and the radio goes on without them.
     fn cookies_unreadable(&mut self, stderr: &[u8]) -> bool {
-        if self.cookies.is_empty() || self.cookies_broken {
+        if !self.signed_in() {
             return false;
         }
         let Some(cause) = tools::cookie_error(stderr) else { return false };
+        // Chrome and the like on Windows keep theirs from every other app, so the next launch needn't try.
+        if cause.contains("DPAPI") {
+            self.settings.lock().remove("cookies");
+        }
+        self.drop_sign_in();
+        true
+    }
+
+    /// Plays on without the sign-in, which is an extra and no error: only who has just
+    /// turned it on is told, in passing. The log has why.
+    fn drop_sign_in(&mut self) {
         self.cookies_broken = true;
         self.apply_cookies();
-        let browser = tools::browser_name(&self.cookies).to_owned();
-        let error =
-            arg(&self.tr("Couldn't use the YouTube sign-in from %1, playing without it: %2"), &[&browser, &cause]);
-        self.set_error(&error, false);
-        true
+        if std::mem::take(&mut self.cookies_chosen) {
+            let status = self.tr("The YouTube sign-in from %1 didn't work, playing without it.");
+            self.set_status(&arg(&status, &[tools::browser_name(&self.cookies)]));
+        }
+        self.emit(changed::COOKIES);
     }
 
     /// Hands the browser to yt-dlp's runs and to mpv's, unless its cookies failed.
@@ -1729,7 +1730,7 @@ impl<I: Io> Backend<I> {
     fn next_browser(&mut self) {
         let browsers = self.io.browsers();
         if browsers.is_empty() {
-            self.set_error(&self.tr("No browser found to take the YouTube sign-in from."), false);
+            self.set_status(&self.tr("No browser found to take the YouTube sign-in from."));
             return;
         }
         // Off, then each browser in turn, then off again.
@@ -1740,6 +1741,7 @@ impl<I: Io> Backend<I> {
         };
         self.cookies = next;
         self.cookies_broken = false;
+        self.cookies_chosen = !self.cookies.is_empty();
         self.signed_out_retry = None;
         self.settings.lock().set("cookies", self.cookies.as_str());
         self.apply_cookies();

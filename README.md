@@ -120,8 +120,8 @@ browser first; the codec and bitrate of the track playing show beside the
 volume, so you can see it worked. Signed in, private playlists and Liked music
 (`https://music.youtube.com/playlist?list=LM`) load too.
 
-If the cookies can't be read, Drift says why and plays on without them until
-the next launch. On Windows, Chrome and Edge lock their cookies away from other
+If the sign-in doesn't work, Drift plays on without it until the next launch, and
+`drift.log` says why. On Windows, Chrome and Edge lock their cookies away from other
 apps, so use Firefox there. On Linux, Chromium-based browsers keep the key to
 their cookies in the keyring, which `yt-dlp` reaches with `python-secretstorage`.
 
@@ -195,6 +195,6 @@ To build by hand: `cargo build --release -p drift-slint` in `rust/` (MSVC
 toolchain), and put `mpv.exe` and `yt-dlp.exe` beside `drift.exe` (or on
 `PATH`).
 
-An installed Drift checks GitHub for a new release at launch and once a day,
+An installed Drift checks GitHub for a new release at launch and every six hours,
 downloads the installer, and offers "Restart and update"; the zip and the
 packages only point to the new release's page.
