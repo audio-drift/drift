@@ -76,7 +76,8 @@ pub fn tail_in(dir: &Path, count: usize) -> Vec<String> {
     }
     lines.extend(new.lines().map(str::to_owned));
     let skip = lines.len().saturating_sub(count);
-    lines.split_off(skip)
+    // An older Drift logged stream links whole.
+    lines.split_off(skip).iter().map(|line| cut_stream_links(line)).collect()
 }
 
 /// Where the log goes: the settings folder, nowhere, or (in tests) memory.
@@ -98,7 +99,23 @@ fn sink() -> &'static Mutex<Sink> {
     })
 }
 
+/// `text` with YouTube's stream links cut to their host: the rest of one holds the user's IP
+/// address, and the log ends up in public issues. yt-dlp names such a link without its host,
+/// as "videoplayback?expire=…".
+fn cut_stream_links(text: &str) -> String {
+    let cut = |word: &str| {
+        let host = word.find("googlevideo.com/").map(|at| at + "googlevideo.com/".len());
+        let end = host.or_else(|| word.find("videoplayback?").map(|at| at + "videoplayback?".len()))?;
+        let link = word.trim_end();
+        // "…&dur=173: Unable to download webpage", and the space or line end after the link.
+        let colon = if link.ends_with(':') { ":" } else { "" };
+        Some(format!("{}…{colon}{}", &word[..end], &word[link.len()..]))
+    };
+    text.split_inclusive(char::is_whitespace).map(|word| cut(word).unwrap_or_else(|| word.to_owned())).collect()
+}
+
 fn write(mut sink: MutexGuard<'_, Sink>, topic: &str, line: &str) {
+    let line = &cut_stream_links(line);
     match &mut *sink {
         Sink::Off => {}
         Sink::File(log) => log.note(topic, line),
@@ -265,6 +282,45 @@ mod tests {
             "   3: drift::app::App::show\n             at ./drift-slint/src/app.rs:42:7\n   4: main"
         );
         assert_eq!(from_the_panic("disabled backtrace"), "disabled backtrace");
+    }
+
+    #[test]
+    fn stream_links_lose_the_ip_address() {
+        let host = "https://rr1---sn-5ah5u8-unxel.googlevideo.com/";
+        assert_eq!(
+            cut_stream_links(&format!(
+                "stream: Failed to open {host}videoplayback?expire=1&ip=192.0.2.7&lsig=x%3D.\nnext"
+            )),
+            format!("stream: Failed to open {host}…\nnext")
+        );
+        assert_eq!(
+            cut_stream_links(
+                "ytdl_hook: ERROR: [generic] videoplayback?expire=1&ip=192.0.2.7&dur=173: Unable to download"
+            ),
+            "ytdl_hook: ERROR: [generic] videoplayback?…: Unable to download"
+        );
+        // A playlist of streams has it in its path.
+        assert_eq!(
+            cut_stream_links("at https://manifest.googlevideo.com/api/manifest/hls_playlist/ip/192.0.2.7/x"),
+            "at https://manifest.googlevideo.com/…"
+        );
+        let other = "ERROR: [youtube] a: Video unavailable  https://music.youtube.com/playlist?list=PL1";
+        assert_eq!(cut_stream_links(other), other);
+    }
+
+    #[test]
+    fn an_older_drift_s_log_is_read_without_its_links() {
+        let dir = temp("links");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(OLD), "[mpv] https://a.googlevideo.com/videoplayback?ip=192.0.2.7\n").unwrap();
+        assert_eq!(tail_in(&dir, 5), ["[mpv] https://a.googlevideo.com/…"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_is_written_without_its_links() {
+        note("links", "https://a.googlevideo.com/videoplayback?ip=192.0.2.7");
+        assert!(captured().contains(&"[links] https://a.googlevideo.com/…".to_owned()));
     }
 
     #[test]
