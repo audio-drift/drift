@@ -278,6 +278,10 @@ pub enum Message {
     /// The stream resolve with this token, for this video, ended; true if YouTube refuses the
     /// link it found ([`net::refuses_stream`](crate::net::refuses_stream)).
     Resolved(u64, String, Outcome, bool),
+    /// The links run with this token found one; it may go on to its next video.
+    Link(u64, Link),
+    /// The links run with this token ended.
+    LinksEnded(u64, Outcome),
     /// From mpv.
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup is over.
@@ -290,6 +294,19 @@ pub enum Message {
     YtdlpUpdated(tools::YtdlpUpdate),
 }
 
+/// A stream link [`Io::find_links`] found.
+#[derive(Clone, Debug)]
+pub struct Link {
+    /// The video's id.
+    pub id: String,
+    /// yt-dlp's "opus 144".
+    pub format: String,
+    /// The link.
+    pub url: String,
+    /// YouTube refuses it ([`net::refuses_stream`](crate::net::refuses_stream)).
+    pub refused: bool,
+}
+
 /// The engine's effects on the world.
 pub trait Io {
     /// Posts to YouTube Music; the answer comes as [`Message::Reply`].
@@ -300,6 +317,10 @@ pub trait Io {
     fn kill_fetch(&mut self);
     /// Runs `yt-dlp -g` for a video and tries the link it finds; the end comes as [`Message::Resolved`].
     fn resolve(&mut self, token: u64, id: &str);
+    /// Looks for the links of several videos in one yt-dlp, the quick way, which finds none for a few
+    /// videos that [`resolve`](Self::resolve) does. Each comes as [`Message::Link`] once it is found
+    /// and tried, in the order of `ids`, and the end as [`Message::LinksEnded`].
+    fn find_links(&mut self, token: u64, ids: &[String]);
     /// Signs yt-dlp's runs from now on in with this browser's cookies, none if empty.
     fn set_cookies(&mut self, browser: &str);
     /// The browsers yt-dlp could take cookies from, by its names for them.
@@ -309,7 +330,7 @@ pub trait Io {
     /// Runs `yt-dlp -U` on the yt-dlp that came with Drift, if there is one it may update
     /// (Windows'); how it went comes as [`Message::YtdlpUpdated`]. False if there is none.
     fn update_ytdlp(&mut self) -> bool;
-    /// Kills that run.
+    /// Kills the run of [`resolve`](Self::resolve) or [`find_links`](Self::find_links).
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
     fn mpv_command(&mut self, args: Value);
@@ -331,6 +352,23 @@ struct Stream {
     /// "Opus 256 kbps".
     quality: String,
     expiry: Instant,
+}
+
+/// A yt-dlp looking for stream links.
+struct Run {
+    token: u64,
+    /// The videos it hasn't answered for yet, in its order.
+    ids: Vec<String>,
+    started: Instant,
+}
+
+impl Run {
+    /// True if waiting for this run's link to `id` beats starting a run for it: each video before it
+    /// takes about a second, and a new run would spend again the time this one has run, on starting.
+    fn worth_waiting(&self, id: &str, now: Instant) -> bool {
+        let ahead = self.ids.iter().position(|i| i == id);
+        ahead.is_some_and(|ahead| now.duration_since(self.started).as_secs() >= ahead as u64)
+    }
 }
 
 /// What a genre request in flight is for.
@@ -372,10 +410,12 @@ pub struct Backend<I: Io> {
     results: Vec<Track>,
     playlists: Vec<Playlist>,
 
-    /// The token and video of the yt-dlp resolving a stream.
-    resolving: Option<(u64, String)>,
-    /// The video whose links YouTube refused last, and how many in a row.
-    refused_links: (String, u32),
+    /// The yt-dlp looking for stream links.
+    resolving: Option<Run>,
+    /// Videos [`Io::find_links`] found nothing for, each left to a [`Io::resolve`] of its own.
+    missed_links: HashSet<String>,
+    /// The videos whose links YouTube refused, and how many in a row.
+    refused_links: HashMap<String, u32>,
     streams: HashMap<String, Stream>,
     awaiting_stream: bool,
 
@@ -473,7 +513,8 @@ impl<I: Io> Backend<I> {
             results: Vec::new(),
             playlists: Vec::new(),
             resolving: None,
-            refused_links: Default::default(),
+            missed_links: HashSet::new(),
+            refused_links: HashMap::new(),
             streams: HashMap::new(),
             awaiting_stream: false,
             playlist_url,
@@ -550,6 +591,8 @@ impl<I: Io> Backend<I> {
             Message::Reply(token, result) => self.reply(token, result),
             Message::Fetched(token, outcome) => self.playlist_loaded(token, outcome),
             Message::Resolved(token, id, outcome, refused) => self.resolve_finished(token, &id, outcome, refused),
+            Message::Link(token, link) => self.link_found(token, link),
+            Message::LinksEnded(token, outcome) => self.links_ended(token, &outcome),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => self.refill(),
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
@@ -1461,15 +1504,74 @@ impl<I: Io> Backend<I> {
         self.io.mpv_command(json!(["set_property", "pause", false]));
         // The track playing comes first: the resolve for a later one is ended, and this one's starts at once
         // rather than once that yt-dlp has gone, which on a quick run of skips held each up by seconds.
-        if self.resolving.as_ref().is_some_and(|(_, id)| *id != self.current.id) {
-            self.resolving = None;
-            self.io.kill_resolve();
+        // One about to find this track's link too goes on.
+        if self.resolving.as_ref().is_some_and(|run| !run.worth_waiting(&self.current.id, now)) {
+            self.end_run();
         }
+    }
+
+    /// Kills the yt-dlp looking for links.
+    fn end_run(&mut self) {
+        self.resolving = None;
+        self.io.kill_resolve();
+    }
+
+    /// The links run found one. It goes through its videos in order, so those before this one it
+    /// found nothing for.
+    fn link_found(&mut self, token: u64, link: Link) {
+        let Link { id, format, mut url, refused } = link;
+        let run = self.resolving.as_mut().filter(|run| run.token == token);
+        let place = run.as_ref().and_then(|run| run.ids.iter().position(|i| *i == id));
+        let pending = place.is_some();
+        if let (Some(run), Some(place)) = (run, place) {
+            self.missed_links.extend(run.ids.drain(..=place).take(place));
+            self.ytdlp_outdated = false;
+        }
+        if self.awaiting_stream && self.missed_links.contains(&self.current.id) && pending {
+            // The run passed the track waiting by, so it needn't wait for the rest.
+            self.end_run();
+        }
+        let mut quality = self.quality_text(&format);
+        if refused {
+            // A killed run's refused link is no use, and says nothing about the next one.
+            if !pending {
+                return;
+            }
+            if self.another_link(&id) {
+                // The track waiting gets its other link at once, the rest once this run has ended.
+                if self.awaiting_stream && id == self.current.id {
+                    self.end_run();
+                }
+                self.resolve_next();
+                return;
+            }
+            // Out of tries, mpv gets the page, where its own yt-dlp finds one more.
+            url.clear();
+            quality.clear();
+        } else {
+            self.refused_links.remove(&id);
+        }
+        self.stream_resolved(&id, url, quality);
+    }
+
+    /// The links run ended. What it found nothing for goes to [`Io::resolve`], one by one, which
+    /// takes the slower way and judges what yt-dlp said of that one video.
+    fn links_ended(&mut self, token: u64, outcome: &Outcome) {
+        let Some(run) = self.resolving.take_if(|run| run.token == token) else { return };
+        if !run.ids.is_empty() {
+            let why = match outcome {
+                Outcome::FailedToStart => "couldn't start it".to_owned(),
+                Outcome::Finished { stderr, .. } => tools::site_error(stderr),
+            };
+            crate::log::note("yt-dlp", &format!("no quick link for {}: {why}", run.ids.join(", ")));
+            self.missed_links.extend(run.ids);
+        }
+        self.resolve_next();
     }
 
     fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome, refused: bool) {
         // A run killed for a skip fails too; only the one still wanted is worth noting.
-        let pending = self.resolving.as_ref().is_some_and(|(resolving, _)| *resolving == token);
+        let pending = self.resolving.as_ref().is_some_and(|run| run.token == token);
         let retry = self.signed_out_retry.take_if(|(retry, ..)| *retry == token);
         let mut age_restricted = false;
         let (mut url, mut quality) = match outcome {
@@ -1531,8 +1633,8 @@ impl<I: Io> Backend<I> {
             // Out of tries, mpv gets the page, where its own yt-dlp finds one more.
             url.clear();
             quality.clear();
-        } else if !url.is_empty() && self.refused_links.0 == id {
-            self.refused_links = Default::default();
+        } else if !url.is_empty() {
+            self.refused_links.remove(id);
         }
         if pending {
             self.resolving = None;
@@ -1549,15 +1651,13 @@ impl<I: Io> Backend<I> {
 
     /// YouTube refuses the link found for `id`: true if yt-dlp should look for another.
     fn another_link(&mut self, id: &str) -> bool {
-        if self.refused_links.0 != id {
-            self.refused_links = (id.to_owned(), 0);
-        }
-        self.refused_links.1 += 1;
-        let again = self.refused_links.1 <= MORE_LINKS;
+        let refused = self.refused_links.entry(id.to_owned()).or_default();
+        *refused += 1;
+        let again = *refused <= MORE_LINKS;
         let next = if again { "looking for another" } else { "leaving it to mpv" };
         crate::log::note("yt-dlp", &format!("{id}: YouTube refuses the link it found, {next}"));
         if !again {
-            self.refused_links = Default::default();
+            self.refused_links.remove(id);
         }
         again
     }
@@ -1610,7 +1710,7 @@ impl<I: Io> Backend<I> {
         self.io.set_cookies("");
         let token = self.token();
         self.io.resolve(token, id);
-        self.resolving = Some((token, id.to_owned()));
+        self.resolving = Some(Run { token, ids: vec![id.to_owned()], started: self.io.now() });
         self.signed_out_retry = Some((token, cause, outdated));
     }
 
@@ -1747,7 +1847,10 @@ impl<I: Io> Backend<I> {
         self.apply_cookies();
         self.set_error("", false);
         // Links resolved the other way are dropped, so the next tracks come signed in (or not).
-        // A resolve already running finishes the old way, for that one track.
+        // A yt-dlp already running is for several of them, and starts again the new way.
+        if self.resolving.is_some() {
+            self.end_run();
+        }
         let current = self.current.id.clone();
         self.streams.retain(|id, _| *id == current);
         let status = if self.cookies.is_empty() {
@@ -1787,32 +1890,40 @@ impl<I: Io> Backend<I> {
         if self.resolving.is_some() || self.demo || self.ytdlp_updating {
             return;
         }
-        let id = if self.awaiting_stream {
-            self.current.id.clone()
+        // Until a watch URL plays, mpv's own yt-dlp is running; a second one doubles the peak memory.
+        if !self.awaiting_stream && !self.current.id.is_empty() && !self.loaded_stream && self.position == 0 {
+            return;
+        }
+        // Only links a skip or P can still reach are worth keeping.
+        let now = self.io.now();
+        let (current, queue, history) = (&self.current, self.radio.queue(), &self.history);
+        let reachable =
+            |id: &str| id == current.id || queue.iter().any(|t| t.id == id) || history.iter().any(|t| t.id == id);
+        self.streams.retain(|id, stream| stream.expiry > now && reachable(id));
+        self.missed_links.retain(|id| reachable(id));
+        self.refused_links.retain(|id, _| reachable(id));
+        // The track waiting comes first.
+        let mut wanted: Vec<String> = self.awaiting_stream.then(|| current.id.clone()).into_iter().collect();
+        let next = queue.iter().take(PREFETCH).filter(|t| !self.streams.contains_key(&t.id));
+        wanted.extend(next.map(|t| t.id.clone()));
+        let Some(first) = wanted.first() else { return };
+        // Signed in, each goes the slower way, which finds every format a Premium account gets.
+        if self.signed_in() || self.missed_links.contains(first) {
+            wanted.truncate(1);
         } else {
-            // Until a watch URL plays, mpv's own yt-dlp is running; a second one doubles the peak memory.
-            if !self.current.id.is_empty() && !self.loaded_stream && self.position == 0 {
-                return;
-            }
-            // Only links a skip or P can still reach are worth keeping.
-            let now = self.io.now();
-            let (current, queue, history) = (&self.current, self.radio.queue(), &self.history);
-            self.streams.retain(|id, stream| {
-                stream.expiry > now
-                    && (*id == current.id || queue.iter().any(|t| t.id == *id) || history.iter().any(|t| t.id == *id))
-            });
-            match queue.iter().take(PREFETCH).find(|t| !self.streams.contains_key(&t.id)) {
-                Some(track) => track.id.clone(),
-                None => return,
-            }
-        };
+            wanted.retain(|id| !self.missed_links.contains(id));
+            let token = self.token();
+            self.io.find_links(token, &wanted);
+            self.resolving = Some(Run { token, ids: wanted, started: now });
+            return;
+        }
         if self.signed_out_retry.take().is_some() {
             // The run without the sign-in was ended for a skip; the next one signs in again.
             self.io.set_cookies(&self.cookies);
         }
         let token = self.token();
-        self.io.resolve(token, &id);
-        self.resolving = Some((token, id));
+        self.io.resolve(token, &wanted[0]);
+        self.resolving = Some(Run { token, ids: wanted, started: now });
     }
 
     fn track_ended(&mut self, failed: bool) {
@@ -2205,6 +2316,40 @@ impl Io for RealIo {
                 _ => false,
             };
             let _ = send.send(Message::Resolved(token, id, outcome, refused));
+        });
+    }
+
+    fn find_links(&mut self, token: u64, ids: &[String]) {
+        let (send, ended) = (self.send.clone(), self.send.clone());
+        // Without the HLS and DASH lists, which name no better audio but take a third of the time.
+        // A video that has nothing else fails here rather than play a lesser format.
+        let mut args = [
+            "-f",
+            "bestaudio",
+            "-O",
+            "%(id)s %(acodec)s %(abr)d",
+            "-O",
+            "urls",
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            "youtube:skip=hls,dash",
+            "--",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.extend(ids.iter().map(|id| tools::watch_url(id)));
+        let mut video = None;
+        let line = move |line: &str| {
+            if !line.starts_with("https://") {
+                video = line.split_once(' ').map(|(id, format)| (id.to_owned(), format.to_owned()));
+            } else if let Some((id, format)) = video.take() {
+                let refused = crate::net::refuses_stream(line);
+                let _ = send.send(Message::Link(token, Link { id, format, url: line.to_owned(), refused }));
+            }
+        };
+        self.resolve = tools::Job::ytdlp_lines(args, line, move |outcome| {
+            let _ = ended.send(Message::LinksEnded(token, outcome));
         });
     }
 

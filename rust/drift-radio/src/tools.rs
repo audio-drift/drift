@@ -4,7 +4,7 @@
 //! app opened from Finder or the Dock has a `PATH` without them.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -198,6 +198,15 @@ struct Running {
 impl Job {
     /// Runs yt-dlp with `args` and calls `done` with how it ended, on its thread.
     pub fn ytdlp(args: Vec<String>, done: impl FnOnce(Outcome) + Send + 'static) -> Self {
+        Self::ytdlp_lines(args, |_| {}, done)
+    }
+
+    /// The same, calling `line` with each line as yt-dlp prints it, all of them before `done`.
+    pub fn ytdlp_lines(
+        args: Vec<String>,
+        line: impl FnMut(&str) + Send + 'static,
+        done: impl FnOnce(Outcome) + Send + 'static,
+    ) -> Self {
         let job = Self::default();
         let slot = Arc::clone(&job.0);
         let spawned = command(&find("yt-dlp")).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
@@ -218,7 +227,7 @@ impl Job {
         });
         thread::spawn(move || {
             let errors = thread::spawn(move || read_all(stderr));
-            let stdout = read_all(stdout);
+            let stdout = read_lines(stdout, line);
             let stderr = errors.join().unwrap_or_default();
             let running = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             let success = running.and_then(|mut r| r.child.wait().ok()).is_some_and(|s| s.success());
@@ -305,6 +314,20 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
     let mut bytes = Vec::new();
     if let Some(mut pipe) = pipe {
         let _ = pipe.read_to_end(&mut bytes);
+    }
+    bytes
+}
+
+/// Reads all of `pipe`, calling `line` with each line as it comes, without its line break.
+fn read_lines(pipe: Option<impl Read>, mut line: impl FnMut(&str)) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(pipe) = pipe {
+        let mut pipe = BufReader::new(pipe);
+        let mut start = 0;
+        while pipe.read_until(b'\n', &mut bytes).is_ok_and(|read| read > 0) {
+            line(String::from_utf8_lossy(&bytes[start..]).trim_end());
+            start = bytes.len();
+        }
     }
     bytes
 }
@@ -528,6 +551,14 @@ mod tests {
         assert!(!age_restricted(
             b"WARNING: [youtube] a: This video is age-restricted\nERROR: [youtube] a: Private video\n"
         ));
+    }
+
+    #[test]
+    fn lines_come_one_by_one_and_whole() {
+        let mut lines = Vec::new();
+        let text = b"id opus 144\r\nhttps://a/b\n\nlast";
+        assert_eq!(read_lines(Some(&text[..]), |line| lines.push(line.to_owned())), text);
+        assert_eq!(lines, ["id opus 144", "https://a/b", "", "last"]);
     }
 
     #[test]

@@ -11,6 +11,8 @@ struct FakeIo {
     fetches: Vec<(u64, String)>,
     resolves: Vec<String>,
     resolve_tokens: Vec<u64>,
+    /// The quick runs for several tracks' links.
+    link_runs: Vec<(u64, Vec<String>)>,
     killed_resolves: usize,
     covers: Vec<String>,
     loads: Vec<String>,
@@ -37,6 +39,9 @@ impl Io for FakeIo {
     fn resolve(&mut self, token: u64, id: &str) {
         self.resolves.push(id.to_owned());
         self.resolve_tokens.push(token);
+    }
+    fn find_links(&mut self, token: u64, ids: &[String]) {
+        self.link_runs.push((token, ids.to_vec()));
     }
     fn kill_resolve(&mut self) {
         self.killed_resolves += 1;
@@ -95,8 +100,35 @@ impl Backend<FakeIo> {
         self.handle(Message::Reply(token, Err("Connection refused".into())));
     }
 
+    /// The last links run finds this link.
+    fn found(&mut self, id: &str, refused: bool) {
+        let token = self.io.link_runs.last().expect("a links run").0;
+        let link = Link { id: id.into(), format: "opus 144".into(), url: format!("https://stream/{id}"), refused };
+        self.handle(Message::Link(token, link));
+    }
+
+    /// The last links run ends.
+    fn links_run_ends(&mut self) {
+        let token = self.io.link_runs.last().expect("a links run").0;
+        self.handle(Message::LinksEnded(token, Outcome::Finished { success: true, stdout: vec![], stderr: vec![] }));
+    }
+
+    /// The tracks each links run was started for.
+    fn link_runs(&self) -> Vec<Vec<&str>> {
+        self.io.link_runs.iter().map(|(_, ids)| ids.iter().map(String::as_str).collect()).collect()
+    }
+
+    /// If a links run is on, it ends with nothing, which leaves its first track to a resolve.
+    fn no_quick_links(&mut self) {
+        let last = self.io.link_runs.last().map(|(token, _)| *token);
+        if self.resolving.as_ref().is_some_and(|run| Some(run.token) == last) {
+            self.links_run_ends();
+        }
+    }
+
     /// The last yt-dlp started ends, with this link or failing.
     fn resolved(&mut self, url: Option<&str>) {
+        self.no_quick_links();
         self.resolved_run(self.io.resolves.len() - 1, url);
     }
 
@@ -110,6 +142,7 @@ impl Backend<FakeIo> {
 
     /// The last yt-dlp started ends with a link YouTube refuses.
     fn resolved_refused(&mut self) {
+        self.no_quick_links();
         let index = self.io.resolves.len() - 1;
         let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
         let outcome = Outcome::Finished { success: true, stdout: b"https://stream/refused\n".to_vec(), stderr: vec![] };
@@ -118,6 +151,7 @@ impl Backend<FakeIo> {
 
     /// The last yt-dlp started ends with this output.
     fn resolved_output(&mut self, success: bool, stdout: Vec<u8>, stderr: Vec<u8>) {
+        self.no_quick_links();
         let index = self.io.resolves.len() - 1;
         let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
         self.handle(Message::Resolved(token, id, Outcome::Finished { success, stdout, stderr }, false));
@@ -398,9 +432,11 @@ fn a_failed_playlist_goes_into_the_log() {
 fn failed_stream_is_resolved_once() {
     let mut backend = fresh(&settings());
     backend.add_radio(&track("s", "Seed", "A"), &[track("blocked", "Blocked Song", "B")]);
-    assert_eq!(backend.io().resolves, ["blocked"]);
+    assert_eq!(backend.link_runs(), [["blocked"]]);
     backend.resolved(None);
-    assert_eq!(backend.io().resolves.len(), 1);
+    // Once the quick way, once the slower one, and never again.
+    assert_eq!(backend.link_runs().len(), 1);
+    assert_eq!(backend.io().resolves, ["blocked"]);
 }
 
 #[test]
@@ -448,23 +484,147 @@ fn skipping_loads_only_resolved_streams() {
     backend.command(Command::Next);
     assert_eq!(backend.current().id, "t3");
     assert_eq!(backend.io().killed_resolves, 2);
-    // Each skip starts the track's own yt-dlp at once, without waiting for the killed one to go.
-    assert_eq!(backend.io().resolves, ["t1", "t2", "t3"]);
-    backend.resolved_run(0, None);
-    backend.resolved_run(1, None);
-    assert_eq!(backend.io().resolves.len(), 3);
-    backend.resolved(Some("https://stream/t3"));
+    // Each skip starts a yt-dlp with the track first at once, without waiting for the killed one to go.
+    let runs = [vec!["t1", "t2", "t3"], vec!["t2", "t3", "t4", "t5"], vec!["t3", "t4", "t5", "s"]];
+    assert_eq!(backend.link_runs()[..3], runs);
+    backend.found("t3", false);
     assert_eq!(backend.io().loads, ["https://stream/t3"]);
-    // The next tracks are resolved while it plays, so skipping to them needs no yt-dlp.
-    backend.resolved(Some("https://stream/t4"));
-    backend.resolved(Some("https://stream/t5"));
-    assert_eq!(backend.io().resolves[..5], ["t1", "t2", "t3", "t4", "t5"]);
+    // The same one finds the next tracks while it plays, so skipping to them needs no yt-dlp.
+    backend.found("t4", false);
+    backend.found("t5", false);
     backend.command(Command::Next);
     backend.command(Command::Next);
     assert_eq!(backend.io().loads, ["https://stream/t3", "https://stream/t4", "https://stream/t5"]);
-    for id in ["t4", "t5"] {
-        assert_eq!(backend.io().resolves.iter().filter(|r| *r == id).count(), 1);
+    assert_eq!(backend.io().killed_resolves, 2);
+    assert!(backend.io().resolves.is_empty());
+}
+
+#[test]
+fn a_skip_waits_for_the_run_about_to_find_its_link() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.found("m0", false);
+    // m1 is the one yt-dlp is at: a new run would only start over.
+    backend.command(Command::Next);
+    assert!(backend.io().loads.len() == 1 && backend.io().killed_resolves == 0);
+    backend.found("m1", false);
+    assert_eq!(backend.io().loads, ["https://stream/m0", "https://stream/m1"]);
+    assert_eq!(backend.link_runs().len(), 1);
+    // Once it ends, the track that has come up since gets its link.
+    backend.found("m2", false);
+    backend.found("m3", false);
+    backend.links_run_ends();
+    assert_eq!(backend.link_runs()[1], ["m4"]);
+}
+
+#[test]
+fn a_run_is_worth_waiting_for_once_it_has_run_longer_than_the_tracks_ahead_take() {
+    let started = Instant::now();
+    let run = Run { token: 1, ids: ["a", "b", "c"].map(String::from).to_vec(), started };
+    let after = |seconds| started + Duration::from_secs(seconds);
+    assert!(run.worth_waiting("a", started));
+    assert!(!run.worth_waiting("c", after(1)));
+    assert!(run.worth_waiting("b", after(1)) && run.worth_waiting("c", after(2)));
+    assert!(!run.worth_waiting("d", after(60)));
+}
+
+#[test]
+fn a_track_the_quick_run_passes_by_is_resolved_at_once() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    // The next one's link came, so there is none for the track waiting; the rest can wait.
+    backend.found("m1", false);
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert_eq!(backend.io().resolves, ["m0"]);
+    assert!(backend.error().is_empty());
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    assert_eq!(backend.link_runs()[1], ["m2", "m3"]);
+}
+
+#[test]
+fn a_track_passed_by_is_resolved_at_once_though_the_next_link_is_refused() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.found("m1", true);
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert_eq!(backend.io().resolves, ["m0"]);
+    // m1 gets another link after it.
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.link_runs()[1], ["m1", "m2", "m3"]);
+}
+
+#[test]
+fn a_quick_link_refused_for_the_track_waiting_is_looked_for_again_at_once() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.found("m0", true);
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert_eq!(backend.link_runs()[1], ["m0", "m1", "m2", "m3"]);
+    backend.found("m0", false);
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    // Refused ahead of its turn, another is looked for once the run has ended.
+    backend.found("m1", true);
+    backend.found("m2", false);
+    backend.found("m3", false);
+    assert_eq!(backend.link_runs().len(), 2);
+    backend.links_run_ends();
+    assert_eq!(backend.link_runs()[2], ["m1"]);
+    assert!(backend.io().resolves.is_empty());
+}
+
+#[test]
+fn quick_links_refused_every_time_leave_the_track_to_its_page() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    for _ in 0..=MORE_LINKS {
+        assert!(backend.io().loads.is_empty());
+        backend.found("m0", true);
     }
+    assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
+}
+
+#[test]
+fn signed_in_each_track_gets_a_resolve_with_every_format() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.io().resolves, ["m0", "m1"]);
+    assert!(backend.link_runs().is_empty());
+}
+
+#[test]
+fn signing_in_ends_the_run_for_the_next_tracks() {
+    let mut backend = fresh(&settings());
+    backend.io().browsers = vec!["firefox".into()];
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.found("m0", false);
+    backend.command(Command::NextBrowser);
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert_eq!(backend.io().resolves, ["m1"]);
 }
 
 #[test]
@@ -668,14 +828,16 @@ fn a_killed_resolve_that_found_its_link_still_serves_previous() {
     backend.command(Command::TogglePause);
     backend.command(Command::Next);
     assert_eq!(backend.current().id, "m1");
-    assert_eq!(backend.io().resolves, ["m0", "m1"]);
+    assert_eq!(backend.link_runs().len(), 2);
     // m0's yt-dlp had its link before the kill reached it.
-    backend.resolved_run(0, Some("https://stream/m0"));
+    let token = backend.io().link_runs[0].0;
+    let url = "https://stream/m0".to_owned();
+    backend.handle(Message::Link(token, Link { id: "m0".into(), format: "opus 144".into(), url, refused: false }));
     assert!(backend.io().loads.is_empty());
     backend.command(Command::Previous);
     assert_eq!(backend.current().id, "m0");
     assert_eq!(backend.io().loads, ["https://stream/m0"]);
-    assert_eq!(backend.io().resolves.iter().filter(|r| *r == "m0").count(), 1);
+    assert_eq!(backend.link_runs().iter().filter(|run| run.contains(&"m0")).count(), 1);
 }
 
 #[test]
@@ -741,7 +903,7 @@ fn unreadable_cookies_are_dropped_without_an_error() {
         b"ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
     // Tried again at once, without the sign-in, which nobody asked about just now.
-    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.link_runs(), [["a"]]);
     assert_eq!(backend.io().cookies, "");
     assert!(backend.error().is_empty() && backend.view().status.is_empty());
     assert!(backend.view().cookies.is_empty());
@@ -756,7 +918,7 @@ fn cookies_that_may_be_read_next_time_stay_chosen() {
     let mut backend = fresh(&settings);
     backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B")]);
     backend.resolved_output(false, Vec::new(), b"ERROR: could not find firefox cookies database\n".to_vec());
-    assert_eq!(backend.io().resolves, ["a", "a"]);
+    assert_eq!(backend.link_runs(), [["a"]]);
     assert_eq!(backend.io().cookies, "");
     assert!(backend.error().is_empty());
     assert_eq!(settings.lock().string("cookies"), "firefox");
@@ -817,7 +979,7 @@ fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
     assert!(backend.error().is_empty());
     assert_eq!(settings.lock().string("cookies"), "firefox");
     // The next track goes without it from the start, and a failure there is no reason to try twice.
-    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+    assert_eq!(backend.link_runs(), [["b", "s"]]);
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
     assert_eq!(backend.io().resolves, ["a", "a", "b", "s"]);
 }
@@ -907,25 +1069,24 @@ fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
     backend.set_seeds(vec![seed.clone()]);
     backend.add_radio(&seed, &mix(6));
     backend.command(Command::TogglePause);
-    backend.resolved(Some("https://stream/m0"));
-    // The next track's yt-dlp runs first; the update waits for it to end.
-    assert_eq!(backend.io().resolves.len(), 2);
+    backend.found("m0", false);
+    // The yt-dlp finding the next tracks' links runs first; the update waits for it to end.
     backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
-    assert_eq!(backend.io().ytdlp_updates, 0);
     for i in 1..=PREFETCH {
-        backend.resolved(Some(&format!("https://stream/{i}")));
+        backend.found(&format!("m{i}"), false);
     }
-    assert_eq!(backend.io().resolves.len(), PREFETCH + 1);
     backend.handle(Message::Mpv(mpv::Event::Position(2.0)));
+    assert_eq!(backend.io().ytdlp_updates, 0);
+    backend.links_run_ends();
+    backend.handle(Message::Mpv(mpv::Event::Position(3.0)));
     assert_eq!(backend.io().ytdlp_updates, 1);
     // No yt-dlp starts while it is replaced.
-    let resolves = backend.io().resolves.len();
     backend.command(Command::Next);
     backend.command(Command::Next);
-    assert_eq!(backend.io().resolves.len(), resolves);
+    assert_eq!(backend.link_runs().len(), 1);
     backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
-    assert_eq!(backend.io().resolves.len(), resolves + 1);
-    backend.handle(Message::Mpv(mpv::Event::Position(3.0)));
+    assert_eq!(backend.link_runs().len(), 2);
+    backend.handle(Message::Mpv(mpv::Event::Position(4.0)));
     assert_eq!(backend.io().ytdlp_updates, 1);
 }
 
@@ -1003,13 +1164,13 @@ fn a_refused_link_of_a_skipped_track_is_not_kept() {
     backend.command(Command::TogglePause);
     backend.command(Command::Next);
     // The killed run for m0 had its link already, a refused one.
-    let token = backend.io().resolve_tokens[0];
-    let outcome = Outcome::Finished { success: true, stdout: b"https://stream/refused\n".to_vec(), stderr: vec![] };
-    backend.handle(Message::Resolved(token, "m0".into(), outcome, true));
-    assert_eq!(backend.io().resolves, ["m0", "m1"]);
+    let token = backend.io().link_runs[0].0;
+    let url = "https://stream/refused".to_owned();
+    backend.handle(Message::Link(token, Link { id: "m0".into(), format: "opus 144".into(), url, refused: true }));
+    assert_eq!(backend.link_runs().len(), 2);
     backend.command(Command::Previous);
     assert!(backend.io().loads.is_empty());
-    assert_eq!(backend.io().resolves, ["m0", "m1", "m0"]);
+    assert_eq!(backend.link_runs()[2][0], "m0");
 }
 
 const AGE: &[u8] =
