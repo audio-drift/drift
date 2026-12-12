@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,29 @@ const LATEST: &str = "https://api.github.com/repos/audio-drift/drift/releases/la
 const RELEASES: &str = "https://github.com/audio-drift/drift/releases/";
 /// The asset this platform updates from.
 pub const INSTALLER: &str = if cfg!(target_os = "macos") { "Drift-macos.dmg" } else { "Drift-setup-x64.exe" };
+
+/// How often releases are looked for: Drift stays in the tray for days.
+const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// A download still going after this is worth a link to the release page meanwhile.
+const SLOW: Duration = Duration::from_secs(60);
+
+/// How long to wait for the next look, after this many in a row came to nothing: a minute, as Drift
+/// may start with Windows before the network is up, then four times as long each time, up to an hour.
+fn next_look(failures: u32) -> Duration {
+    match failures {
+        0 => EVERY,
+        n => Duration::from_secs(4u64.saturating_pow(n - 1).min(60) * 60),
+    }
+}
+
+/// Waits by the clock on the wall: a long sleep doesn't count the time the computer itself slept.
+fn wait(time: Duration) {
+    let start = SystemTime::now();
+    // A clock set back ends the wait.
+    while let Some(left) = start.elapsed().ok().and_then(|elapsed| time.checked_sub(elapsed)).filter(|d| !d.is_zero()) {
+        thread::sleep(left.min(Duration::from_secs(60)));
+    }
+}
 
 /// A release as GitHub's API describes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,12 +200,20 @@ pub struct Offer {
     pub ready: bool,
 }
 
+/// Why an installer wasn't downloaded.
+enum DownloadError {
+    /// The connection failed, and may work the next minute.
+    Network(String),
+    /// The file is wrong or can't be written: no use getting all of it again soon.
+    File(String),
+}
+
 #[derive(Default)]
 struct State {
     offer: Offer,
+    /// The release on offer, and its installer if that is ready.
     release: Release,
     path: PathBuf,
-    busy: bool,
 }
 
 /// Follows the releases.
@@ -204,15 +235,16 @@ impl Updater {
         Self { version, settings, state: Arc::default(), changed: Arc::new(changed) }
     }
 
-    /// Looks five seconds from now, out of the way of the window and the first track, then once a day:
-    /// Drift stays in the tray for days.
+    /// Looks five seconds from now, out of the way of the window and the first track, then every few
+    /// hours, and sooner after a look that failed.
     pub fn start(&self) {
         let updater = self.clone();
         let _ = thread::Builder::new().name("updater".into()).spawn(move || {
             thread::sleep(Duration::from_secs(5));
+            let mut failures = 0;
             loop {
-                updater.check();
-                thread::sleep(Duration::from_secs(24 * 60 * 60));
+                failures = if updater.check() { 0 } else { failures + 1 };
+                wait(next_look(failures));
             }
         });
     }
@@ -274,122 +306,140 @@ impl Updater {
         }
     }
 
-    /// Asks GitHub for the latest release, on the calling thread.
-    pub fn check(&self) {
-        {
-            let mut state = self.lock();
-            if state.busy {
-                return;
-            }
-            state.busy = true;
-        }
+    /// Asks GitHub for the latest release and gets its installer, on the calling thread.
+    /// False if that failed on the way and is worth another try soon.
+    fn check(&self) -> bool {
         let answer = crate::net::get(LATEST, &self.user_agent(), Duration::from_secs(30))
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_vec().ok());
-        let release = answer.map(|json| parse_release(&json)).unwrap_or_default();
-        let (ready_already, same) = {
-            let state = self.lock();
-            (state.offer.ready, state.offer.ready && release.version == state.release.version)
+            .and_then(|mut response| response.body_mut().read_to_vec().map_err(|e| e.to_string()));
+        let release = match answer {
+            Ok(json) => parse_release(&json),
+            Err(e) => {
+                crate::log::note("update", &format!("couldn't look for a newer Drift: {e}"));
+                return false;
+            }
         };
-        // Nothing newer, or the one already waiting for the button.
-        if !is_newer(&release.version, self.version) || same {
-            self.lock().busy = false;
-            return;
+        if release.version.is_empty() {
+            crate::log::note("update", "GitHub's answer names no release");
+            return false;
         }
-        // Newer than the one on offer, which is withdrawn while this one downloads.
-        if ready_already {
-            self.set_offer(Offer::default());
+        self.found(release, installed(), |release, path| self.download(release, path))
+    }
+
+    /// Offers `release` if it is newer, with its installer if this copy can update itself (`installed`).
+    fn found(
+        &self,
+        release: Release,
+        installed: bool,
+        download: impl FnOnce(&Release, &Path) -> Result<(), DownloadError>,
+    ) -> bool {
+        if !is_newer(&release.version, self.version) {
+            crate::log::note("update", &format!("{} is the latest release", release.version));
+            return true;
+        }
+        {
+            let state = self.lock();
+            if state.offer.ready && state.release.version == release.version {
+                return true;
+            }
+        }
+        if !installed {
+            crate::log::note("update", &format!("{} is out", release.version));
+            self.offer_release(&release, None);
+            return true;
+        }
+        if release.installer.is_empty() {
+            // Its files are uploaded after the release is made.
+            crate::log::note("update", &format!("{} is out, its installer isn't there yet", release.version));
+            self.offer_release(&release, None);
+            return false;
         }
         let path = std::env::temp_dir().join(format!("Drift-{}-{INSTALLER}", release.version));
-        self.lock().release = release.clone();
-        self.lock().path.clone_from(&path);
-        if !installed() || release.installer.is_empty() {
-            self.offer_release(false);
-            return;
-        }
         // Downloaded and checked by an earlier run; install() checks it once more.
         let known = {
             let s = self.settings.lock();
             s.string("update/installer") == path.to_string_lossy() && s.string("update/sha256") == release.sha256
         };
-        if known && path.is_file() {
-            self.offer_release(true);
-        } else {
-            self.download(&release, &path);
+        if !known || !path.is_file() {
+            crate::log::note("update", &format!("{} is out, downloading it", release.version));
+            if let Err(e) = download(&release, &path) {
+                let (DownloadError::Network(why) | DownloadError::File(why)) = &e;
+                crate::log::note("update", &format!("couldn't download {}: {why}", release.version));
+                self.offer_release(&release, None);
+                return matches!(e, DownloadError::File(_));
+            }
+            let mut s = self.settings.lock();
+            // The installer of a version that was never installed.
+            let previous = s.string("update/installer");
+            if !previous.is_empty() && Path::new(&previous) != path {
+                let _ = std::fs::remove_file(previous);
+            }
+            s.set("update/version", release.version.as_str());
+            s.set("update/installer", path.to_string_lossy().as_ref());
+            s.set("update/sha256", release.sha256.as_str());
         }
+        crate::log::note("update", &format!("{} is ready to install", release.version));
+        self.offer_release(&release, Some(path));
+        true
     }
 
-    fn download(&self, release: &Release, path: &Path) {
+    /// Downloads the installer to `path` and checks it.
+    fn download(&self, release: &Release, path: &Path) -> Result<(), DownloadError> {
+        let file_error = |e: std::io::Error| DownloadError::File(e.to_string());
         // Written under another name, so a download cut short leaves nothing at `path`.
         let part = path.with_extension("part");
-        let fetched = (|| -> Result<String, bool> {
-            let mut response =
-                crate::net::get(&release.installer, &self.user_agent(), Duration::from_secs(600)).map_err(|_| true)?;
-            let mut file = File::create(&part).map_err(|_| false)?;
+        let fetched = (|| {
+            let started = Instant::now();
+            let mut response = crate::net::get(&release.installer, &self.user_agent(), Duration::from_secs(30 * 60))
+                .map_err(DownloadError::Network)?;
+            let mut file = File::create(&part).map_err(file_error)?;
             let mut body = response.body_mut().with_config().limit(1 << 30).reader();
             let mut hash = Sha256::new();
             let mut buffer = vec![0; 1 << 16];
+            let mut slow = false;
             loop {
-                let read = body.read(&mut buffer).map_err(|_| true)?;
+                let read = body.read(&mut buffer).map_err(|e| DownloadError::Network(e.to_string()))?;
                 if read == 0 {
                     break;
                 }
                 hash.update(&buffer[..read]);
-                file.write_all(&buffer[..read]).map_err(|_| false)?;
-            }
-            Ok(hex(&hash.finalize()))
-        })();
-        match fetched {
-            // A dropped connection isn't worth sending the user to the release page; try again in an hour.
-            Err(true) => {
-                let _ = std::fs::remove_file(&part);
-                self.lock().busy = false;
-                let updater = self.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(60 * 60));
-                    updater.check();
-                });
-            }
-            Ok(hash) if hash == release.sha256 && std::fs::rename(&part, path).is_ok() => {
-                let mut s = self.settings.lock();
-                // The installer of a version that was never installed.
-                let previous = s.string("update/installer");
-                if !previous.is_empty() && Path::new(&previous) != path {
-                    let _ = std::fs::remove_file(previous);
+                file.write_all(&buffer[..read]).map_err(file_error)?;
+                if !slow && started.elapsed() > SLOW {
+                    slow = true;
+                    self.offer_release(release, None);
                 }
-                s.set("update/version", release.version.as_str());
-                s.set("update/installer", path.to_string_lossy().as_ref());
-                s.set("update/sha256", release.sha256.as_str());
-                drop(s);
-                self.offer_release(true);
             }
-            _ => {
-                let _ = std::fs::remove_file(&part);
-                self.offer_release(false);
+            drop(file);
+            if hex(&hash.finalize()) != release.sha256 {
+                return Err(DownloadError::File("it isn't the file GitHub has the hash of".into()));
             }
+            std::fs::rename(&part, path).map_err(file_error)
+        })();
+        if fetched.is_err() {
+            let _ = std::fs::remove_file(&part);
         }
+        fetched
     }
 
-    /// Without the installer in hand the release page is still worth pointing to.
-    fn offer_release(&self, ready: bool) {
-        let version = {
+    /// Offers `release`: to install it from `installer`, or without one its page. An installer
+    /// on offer already isn't given up for a page.
+    fn offer_release(&self, release: &Release, installer: Option<PathBuf>) {
+        let offer = Offer { version: release.version.clone(), ready: installer.is_some() };
+        {
             let mut state = self.lock();
-            state.busy = false;
-            state.release.version.clone()
-        };
-        self.set_offer(Offer { version, ready });
-    }
-
-    fn set_offer(&self, offer: Offer) {
-        let changed = {
-            let mut state = self.lock();
-            let changed = state.offer != offer;
+            if state.offer == offer || (state.offer.ready && !offer.ready) {
+                return;
+            }
             state.offer = offer.clone();
-            changed
-        };
-        if changed {
-            (self.changed)(&offer);
+            state.release = release.clone();
+            state.path = installer.unwrap_or_default();
         }
+        (self.changed)(&offer);
+    }
+
+    /// The installer on offer is no good: its page is offered instead.
+    fn withdraw_installer(&self, release: &Release) {
+        self.lock().offer = Offer::default();
+        self.offer_release(release, None);
     }
 
     /// The button: runs the installer, or opens the release page. True means Drift should quit now.
@@ -407,15 +457,18 @@ impl Updater {
         }
         if hash_of(&path).as_deref() != Some(release.sha256.as_str()) {
             let _ = std::fs::remove_file(&path);
-            self.offer_release(false);
+            self.withdraw_installer(&release);
             return false;
         }
         self.settings.lock().set("update/attempted", release.version.as_str());
-        if run_installer(&path).is_ok() {
-            return true;
+        match run_installer(&path) {
+            Ok(_) => true,
+            Err(e) => {
+                crate::log::note("update", &format!("couldn't run the installer: {e}"));
+                self.withdraw_installer(&release);
+                false
+            }
         }
-        self.offer_release(false);
-        false
     }
 }
 
@@ -468,6 +521,62 @@ mod tests {
         assert!(!is_newer("0.3", "0.3.0"));
         assert!(!is_newer("0.2.9", "0.3.0"));
         assert!(!is_newer("", "0.3.0"));
+    }
+
+    fn release(version: &str) -> Release {
+        Release { version: version.into(), page: "page".into(), installer: "link".into(), sha256: "0".repeat(64) }
+    }
+
+    /// An updater at 0.3.0, and the offers it made.
+    fn updater() -> (Updater, Arc<Mutex<Vec<Offer>>>) {
+        let offers = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&offers);
+        let settings = settings::Shared::new(settings::Settings::in_memory());
+        let updater = Updater::new("0.3.0", settings, move |offer| {
+            seen.lock().unwrap().push(offer.clone());
+        });
+        (updater, offers)
+    }
+
+    #[test]
+    fn a_failed_download_still_offers_the_release() {
+        let (updater, offers) = updater();
+        assert!(!updater.found(release("99.0.1"), true, |_, _| Err(DownloadError::Network("timeout".into()))));
+        assert_eq!(*offers.lock().unwrap(), [Offer { version: "99.0.1".into(), ready: false }]);
+        // The next try gets it.
+        assert!(updater.found(release("99.0.1"), true, |_, _| Ok(())));
+        assert_eq!(updater.offer(), Offer { version: "99.0.1".into(), ready: true });
+        assert_eq!(updater.settings.lock().string("update/version"), "99.0.1");
+        // Already waiting for the button.
+        assert!(updater.found(release("99.0.1"), true, |_, _| panic!("downloaded again")));
+        // A newer one that can't be had yet doesn't take that away.
+        assert!(!updater.found(release("99.0.2"), true, |_, _| Err(DownloadError::Network("timeout".into()))));
+        assert!(!updater.found(Release { installer: String::new(), ..release("99.0.2") }, true, |_, _| Ok(())));
+        assert_eq!(updater.offer(), Offer { version: "99.0.1".into(), ready: true });
+        assert!(updater.found(release("99.0.2"), true, |_, _| Ok(())));
+        assert_eq!(updater.offer(), Offer { version: "99.0.2".into(), ready: true });
+    }
+
+    #[test]
+    fn a_wrong_installer_is_not_downloaded_over_and_over() {
+        let (updater, offers) = updater();
+        assert!(updater.found(release("99.0.1"), true, |_, _| Err(DownloadError::File("wrong hash".into()))));
+        assert_eq!(*offers.lock().unwrap(), [Offer { version: "99.0.1".into(), ready: false }]);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_update_itself_gets_the_page() {
+        let (updater, offers) = updater();
+        assert!(updater.found(release("0.3.0"), false, |_, _| panic!("not newer")));
+        assert!(offers.lock().unwrap().is_empty());
+        assert!(updater.found(release("99.0.1"), false, |_, _| panic!("not installed")));
+        assert_eq!(*offers.lock().unwrap(), [Offer { version: "99.0.1".into(), ready: false }]);
+    }
+
+    #[test]
+    fn a_failed_look_is_repeated_soon() {
+        let minutes = |failures| next_look(failures).as_secs() / 60;
+        assert_eq!([0, 1, 2, 3, 4, 100].map(minutes), [360, 1, 4, 16, 60, 60]);
     }
 
     #[test]

@@ -311,15 +311,17 @@ fn read_until<R: Read>(
     playback: &mut Playback,
     events: &impl Fn(Event),
 ) -> Result<(), String> {
-    let mut line = String::new();
+    let mut line = Vec::new();
     // time-pos changes many times a second; only the last of a batch matters.
     let mut position = None;
     loop {
         line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        // Bytes rather than a String: mpv passes on what its yt-dlp prints as it is, on Windows in
+        // the system's code page at times, and one such error mustn't cost the connection.
+        if reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 {
             return Err("mpv quit".into());
         }
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(message) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) else { continue };
         let reply = message["request_id"].as_u64();
         if reply.is_some() && reply == playback.load_request {
             playback.loaded(message["data"]["playlist_entry_id"].as_i64());
@@ -474,6 +476,20 @@ mod tests {
         );
         assert_eq!(events, [Event::Ended { error: false }]);
         assert_eq!(read(&[time(4.0)], 3, &mut playback), [Event::Position(4.0)]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_connection() {
+        let mut playback = playing_first();
+        // A Russian Windows' own error, in its code page.
+        let mut text = br#"{"event":"log-message","prefix":"ytdl_hook","level":"error","text":"ERROR: "#.to_vec();
+        text.extend(b"\xcd\xe5\xe2\xee\xe7\xec\xee\xe6\xed\xee\"}\n");
+        text.extend(format!("{}\n{}\n", end(1, "error"), json!({"request_id": 3, "data": 1})).bytes());
+        let seen = RefCell::new(Vec::new());
+        read_until(&mut BufReader::new(&text[..]), 3, &mut playback, &|e| seen.borrow_mut().push(e))
+            .expect("the ping's reply");
+        assert_eq!(seen.into_inner(), [Event::Ended { error: true }]);
+        assert!(crate::log::captured().iter().any(|line| line.starts_with("[mpv] ytdl_hook: ERROR: \u{fffd}")));
     }
 
     #[test]

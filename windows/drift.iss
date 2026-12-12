@@ -30,6 +30,12 @@ WizardStyle=modern
 CloseApplications=force
 ; Drift looks for this to stay out of the way while its files are being replaced.
 SetupMutex=DriftSetup
+; Setup would turn this Windows mitigation on for itself, and the Drift it starts after an update
+; inherits it, with its yt-dlp and mpv: any junction a program of the user's made, even in a folder
+; on PATH, then fails them with error 448, until Drift is started anew. An older Inno Setup has neither.
+#if Ver >= EncodeVer(6,7,0)
+RedirectionGuard=no
+#endif
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
