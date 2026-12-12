@@ -276,12 +276,24 @@ impl App {
         theme.set_control(color(palette.control));
         theme.set_control_hover(color(palette.control_hover));
         theme.set_text(color(palette.text));
+        theme.set_text_muted(color(palette.text_muted.unwrap_or(themes::fade(palette.text, 0.65))));
+        theme.set_text_faint(color(palette.text_faint.unwrap_or(themes::fade(palette.text, 0.5))));
+        theme.set_input(color(palette.input.unwrap_or(themes::fade(palette.text, 0.06))));
+        theme.set_border(color(palette.border.unwrap_or(themes::fade(palette.text, 0.08))));
+        theme.set_track(color(palette.track.unwrap_or(themes::fade(palette.text, 0.12))));
         theme.set_error(color(palette.error));
         let accent = self.accent(&palette);
         theme.set_accent(color(accent));
         let [r, g, b, _] = accent;
         let foreground = if theme::is_light([r, g, b]) { [0, 0, 0, 0xff] } else { [0xff; 4] };
-        theme.set_accent_foreground(color(palette.accent_text.unwrap_or(foreground)));
+        let accent_text = palette.accent_text.unwrap_or(foreground);
+        theme.set_accent_foreground(color(accent_text));
+        theme.set_selection(color(palette.selection.unwrap_or(accent)));
+        theme.set_selection_text(color(palette.selection_text.unwrap_or(accent_text)));
+        theme.set_progress(color(palette.progress.unwrap_or(accent)));
+        theme.set_volume_fill(color(palette.progress.unwrap_or(themes::fade(palette.text, 0.8))));
+        theme.set_volume_knob(color(palette.progress.unwrap_or(palette.text)));
+        theme.set_like(color(palette.like.unwrap_or(accent)));
         theme.set_radius(palette.radius.unwrap_or(look.radius) as f32);
         theme.set_light(palette.light);
 
@@ -296,6 +308,7 @@ impl App {
                 surface: color(t.palette.surface),
                 accent: color(self.accent(&t.palette)),
                 text: color(t.palette.text),
+                text_muted: color(t.palette.text_muted.unwrap_or(themes::fade(t.palette.text, 0.65))),
             })
             .collect();
         window.set_themes(model(cards));

@@ -16,6 +16,15 @@
 //!   --control: #434c5e;         /* buttons */
 //!   --control-hover: #4c566a;
 //!   --text: #eceff4;
+//!   --text-muted: auto;         /* the artist, headings, hints; auto: --text at 65% */
+//!   --text-faint: auto;         /* lengths, the status, the bitrate; auto: --text at 50% */
+//!   --input: auto;              /* the search field; auto: --text at 6% */
+//!   --selection: auto;          /* selected text in it; auto: the accent */
+//!   --selection-text: auto;     /* auto: --accent-text */
+//!   --border: auto;             /* the search field's border, lines; auto: --text at 8% */
+//!   --track: auto;              /* the bars' empty part; auto: --text at 12% */
+//!   --progress: auto;           /* the seek bar's, the volume's and the sliders' filled part */
+//!   --like: auto;               /* the heart of a liked track; auto: the accent */
 //!   --accent: #88c0d0;          /* or auto: the system's accent */
 //!   --accent-text: auto;        /* text on the accent; auto picks black or white */
 //!   --error: #bf616a;
@@ -65,6 +74,15 @@ const EXAMPLE: &str = r#"/* My theme */
   --control: #26303a;
   --control-hover: #313d49;
   --text: #e8eef4;
+  --text-muted: auto;         /* the artist, headings, hints; auto: --text at 65% */
+  --text-faint: auto;         /* lengths, the status, the bitrate; auto: --text at 50% */
+  --input: auto;              /* the search field's background; auto: --text at 6% */
+  --selection: auto;          /* selected text in the search field; auto: the accent */
+  --selection-text: auto;     /* auto: --accent-text */
+  --border: auto;             /* the search field's border, lines; auto: --text at 8% */
+  --track: auto;              /* the bars' empty part; auto: --text at 12% */
+  --progress: auto;           /* the bars' filled part; auto: the accent, the volume's --text */
+  --like: auto;               /* the heart of a liked track; auto: the accent */
   --accent: #4fc3f7;          /* or auto: the system's accent */
   --accent-text: auto;        /* text on accent buttons; auto picks black or white */
   --error: #ff6b6b;
@@ -96,6 +114,24 @@ pub struct Palette {
     pub control: Rgba,
     pub control_hover: Rgba,
     pub text: Rgba,
+    /// Secondary text; `None`: the text, faded.
+    pub text_muted: Option<Rgba>,
+    /// The faintest text; `None`: the text, faded more.
+    pub text_faint: Option<Rgba>,
+    /// The search field's background; `None`: a shade of the text.
+    pub input: Option<Rgba>,
+    /// Selected text's background; `None`: the accent.
+    pub selection: Option<Rgba>,
+    /// Selected text; `None`: the text on the accent.
+    pub selection_text: Option<Rgba>,
+    /// The search field's border and the lines; `None`: a shade of the text.
+    pub border: Option<Rgba>,
+    /// The bars' empty part; `None`: a shade of the text.
+    pub track: Option<Rgba>,
+    /// The bars' filled part; `None`: the accent, and the text for the volume.
+    pub progress: Option<Rgba>,
+    /// A liked track's heart; `None`: the accent.
+    pub like: Option<Rgba>,
     /// `None`: the system's accent.
     pub accent: Option<Rgba>,
     /// `None`: black or white, whichever reads on the accent.
@@ -120,6 +156,15 @@ impl Palette {
             control: rgb(0x2c2c31),
             control_hover: rgb(0x38383e),
             text: rgb(0xffffff),
+            text_muted: None,
+            text_faint: None,
+            input: None,
+            selection: None,
+            selection_text: None,
+            border: None,
+            track: None,
+            progress: None,
+            like: None,
             accent: None,
             accent_text: None,
             error: rgb(0xff6b6b),
@@ -294,6 +339,15 @@ pub fn parse(css: &str, dir: Option<&Path>) -> Palette {
             "control" => set(&mut palette.control, color()),
             "control-hover" => set(&mut palette.control_hover, color()),
             "text" | "foreground" => set(&mut palette.text, color()),
+            "text-muted" | "text-secondary" => set_or_auto(&mut palette.text_muted, auto, color()),
+            "text-faint" | "text-tertiary" => set_or_auto(&mut palette.text_faint, auto, color()),
+            "input" | "input-background" => set_or_auto(&mut palette.input, auto, color()),
+            "selection" | "selection-background" => set_or_auto(&mut palette.selection, auto, color()),
+            "selection-text" | "selection-foreground" => set_or_auto(&mut palette.selection_text, auto, color()),
+            "border" | "line" => set_or_auto(&mut palette.border, auto, color()),
+            "track" => set_or_auto(&mut palette.track, auto, color()),
+            "progress" => set_or_auto(&mut palette.progress, auto, color()),
+            "like" | "heart" => set_or_auto(&mut palette.like, auto, color()),
             "error" => set(&mut palette.error, color()),
             "accent" if auto => palette.accent = None,
             "accent" => palette.accent = color().or(palette.accent),
@@ -318,6 +372,20 @@ fn set<T>(slot: &mut T, value: Option<T>) {
     if let Some(value) = value {
         *slot = value;
     }
+}
+
+/// A colour that `auto` leaves to Drift; one that can't be read changes nothing.
+fn set_or_auto(slot: &mut Option<Rgba>, auto: bool, value: Option<Rgba>) {
+    if auto {
+        *slot = None;
+    } else if value.is_some() {
+        *slot = value;
+    }
+}
+
+/// A colour with its alpha scaled by `amount`.
+pub fn fade([r, g, b, a]: Rgba, amount: f32) -> Rgba {
+    [r, g, b, (f32::from(a) * amount).round() as u8]
 }
 
 /// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(…)`, `rgba(…)`, `black`, `white`.
@@ -486,6 +554,28 @@ mod tests {
         assert_eq!(palette.text, Palette::dark().text);
         assert_eq!(palette.control, Palette::dark().control);
         assert_eq!(name_of(css, "nord"), "Nord");
+    }
+
+    #[test]
+    fn reads_text_shades() {
+        let palette = parse(
+            ":root { --text-muted: #a6adc8; --text-tertiary: #6c7086; --input: rgba(0,0,0,0.5); \
+             --selection: #ff0000; --selection-text: nope }",
+            None,
+        );
+        assert_eq!(palette.text_muted, Some([0xa6, 0xad, 0xc8, 0xff]));
+        assert_eq!(palette.text_faint, Some([0x6c, 0x70, 0x86, 0xff]));
+        assert_eq!(palette.input, Some([0, 0, 0, 128]));
+        assert_eq!(palette.selection, Some([255, 0, 0, 255]));
+        assert_eq!(palette.selection_text, None);
+        let palette = parse(":root { --line: #010203; --track: #040506; --progress: #070809; --heart: #ff0000 }", None);
+        assert_eq!(palette.border, Some([1, 2, 3, 255]));
+        assert_eq!(palette.track, Some([4, 5, 6, 255]));
+        assert_eq!(palette.progress, Some([7, 8, 9, 255]));
+        assert_eq!(palette.like, Some([255, 0, 0, 255]));
+        let palette = parse(":root { --text-muted: #fff; --text-muted: auto }", None);
+        assert_eq!(palette.text_muted, None);
+        assert_eq!(fade([255, 255, 255, 255], 0.5), [255, 255, 255, 128]);
     }
 
     #[test]
