@@ -4,6 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Drift is an Omarchy desktop app that also ships for Windows and macOS: endless YouTube Music radio from a playlist link or a song search. It is the Rust app `rust/drift-slint` (Slint window, drawn on the CPU) on `rust/drift-radio` and `rust/drift-core`, built with cargo into one binary, `drift`. It was ported from a C++17 + Qt 6 Quick app; that app is gone from the tree (it is in the git history), and comments that say "the C++ app" or name `backend.cpp`, `Main.qml` and the like point there.
 
+## Worktrees
+
+Make a git worktree of your own for every task, with its own branch, and work only there: the main checkout is the user's, and other agents may be at work at the same time.
+
+```sh
+git fetch origin
+git worktree add .claude/worktrees/<name> -b <name> origin/master   # from the main checkout; git ignores the folder
+git worktree remove .claude/worktrees/<name>                        # once its branch is merged
+```
+
 ## Commands
 
 ```sh

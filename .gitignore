@@ -3,3 +3,4 @@
 *.pkg.tar.*
 /drift_*.deb
 /dist/
+/.claude/worktrees/
