@@ -2,3 +2,4 @@
 /pkgbuild/src/
 *.pkg.tar.*
 /drift_*.deb
+/dist/
