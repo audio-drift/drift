@@ -66,6 +66,8 @@ const HISTORY: usize = 20;
 const PREFETCH: usize = 3;
 /// YouTube's stream links expire after about six hours; a skip still finds an old one alive.
 const STREAM_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
+/// How many more links a track gets when YouTube refuses the one yt-dlp found.
+const MORE_LINKS: u32 = 2;
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
 const NORMALIZE: &str = "dynaudnorm=r=0.15";
 
@@ -254,8 +256,9 @@ pub enum Message {
     Reply(u64, Result<Vec<u8>, String>),
     /// The playlist's yt-dlp run with this token ended.
     Fetched(u64, Outcome),
-    /// The stream resolve with this token, for this video, ended.
-    Resolved(u64, String, Outcome),
+    /// The stream resolve with this token, for this video, ended; true if YouTube refuses the
+    /// link it found ([`net::refuses_stream`](crate::net::refuses_stream)).
+    Resolved(u64, String, Outcome, bool),
     /// From mpv.
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup is over.
@@ -276,7 +279,7 @@ pub trait Io {
     fn fetch_playlist(&mut self, token: u64, url: &str);
     /// Kills that run.
     fn kill_fetch(&mut self);
-    /// Runs `yt-dlp -g` for a video; the end comes as [`Message::Resolved`].
+    /// Runs `yt-dlp -g` for a video and tries the link it finds; the end comes as [`Message::Resolved`].
     fn resolve(&mut self, token: u64, id: &str);
     /// Signs yt-dlp's runs from now on in with this browser's cookies, none if empty.
     fn set_cookies(&mut self, browser: &str);
@@ -349,6 +352,8 @@ pub struct Backend<I: Io> {
 
     /// The token and video of the yt-dlp resolving a stream.
     resolving: Option<(u64, String)>,
+    /// The video whose links YouTube refused last, and how many in a row.
+    refused_links: (String, u32),
     streams: HashMap<String, Stream>,
     awaiting_stream: bool,
 
@@ -442,6 +447,7 @@ impl<I: Io> Backend<I> {
             results: Vec::new(),
             playlists: Vec::new(),
             resolving: None,
+            refused_links: Default::default(),
             streams: HashMap::new(),
             awaiting_stream: false,
             playlist_url,
@@ -510,7 +516,7 @@ impl<I: Io> Backend<I> {
             Message::Command(command) => self.command(command),
             Message::Reply(token, result) => self.reply(token, result),
             Message::Fetched(token, outcome) => self.playlist_loaded(token, outcome),
-            Message::Resolved(token, id, outcome) => self.resolve_finished(token, &id, outcome),
+            Message::Resolved(token, id, outcome, refused) => self.resolve_finished(token, &id, outcome, refused),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => self.refill(),
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
@@ -1343,11 +1349,12 @@ impl<I: Io> Backend<I> {
         }
     }
 
-    fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome) {
+    fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome, refused: bool) {
         // A run killed for a skip fails too; only the one still wanted is worth noting.
         let pending = self.resolving.as_ref().is_some_and(|(resolving, _)| *resolving == token);
         let retry = self.signed_out_retry.take_if(|(retry, ..)| *retry == token);
-        let (url, quality) = match outcome {
+        let mut age_restricted = false;
+        let (mut url, mut quality) = match outcome {
             Outcome::FailedToStart => {
                 crate::log::note("yt-dlp", "couldn't start it");
                 (String::new(), String::new())
@@ -1361,6 +1368,7 @@ impl<I: Io> Backend<I> {
                         self.resolve_next();
                         return;
                     }
+                    age_restricted = tools::age_restricted(&stderr);
                     let outdated = tools::ytdlp_outdated(&stderr);
                     if outdated && retry.is_none() && self.update_ytdlp(YTDLP_RECHECK) {
                         // The track waits for the new yt-dlp, which resolves it again.
@@ -1381,10 +1389,10 @@ impl<I: Io> Backend<I> {
                 }
                 // `-O "%(acodec)s %(abr)d" -O urls`: the format, then the link.
                 let text = String::from_utf8_lossy(&stdout);
-                let url = text.lines().map(str::trim).find(|line| line.starts_with("http")).unwrap_or_default();
+                let url = tools::stream_link(&stdout);
                 let format = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("http"));
                 if success && !url.is_empty() {
-                    (url.to_owned(), self.quality_text(format.unwrap_or_default()))
+                    (url, self.quality_text(format.unwrap_or_default()))
                 } else {
                     (String::new(), String::new())
                 }
@@ -1396,13 +1404,59 @@ impl<I: Io> Backend<I> {
         if let Some((_, cause, outdated)) = retry {
             self.signed_out_retry_ended(id, !url.is_empty(), pending, &cause, outdated);
         }
+        if refused && !url.is_empty() {
+            if pending && self.another_link(id) {
+                self.resolving = None;
+                self.resolve_next();
+                return;
+            }
+            // Out of tries, mpv gets the page, where its own yt-dlp finds one more.
+            url.clear();
+            quality.clear();
+        } else if !url.is_empty() && self.refused_links.0 == id {
+            self.refused_links = Default::default();
+        }
         if pending {
             self.resolving = None;
-            self.stream_resolved(id, url, quality);
+            if age_restricted {
+                self.drop_unplayable(id);
+            } else {
+                self.stream_resolved(id, url, quality);
+            }
         } else if !url.is_empty() {
             // A run ended for a skip that found its link anyway: P or the queue may still want it.
             self.stream_resolved(id, url, quality);
         }
+    }
+
+    /// YouTube refuses the link found for `id`: true if yt-dlp should look for another.
+    fn another_link(&mut self, id: &str) -> bool {
+        if self.refused_links.0 != id {
+            self.refused_links = (id.to_owned(), 0);
+        }
+        self.refused_links.1 += 1;
+        let again = self.refused_links.1 <= MORE_LINKS;
+        let next = if again { "looking for another" } else { "leaving it to mpv" };
+        crate::log::note("yt-dlp", &format!("{id}: YouTube refuses the link it found, {next}"));
+        if !again {
+            self.refused_links = Default::default();
+        }
+        again
+    }
+
+    /// A track that can't play at all leaves Up next before its turn, or is skipped if this is it.
+    fn drop_unplayable(&mut self, id: &str) {
+        if self.awaiting_stream && id == self.current.id {
+            self.awaiting_stream = false;
+            self.skip_failed();
+            return;
+        }
+        if let Some(index) = self.radio.queue().iter().position(|t| t.id == id) {
+            self.radio.take_at(index);
+            crate::log::note("yt-dlp", &format!("{id} taken out of Up next"));
+        }
+        self.queue_changed();
+        self.refill();
     }
 
     /// "Opus 256 kbps" from yt-dlp's "opus 256"; NA parts are left out.
@@ -1650,7 +1704,7 @@ impl<I: Io> Backend<I> {
             crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
         }
         if failed && self.loaded_stream {
-            // A resolved stream link expires after a few hours; try the page instead.
+            // The link went bad after it was found (they expire after a few hours); try the page instead.
             self.loaded_stream = false;
             self.streams.remove(&self.current.id);
             let url = tools::watch_url(&self.current.id);
@@ -1659,23 +1713,30 @@ impl<I: Io> Backend<I> {
             return;
         }
         if failed {
-            self.play_failures += 1;
-            if self.play_failures >= MAX_FAILURES {
-                // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
-                // Said to be an old yt-dlp, the window keeps saying that, which ends "then press N".
-                if !self.ytdlp_outdated {
-                    self.set_error(&self.tr("Couldn't play several tracks in a row. Press N to try again."), false);
-                }
-                self.current = Track::default();
-                self.radio.set_current(Track::default());
-                self.cover = None;
-                self.emit(changed::CURRENT | changed::PLAYING | changed::COVER);
-                return;
-            }
+            self.skip_failed();
+        } else {
+            self.play_next();
+        }
+    }
+
+    /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
+    fn skip_failed(&mut self) {
+        self.play_failures += 1;
+        if self.play_failures >= MAX_FAILURES {
+            // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
+            // Said to be an old yt-dlp, the window keeps saying that, which ends "then press N".
             if !self.ytdlp_outdated {
-                let error = arg(&self.tr("Couldn't play “%1”, skipped it."), &[&self.current.title]);
-                self.set_error(&error, true);
+                self.set_error(&self.tr("Couldn't play several tracks in a row. Press N to try again."), false);
             }
+            self.current = Track::default();
+            self.radio.set_current(Track::default());
+            self.cover = None;
+            self.emit(changed::CURRENT | changed::PLAYING | changed::COVER);
+            return;
+        }
+        if !self.ytdlp_outdated {
+            let error = arg(&self.tr("Couldn't play “%1”, skipped it."), &[&self.current.title]);
+            self.set_error(&error, true);
         }
         self.play_next();
     }
@@ -2014,7 +2075,15 @@ impl Io for RealIo {
         args.extend(["--".to_owned(), url]);
         let id = id.to_owned();
         self.resolve = tools::Job::ytdlp(args, move |outcome| {
-            let _ = send.send(Message::Resolved(token, id, outcome));
+            // A link YouTube refuses is found out here, while the track before still plays.
+            let refused = match &outcome {
+                Outcome::Finished { success: true, stdout, .. } => {
+                    let link = tools::stream_link(stdout);
+                    !link.is_empty() && crate::net::refuses_stream(&link)
+                }
+                _ => false,
+            };
+            let _ = send.send(Message::Resolved(token, id, outcome, refused));
         });
     }
 

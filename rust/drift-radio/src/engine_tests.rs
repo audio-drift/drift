@@ -105,14 +105,22 @@ impl Backend<FakeIo> {
         let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
         let stdout = url.map(|u| format!("{u}\n").into_bytes()).unwrap_or_default();
         let outcome = Outcome::Finished { success: url.is_some(), stdout, stderr: Vec::new() };
-        self.handle(Message::Resolved(token, id, outcome));
+        self.handle(Message::Resolved(token, id, outcome, false));
+    }
+
+    /// The last yt-dlp started ends with a link YouTube refuses.
+    fn resolved_refused(&mut self) {
+        let index = self.io.resolves.len() - 1;
+        let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
+        let outcome = Outcome::Finished { success: true, stdout: b"https://stream/refused\n".to_vec(), stderr: vec![] };
+        self.handle(Message::Resolved(token, id, outcome, true));
     }
 
     /// The last yt-dlp started ends with this output.
     fn resolved_output(&mut self, success: bool, stdout: Vec<u8>, stderr: Vec<u8>) {
         let index = self.io.resolves.len() - 1;
         let (token, id) = (self.io.resolve_tokens[index], self.io.resolves[index].clone());
-        self.handle(Message::Resolved(token, id, Outcome::Finished { success, stdout, stderr }));
+        self.handle(Message::Resolved(token, id, Outcome::Finished { success, stdout, stderr }, false));
     }
 
     fn view(&self) -> Snapshot {
@@ -813,6 +821,108 @@ fn a_skip_during_the_try_without_the_sign_in_signs_in_again() {
     backend.resolved_run(1, None);
     assert_eq!(backend.io().cookies, "firefox");
     assert!(backend.error().is_empty());
+}
+
+#[test]
+fn a_refused_link_is_replaced_before_its_turn() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.resolved(Some("https://stream/m0"));
+    backend.resolved_refused();
+    assert_eq!(backend.io().resolves, ["m0", "m1", "m1"]);
+    backend.resolved(Some("https://stream/m1"));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    assert_eq!(backend.io().loads, ["https://stream/m0", "https://stream/m1"]);
+    assert!(backend.error().is_empty());
+}
+
+#[test]
+fn a_track_whose_links_are_all_refused_goes_to_its_page() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    for _ in 0..=MORE_LINKS {
+        assert!(backend.io().loads.is_empty());
+        backend.resolved_refused();
+    }
+    assert_eq!(backend.io().resolves, ["m0", "m0", "m0"]);
+    assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
+}
+
+#[test]
+fn a_refused_link_of_a_skipped_track_is_not_kept() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    // The killed run for m0 had its link already, a refused one.
+    let token = backend.io().resolve_tokens[0];
+    let outcome = Outcome::Finished { success: true, stdout: b"https://stream/refused\n".to_vec(), stderr: vec![] };
+    backend.handle(Message::Resolved(token, "m0".into(), outcome, true));
+    assert_eq!(backend.io().resolves, ["m0", "m1"]);
+    backend.command(Command::Previous);
+    assert!(backend.io().loads.is_empty());
+    assert_eq!(backend.io().resolves, ["m0", "m1", "m0"]);
+}
+
+const AGE: &[u8] =
+    b"ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users.\n";
+
+#[test]
+fn an_age_restricted_track_leaves_up_next_before_its_turn() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.resolved(Some("https://stream/m0"));
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert!(!ids(&backend.queue()).contains(&"m1"));
+    assert_eq!(backend.queue()[0].id, "m2");
+    assert_eq!(backend.io().resolves, ["m0", "m1", "m2"]);
+    assert_eq!(backend.current().id, "m0");
+    assert!(backend.error().is_empty());
+}
+
+#[test]
+fn an_age_restricted_track_playing_now_is_skipped_at_once() {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &mix(5));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!(backend.error(), "Couldn't play “Mix 0”, skipped it.");
+    assert_eq!(backend.current().id, "m1");
+    assert!(backend.io().loads.is_empty());
+    // Nothing but those in a row still stops, with no yt-dlp left running for no track.
+    for _ in 1..MAX_FAILURES {
+        backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    }
+    assert!(backend.error().contains("in a row"));
+    assert!(backend.current().id.is_empty());
+    assert_eq!(backend.io().resolves, ["m0", "m1", "m2"]);
+}
+
+#[test]
+fn an_age_restricted_track_is_tried_both_ways_when_signed_in() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    backend.add_radio(&track("s", "Seed", "A"), &[track("a", "A", "B"), track("b", "B", "B")]);
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!(ids(&backend.queue()), ["b"]);
+    assert_eq!(backend.io().resolves, ["a", "a", "b"]);
+    assert_eq!(backend.io().cookies, "firefox");
 }
 
 #[test]

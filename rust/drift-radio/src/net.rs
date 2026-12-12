@@ -70,6 +70,21 @@ pub fn post(request: &Request) -> Result<Vec<u8>, String> {
     answer
 }
 
+/// True if YouTube refuses to give the whole file at a stream link, as mpv asks for it. About one
+/// link in ten is like that from the start: it gives the first megabyte and answers 403 to anything
+/// past it, while another link to the same video works. Any other trouble is left to mpv to find.
+pub fn refuses_stream(url: &str) -> bool {
+    // Only the answer's status is read; the file is left unread and the connection closed.
+    let answer = agent()
+        .get(url)
+        .header("Range", "bytes=0-")
+        .config()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .call();
+    matches!(answer, Err(ureq::Error::StatusCode(403)))
+}
+
 /// A video's cover as YouTube serves it, a 320×180 JPEG.
 pub fn cover_jpeg(id: &str) -> Option<Vec<u8>> {
     let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
