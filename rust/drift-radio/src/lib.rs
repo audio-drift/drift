@@ -11,6 +11,7 @@ pub mod backdrop;
 pub mod discord;
 pub mod engine;
 pub mod i18n;
+pub mod likes;
 pub mod log;
 pub mod mpv;
 pub mod net;

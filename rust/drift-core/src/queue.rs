@@ -106,6 +106,50 @@ impl<R: RandomSource> RadioQueue<R> {
         self.empty_mixes = 0;
     }
 
+    /// Adds a song to those that lead the radio, at the end of this pass, as a
+    /// like does while the liked songs' radio plays.
+    ///
+    /// ```
+    /// use drift_core::{Mode, RadioQueue, SplitMix64, Track};
+    /// let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::new(1));
+    /// radio.set_seeds(vec![Track::new("a", "A", "")]);
+    /// radio.next_seed();
+    /// radio.add_seed(Track::new("b", "B", ""));
+    /// assert_eq!(radio.next_seed().map(|t| t.id.as_str()), Some("b"));
+    /// ```
+    pub fn add_seed(&mut self, seed: Track) {
+        self.order.push(self.seeds.len());
+        self.seeds.push(seed);
+    }
+
+    /// Takes a song out of those that lead the radio. The last one stays, as
+    /// a radio without seeds stops. True if it was taken out.
+    ///
+    /// ```
+    /// use drift_core::{Mode, RadioQueue, SplitMix64, Track};
+    /// let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::new(1));
+    /// radio.set_seeds(vec![Track::new("a", "A", ""), Track::new("b", "B", "")]);
+    /// assert!(radio.remove_seed("a"));
+    /// assert_eq!(radio.next_seed().map(|t| t.id.as_str()), Some("b"));
+    /// assert!(!radio.remove_seed("b"));
+    /// ```
+    pub fn remove_seed(&mut self, id: &str) -> bool {
+        if self.seeds.len() < 2 {
+            return false;
+        }
+        let Some(index) = self.seeds.iter().position(|seed| seed.id == id) else { return false };
+        self.seeds.remove(index);
+        if let Some(turn) = self.order.iter().position(|&i| i == index) {
+            self.order.remove(turn);
+            // The turns after it move up by one, so nobody's is skipped.
+            self.cursor -= usize::from(turn < self.cursor);
+        }
+        for i in &mut self.order {
+            *i -= usize::from(*i > index);
+        }
+        true
+    }
+
     /// The next seed. A new pass reshuffles, and from the second pass on the
     /// playlist songs may play again. `None` without seeds (the C++ read out
     /// of range there).

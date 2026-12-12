@@ -207,6 +207,134 @@ fn disliked_track_stays_out_for_good() {
 }
 
 #[test]
+fn likes_come_and_go_with_the_track() {
+    let mut backend = fresh(&settings());
+    backend.command(Command::ToggleLike); // nothing plays yet
+    assert!(backend.view().likes.is_empty());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, &[track("a", "A", "X"), track("b", "B", "X"), track("c", "C", "X")]);
+    backend.command(Command::TogglePause);
+    backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
+    backend.take_changes();
+    backend.command(Command::ToggleLike);
+    assert_eq!(backend.take_changes(), changed::LIKES);
+    assert!(backend.view().liked);
+    assert_eq!(backend.view().likes[0].duration, 200.0);
+    backend.command(Command::Next);
+    assert!(!backend.view().liked);
+    backend.command(Command::ToggleLike);
+    assert_eq!(ids(&backend.view().likes), ["b", "a"]); // the newest first
+    backend.command(Command::Unlike("a".into()));
+    backend.command(Command::Unlike("a".into()));
+    assert_eq!(ids(&backend.view().likes), ["b"]);
+    backend.command(Command::ToggleLike);
+    assert!(backend.view().likes.is_empty());
+    // Never playing a track again takes its like back.
+    backend.command(Command::ToggleLike);
+    backend.command(Command::Dislike);
+    assert_eq!(backend.current().id, "c");
+    assert!(backend.view().likes.is_empty());
+}
+
+#[test]
+fn a_track_liked_by_its_link_alone_gets_its_name() {
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayId("a".into()));
+    backend.command(Command::ToggleLike);
+    assert!(backend.view().likes[0].title.is_empty());
+    backend.add_radio(&track("a", "", ""), &[track("a", "A", "X"), track("b", "B", "X")]);
+    assert_eq!(*backend.view().likes, [track("a", "A", "X")]);
+}
+
+fn likes(songs: &[&str]) -> Likes {
+    let mut likes = Likes::in_memory();
+    for id in songs {
+        likes.add(track(id, &format!("Song {id}"), "X"));
+    }
+    likes
+}
+
+#[test]
+fn liked_songs_lead_their_own_radio() {
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayLikes); // none yet, so what plays goes on
+    assert!(!backend.view().likes_radio);
+    backend.set_likes(likes(&["a", "b", "c"]));
+    backend.command(Command::PlayLikes);
+    let view = backend.view();
+    assert!(view.likes_radio && view.liked && view.current.from_playlist);
+    let first = view.current.id.clone();
+    let post = backend.io().posts.last().cloned().expect("its mix");
+    assert_eq!(post.1.body["videoId"], first);
+    backend.add_radio(&view.current, &mix(10));
+    assert_eq!(backend.queue().len(), 5);
+
+    // One liked meanwhile joins the songs that lead, one unliked leaves them.
+    backend.command(Command::Next);
+    backend.command(Command::ToggleLike);
+    let gone = if first == "a" { "b" } else { "a" };
+    backend.command(Command::Unlike(gone.into()));
+    let mut seeds = ids(backend.radio().seeds()).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    seeds.sort();
+    let mut expected = vec!["a", "b", "c", "m0"];
+    expected.retain(|id| *id != gone);
+    assert_eq!(seeds, expected);
+
+    // With no likes left the radio still goes on.
+    for id in expected {
+        backend.command(Command::Unlike(id.to_owned()));
+    }
+    assert!(backend.view().likes.is_empty());
+    assert!(backend.radio().has_seeds());
+    // "m0", the one playing, was the last: liked again, it isn't there twice.
+    backend.command(Command::ToggleLike);
+    assert_eq!(ids(backend.radio().seeds()), ["m0"]);
+    // Another liked instead takes over from it.
+    backend.command(Command::ToggleLike);
+    backend.command(Command::Next);
+    backend.command(Command::ToggleLike);
+    assert_eq!(ids(backend.radio().seeds()), ["m1"]);
+
+    // Picking a liked song is a radio of its own.
+    backend.set_likes(likes(&["a", "b"]));
+    backend.command(Command::PlayLiked("a".into()));
+    assert_eq!(backend.current().id, "a");
+    assert!(backend.view().chain && !backend.view().likes_radio);
+}
+
+#[test]
+fn resumes_the_liked_songs_radio() {
+    let settings = settings();
+    // A playlist started before it is not what the next launch goes on with.
+    settings.lock().set("playlistUrl", "https://music.youtube.com/playlist?list=PLx");
+    {
+        let mut backend = fresh(&settings);
+        backend.set_likes(likes(&["a", "b"]));
+        backend.command(Command::PlayLikes);
+        let seed = backend.current().clone();
+        backend.add_radio(&seed, &mix(3));
+        backend.command(Command::Next);
+        assert_eq!(backend.current().id, "m0");
+    }
+    let mut backend = fresh(&settings);
+    backend.set_likes(likes(&["a", "b"]));
+    backend.command(Command::Resume);
+    assert_eq!(backend.current().id, "m0");
+    assert!(backend.view().likes_radio);
+    assert!(backend.io().fetches.is_empty());
+    // A liked song follows it, with its mix on the way.
+    assert!(["a", "b"].contains(&backend.queue()[0].id.as_str()));
+    assert_eq!(backend.queue().len(), 1);
+
+    // The likes gone, the track alone makes a radio.
+    let mut without = fresh(&settings);
+    without.command(Command::Resume);
+    assert_eq!(without.current().id, "m0");
+    assert!(without.view().chain && without.io().fetches.is_empty());
+}
+
+#[test]
 fn resumes_the_last_track_where_it_stopped() {
     let settings = settings();
     let seed = track("s", "Seed", "A");

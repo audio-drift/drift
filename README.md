@@ -21,6 +21,13 @@ one and its songs lead the radio, or play "Radio from all of them" for the
 three that match best, which makes any word, such as soundcloud or 90s
 eurodance, a genre of its own.
 
+Press H (or the heart) to like the track playing. Liked songs are listed under
+Liked (F): pick one for endless radio like it, take one off with its cross, or
+play "Radio from all of them", where they take turns as a playlist's songs do.
+They stay on your computer, in `likes.json` beside the settings
+(`~/.config/drift`, `%APPDATA%\drift` on Windows,
+`~/Library/Application Support/drift` on macOS).
+
 Audio plays through `mpv` with video off and a small buffer, and `yt-dlp`
 reads the playlist, so the whole thing stays around 200 MB.
 
@@ -31,6 +38,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | Space | Play or pause |
 | N P | Next or previous track |
 | X | Never play this track again |
+| H | Like this track, or take the like back |
+| F | Liked songs and their radio |
 | ← → | Seek 10 seconds |
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |

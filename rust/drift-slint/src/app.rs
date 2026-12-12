@@ -28,7 +28,7 @@ use drift_radio::updater::{self, Offer, Updater};
 use drift_radio::{Command, CommandSender, Handle, Snapshot};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::{GenreButton, GenreSection, MainWindow, SongRow, Theme, ThemeCard, Tr, UpRow};
+use crate::{GenreButton, GenreSection, LikedRow, MainWindow, SongRow, Theme, ThemeCard, Tr, UpRow};
 
 /// The theme's id.
 const THEME: &str = "theme";
@@ -567,6 +567,8 @@ impl App {
         window.on_next(send(|| Command::Next));
         window.on_previous(send(|| Command::Previous));
         window.on_dislike(send(|| Command::Dislike));
+        window.on_toggle_like(send(|| Command::ToggleLike));
+        window.on_play_likes(send(|| Command::PlayLikes));
 
         let send_with = |make: fn(i32) -> Command| {
             let engine = self.sender();
@@ -585,6 +587,10 @@ impl App {
         window.on_submit(move |text| engine.send(Command::Submit(text.into())));
         let engine = self.sender();
         window.on_play_query(move |text| engine.send(Command::PlayQuery(text.into())));
+        let engine = self.sender();
+        window.on_unlike(move |id| engine.send(Command::Unlike(id.into())));
+        let engine = self.sender();
+        window.on_play_liked(move |id| engine.send(Command::PlayLiked(id.into())));
         let engine = self.sender();
         window.on_set_normalize(move |on| engine.send(Command::SetNormalize(on)));
         let engine = self.sender();
@@ -798,6 +804,19 @@ pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     }
     if changed(changed::GENRE) {
         window.set_genre(view.genre.as_str().into());
+        window.set_likes_radio(view.likes_radio);
+    }
+    if changed(changed::CURRENT | changed::LIKES) {
+        window.set_liked(view.liked);
+    }
+    if changed(changed::LIKES) {
+        let rows = view.likes.iter().map(|t| LikedRow {
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            artist: t.artist.as_str().into(),
+            length: length(t),
+        });
+        window.set_likes(model(rows.collect()));
     }
     if changed(changed::STATUS) {
         window.set_status(view.status.as_str().into());
