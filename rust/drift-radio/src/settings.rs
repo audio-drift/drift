@@ -8,10 +8,14 @@
 //! its preferences domain on macOS.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map, Value};
+
+use crate::log;
 
 /// The settings, shared by the threads that read and write them.
 #[derive(Clone)]
@@ -58,26 +62,45 @@ impl Settings {
     pub fn open() -> Self {
         let Some(dir) = config_dir() else { return Self::default() };
         let path = dir.join("settings.json");
+        // Asked before they are read, as that may set a broken file aside.
+        let first_run = matches!(path.try_exists(), Ok(false));
         let mut settings = Self::at(&path);
-        if settings.values.is_empty() && !path.exists() {
+        if first_run {
             settings.values = import_qt(&dir);
             settings.save();
         }
         settings
     }
 
-    /// Settings kept in this file, empty if it doesn't exist yet.
+    /// Settings kept in this file, empty if it doesn't exist yet. One that
+    /// can't be parsed is set aside as `settings.json.broken`, not written over.
     pub fn at(path: &Path) -> Self {
-        let values = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
-            .map(|map| map.into_iter().collect())
-            .unwrap_or_default();
+        let values = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                Ok(map) => map.into_iter().collect(),
+                Err(e) => {
+                    let line = format!("settings.json is broken, starting afresh; kept as settings.json.broken: {e}");
+                    log::note("settings", &line);
+                    if let Err(e) = std::fs::rename(path, path.with_extension("json.broken")) {
+                        return Self::unsaved(&e);
+                    }
+                    BTreeMap::new()
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Self::unsaved(&e),
+        };
         Self { path: Some(path.to_owned()), values }
     }
 
     /// Settings that are never saved, for tests.
     pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// The file is there but out of reach: this run's settings must not replace it.
+    fn unsaved(error: &std::io::Error) -> Self {
+        log::note("settings", &format!("can't open settings.json, so settings won't be saved: {error}"));
         Self::default()
     }
 
@@ -159,16 +182,24 @@ impl Settings {
 
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let map: Map<String, Value> = self.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(map)) else { return };
-        let temporary = path.with_extension("json.new");
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, path);
+        if let Err(e) = write(path, &self.values) {
+            log::note("settings", &format!("couldn't save settings.json: {e}"));
         }
     }
+}
+
+/// By a temporary file and a rename, so a crash midway leaves the old one whole.
+fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension("json.new");
+    let mut file = File::create(&temporary)?;
+    file.write_all(&serde_json::to_vec_pretty(values)?)?;
+    // On the disk before the rename is, or a power cut could leave an empty file under the real name.
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)
 }
 
 /// The keys the Qt app saved and how to read them; `update/` is left out, as
@@ -424,6 +455,36 @@ mod tests {
         let mut again = again;
         again.remove("last");
         assert!(!Settings::at(&path).contains("last/track"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_broken_file_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("drift-settings-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let path = dir.join("settings.json");
+        let broken = br#"{"disliked": ["aaaaaaaaaaa"], "volume": 3"#;
+        std::fs::write(&path, broken).expect("a file");
+        let mut settings = Settings::at(&path);
+        assert_eq!(settings.int("volume", 80), 80);
+        settings.set("volume", 40);
+        assert_eq!(std::fs::read(dir.join("settings.json.broken")).expect("the old file"), broken);
+        assert_eq!(Settings::at(&path).int("volume", 80), 40);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_out_of_reach_is_left_alone() {
+        // A folder in its place can't be read as a file, nor written over.
+        let dir = std::env::temp_dir().join(format!("drift-settings-unreadable-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&path).expect("a folder");
+        let mut settings = Settings::at(&path);
+        settings.set("volume", 40);
+        // Kept for this run, and nothing is written, not even beside it.
+        assert_eq!(settings.int("volume", 80), 40);
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).expect("the folder").count(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
