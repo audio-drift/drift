@@ -553,11 +553,17 @@ impl<I: Io> Backend<I> {
             demo: false,
             changed: 0,
         };
-        backend.io.mpv_command(json!(["set_property", "volume", volume]));
-        backend.io.mpv_command(json!(["set_property", "af", if normalize { NORMALIZE } else { "" }]));
-        backend.io.mpv_command(json!(["set_property", "loop-file", loop_file(repeat)]));
-        backend.apply_cookies();
+        backend.io.set_cookies(&backend.cookies);
+        backend.set_up_mpv();
         backend
+    }
+
+    /// Gives a new mpv the volume and the rest of what it starts without. It waits while none runs.
+    fn set_up_mpv(&mut self) {
+        self.io.mpv_command(json!(["set_property", "volume", self.volume]));
+        self.io.mpv_command(json!(["set_property", "af", if self.normalize { NORMALIZE } else { "" }]));
+        self.io.mpv_command(json!(["set_property", "loop-file", loop_file(self.repeat)]));
+        self.set_mpv_cookies();
     }
 
     /// The liked songs, as their file left them; without this they are empty and never saved.
@@ -1253,9 +1259,16 @@ impl<I: Io> Backend<I> {
         self.clear_results();
         self.reset();
         self.set_status(&self.tr("Loading playlist…"));
+        self.fetch_playlist();
+    }
+
+    /// Has yt-dlp list the playlist. While `yt-dlp -U` replaces yt-dlp it waits for [`Self::ytdlp_updated`].
+    fn fetch_playlist(&mut self) {
         let token = self.token();
         self.fetch = Some(token);
-        self.io.fetch_playlist(token, &url);
+        if !self.ytdlp_updating {
+            self.io.fetch_playlist(token, &self.playlist_url);
+        }
     }
 
     fn playlist_loaded(&mut self, token: u64, outcome: Outcome) {
@@ -1279,9 +1292,7 @@ impl<I: Io> Backend<I> {
                     crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
                     if self.cookies_unreadable(&stderr) {
                         // Load it again without the sign-in.
-                        self.fetch = Some(token);
-                        let url = self.playlist_url.clone();
-                        self.io.fetch_playlist(token, &url);
+                        self.fetch_playlist();
                         return;
                     }
                 }
@@ -1764,6 +1775,12 @@ impl<I: Io> Backend<I> {
         }
         crate::log::note("yt-dlp", "looking for a newer one");
         self.ytdlp_updating = true;
+        if self.fetch.is_some() {
+            // The playlist's yt-dlp can't run on while it is replaced: it starts over with the new
+            // one, and what the killed run still answers is for a token no one waits for.
+            self.io.kill_fetch();
+            self.fetch = Some(self.token());
+        }
         true
     }
 
@@ -1789,6 +1806,10 @@ impl<I: Io> Backend<I> {
         }
         if self.status == updating {
             self.set_status("");
+        }
+        if self.fetch.is_some() {
+            self.set_status(&self.tr("Loading playlist…"));
+            self.fetch_playlist();
         }
         self.resolve_next();
     }
@@ -1823,7 +1844,13 @@ impl<I: Io> Backend<I> {
     fn apply_cookies(&mut self) {
         let browser = if self.cookies_broken { String::new() } else { self.cookies.clone() };
         self.io.set_cookies(&browser);
-        let raw = if browser.is_empty() { String::new() } else { format!("cookies-from-browser={browser}") };
+        self.set_mpv_cookies();
+    }
+
+    /// Hands the browser to mpv's yt-dlp alone.
+    fn set_mpv_cookies(&mut self) {
+        let signed_in = !self.cookies_broken && !self.cookies.is_empty();
+        let raw = if signed_in { format!("cookies-from-browser={}", self.cookies) } else { String::new() };
         self.io.mpv_command(json!(["set_property", "ytdl-raw-options", raw]));
     }
 
@@ -1979,8 +2006,8 @@ impl<I: Io> Backend<I> {
                 }
                 if position > 0 {
                     self.play_failures = 0;
-                    // Between resolves, so that no yt-dlp runs while it is replaced.
-                    if self.resolving.is_none() {
+                    // Between resolves and playlists, so that no yt-dlp runs while it is replaced.
+                    if self.resolving.is_none() && self.fetch.is_none() {
                         self.update_ytdlp(YTDLP_CHECK_EVERY);
                     }
                     if self.error_clears_on_play {
@@ -2024,6 +2051,10 @@ impl<I: Io> Backend<I> {
                     Failure::Stopped => self.tr("mpv stopped unexpectedly. Press N to try the next track."),
                 };
                 self.set_error(&message, false);
+                // The next track starts another mpv; with none installed there is nothing to set up.
+                if !matches!(failure, Failure::NotInstalled) {
+                    self.set_up_mpv();
+                }
             }
         }
     }

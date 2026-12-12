@@ -9,6 +9,7 @@ use crate::settings::Settings;
 struct FakeIo {
     posts: Vec<(u64, Request)>,
     fetches: Vec<(u64, String)>,
+    killed_fetches: usize,
     resolves: Vec<String>,
     resolve_tokens: Vec<u64>,
     /// The quick runs for several tracks' links.
@@ -35,7 +36,9 @@ impl Io for FakeIo {
     fn fetch_playlist(&mut self, token: u64, url: &str) {
         self.fetches.push((token, url.to_owned()));
     }
-    fn kill_fetch(&mut self) {}
+    fn kill_fetch(&mut self) {
+        self.killed_fetches += 1;
+    }
     fn resolve(&mut self, token: u64, id: &str) {
         self.resolves.push(id.to_owned());
         self.resolve_tokens.push(token);
@@ -1244,4 +1247,104 @@ fn shows_the_format_of_the_stream_playing() {
     // mpv finding the stream itself, nothing is known of it.
     backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
     assert!(backend.view().quality.is_empty());
+}
+
+#[test]
+fn a_restarted_mpv_is_set_up_again() {
+    let settings = settings();
+    settings.lock().set("volume", 30);
+    settings.lock().set("repeat", true);
+    settings.lock().set("cookies", "firefox");
+    let mut backend = fresh(&settings);
+    let setup = [
+        json!(["set_property", "volume", 30]),
+        json!(["set_property", "af", NORMALIZE]),
+        json!(["set_property", "loop-file", "inf"]),
+        json!(["set_property", "ytdl-raw-options", "cookies-from-browser=firefox"]),
+    ];
+    assert_eq!(backend.io().commands, setup);
+    assert_eq!(backend.io().cookies, "firefox");
+    backend.io().commands.clear();
+    // mpv crashes, and the next track starts another, which knows none of it.
+    backend.handle(Message::Mpv(mpv::Event::Failed(Failure::Stopped)));
+    assert_eq!(backend.io().commands, setup);
+    // With no mpv to start, they would only pile up.
+    backend.handle(Message::Mpv(mpv::Event::Failed(Failure::NotInstalled)));
+    assert_eq!(backend.io().commands.len(), setup.len());
+}
+
+/// A playlist's radio resumed: its track resolves while yt-dlp lists the playlist. Drift updates its own yt-dlp.
+fn resumed_playlist() -> Backend<FakeIo> {
+    let settings = settings();
+    settings.lock().set("playlistUrl", "https://music.youtube.com/playlist?list=PLx");
+    settings.lock().set("last/track", vec!["a", "Song", "X"]);
+    settings.lock().set("last/chain", false);
+    let mut backend = fresh(&settings);
+    backend.io().own_ytdlp = true;
+    backend.command(Command::Resume);
+    assert_eq!(backend.io().fetches.len(), 1);
+    backend
+}
+
+fn playlist_of_one() -> Outcome {
+    let stdout = br#"{"entries": [{"id": "p1", "title": "Playlist Song", "channel": "A"}]}"#.to_vec();
+    Outcome::Finished { success: true, stdout, stderr: Vec::new() }
+}
+
+#[test]
+fn the_daily_yt_dlp_update_waits_for_the_playlist() {
+    let mut backend = resumed_playlist();
+    backend.resolved(Some("https://stream/a"));
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 0);
+    let token = backend.io().fetches[0].0;
+    backend.handle(Message::Fetched(token, playlist_of_one()));
+    backend.resolved(Some("https://stream/p1"));
+    backend.handle(Message::Mpv(mpv::Event::Position(2.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+}
+
+#[test]
+fn a_playlist_waits_for_the_yt_dlp_update() {
+    let mut backend = resumed_playlist();
+    let token = backend.io().fetches[0].0;
+    backend.handle(Message::Fetched(token, playlist_of_one()));
+    backend.resolved(Some("https://stream/a"));
+    backend.resolved(Some("https://stream/p1"));
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    backend.command(Command::Submit("https://music.youtube.com/playlist?list=PLy".into()));
+    assert_eq!(backend.status(), "Loading playlist…");
+    assert_eq!(backend.io().fetches.len(), 1);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert_eq!(backend.status(), "Loading playlist…");
+    assert_eq!(backend.io().fetches.len(), 2);
+    let (token, url) = backend.io().fetches[1].clone();
+    assert_eq!(url, "https://music.youtube.com/playlist?list=PLy");
+    backend.handle(Message::Fetched(token, playlist_of_one()));
+    assert_eq!(backend.current().id, "p1");
+}
+
+#[test]
+fn an_out_of_date_yt_dlp_is_updated_before_the_playlist_goes_on() {
+    let mut backend = resumed_playlist();
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] a: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(backend.status(), "Updating yt-dlp…");
+    assert_eq!(backend.io().killed_fetches, 1);
+    // The killed run's answer is no playlist that failed to load.
+    let killed = backend.io().fetches[0].0;
+    let outcome = Outcome::Finished { success: false, stdout: Vec::new(), stderr: Vec::new() };
+    backend.handle(Message::Fetched(killed, outcome));
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.io().fetches.len(), 1);
+    // With the new yt-dlp both start over: the playlist and the track.
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.status(), "Loading playlist…");
+    assert_eq!(backend.io().fetches.len(), 2);
+    assert_eq!(backend.io().resolves, ["a", "a"]);
+    let token = backend.io().fetches[1].0;
+    backend.handle(Message::Fetched(token, playlist_of_one()));
+    assert_eq!(ids(&backend.queue()), ["p1"]);
+    assert_eq!(backend.current().id, "a");
 }
