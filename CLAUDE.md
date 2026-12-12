@@ -6,12 +6,29 @@ Drift is an Omarchy desktop app that also ships for Windows and macOS: endless Y
 
 ## Worktrees
 
-Make a git worktree of your own for every task, with its own branch, and work only there: the main checkout is the user's, and other agents may be at work at the same time.
+Every task gets a git worktree of its own, on its own branch from a fresh `origin/master`, and is worked on only there. The main checkout is the user's, and other agents may be at work in their worktrees at the same time.
 
 ```sh
 git fetch origin
-git worktree add .claude/worktrees/<name> -b <name> origin/master   # from the main checkout; git ignores the folder
-git worktree remove .claude/worktrees/<name>                        # once its branch is merged
+git worktree add .claude/worktrees/<name> -b <name> --no-track origin/master   # from the main checkout; git ignores the folder
+```
+
+A session that already starts in a worktree uses that one. If the name is taken, pick another: never `-B` or `--force`.
+
+**Commit only when the user says so.** Until then leave the changes uncommitted in the worktree, and end with its path, what changed and what was checked. The go-ahead covers that commit, on the worktree's own branch, never on master; pushing and opening a PR need their own, unless the user asked for them too.
+
+**Leave what others use alone:**
+
+- Other worktrees and their branches: don't edit, commit, rebase, remove or delete them, even if they look finished.
+- The main checkout: no edits, `switch`, `pull` or `reset` there. To catch up with master, commit first, then `git fetch origin && git rebase origin/master` in your own worktree.
+- What all worktrees share in git: no `git stash` (one stack for all of them), no `git config` changes.
+- Builds: keep each worktree's own `rust/target` (no shared `CARGO_TARGET_DIR`), and never kill `cargo`, `rustc` or `drift` by name.
+- The running Drift: only one runs at a time, on the user's settings, so it may be the user's or another agent's. `cargo test` and `clippy` are always fine, but ask before starting or quitting the app; `bin\build-windows.ps1 -Run` stops every Drift there is, while without `-Run` it stops only its own worktree's.
+
+Once the branch is merged, remove your own worktree, without `--force`: if git refuses, there is work left in it.
+
+```sh
+git worktree remove .claude/worktrees/<name>   # from the main checkout
 ```
 
 ## Commands
