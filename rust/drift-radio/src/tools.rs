@@ -360,6 +360,21 @@ pub fn site_error(stderr: &[u8]) -> String {
     }
 }
 
+/// True if yt-dlp didn't get through to YouTube, or YouTube had trouble of its own, so the same run may
+/// work in a while. yt-dlp names the cause in English, whatever language the system's own error is in:
+/// "(caused by TransportError(…))", against "(caused by <HTTPError 404: Not Found>)" for a bad link.
+pub fn unreachable(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("ERROR:"))
+        .filter_map(|line| line.rsplit_once("(caused by "))
+        .any(|(_, cause)| {
+            ["TransportError(", "ProxyError(", "IncompleteRead", "<IncompleteRead", "<HTTPError 5"]
+                .iter()
+                .any(|known| cause.starts_with(known))
+        })
+}
+
 /// True if yt-dlp failed because YouTube plays the video only to signed-in adults, so mpv's try at
 /// its page would fail the same way.
 pub fn age_restricted(stderr: &[u8]) -> bool {
@@ -500,6 +515,23 @@ mod tests {
         assert!(!ytdlp_outdated(b"ERROR: Failed to decrypt with DPAPI\n"));
         // Only its errors count, not a line of the video's description it echoed.
         assert!(!ytdlp_outdated(b"the page needs to be reloaded\n"));
+    }
+
+    #[test]
+    fn knows_a_lost_connection_from_a_bad_link() {
+        // As yt-dlp prints them, the system's own words in its code page.
+        assert!(unreachable(
+            b"ERROR: [youtube:tab] PLx: Unable to download API page: Failed to establish a new connection: [WinError \
+              10061] \xcf\xee\xe4 (caused by TransportError('[WinError 10061] \xcf\xee\xe4'))\nnull\n"
+        ));
+        assert!(unreachable(b"ERROR: [youtube:tab] PLx: x (caused by <HTTPError 503: Service Unavailable>)\n"));
+        assert!(!unreachable(
+            b"ERROR: [youtube:tab] PLx: Unable to download API page: HTTP Error 400: Bad Request (caused by \
+              <HTTPError 400: Bad Request>)\nnull\n"
+        ));
+        assert!(!unreachable(b"ERROR: [youtube:tab] PLx: The playlist does not exist.\n"));
+        // What another try doesn't mend.
+        assert!(!unreachable(b"ERROR: [youtube:tab] PLx: Failed to parse JSON (caused by JSONDecodeError('x'))\n"));
     }
 
     #[test]

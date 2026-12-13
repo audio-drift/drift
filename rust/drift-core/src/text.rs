@@ -183,8 +183,47 @@ pub fn link_id(link: &str) -> String {
     }
     let rest = &link[PREFIX.len()..];
     let id = rest.strip_suffix('/').unwrap_or(rest);
-    let valid = id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if valid { id.to_owned() } else { String::new() }
+    if is_video_id(id) { id.to_owned() } else { String::new() }
+}
+
+fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The video id in a YouTube or YouTube Music link to one song or video, or ""
+/// for anything else. A link that names a playlist too is the playlist's.
+///
+/// ```
+/// use drift_core::video_link_id;
+/// assert_eq!(video_link_id("https://music.youtube.com/watch?v=pRpeEdMmmQ0&si=x"), "pRpeEdMmmQ0");
+/// assert_eq!(video_link_id("https://youtu.be/pRpeEdMmmQ0?t=5"), "pRpeEdMmmQ0");
+/// assert_eq!(video_link_id("https://www.youtube.com/watch?v=pRpeEdMmmQ0&list=PL1"), "");
+/// ```
+pub fn video_link_id(link: &str) -> String {
+    let link = qt_trimmed(link);
+    let Some(rest) = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")) else {
+        return String::new();
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = address.split_once('/').unwrap_or((address, ""));
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let value = |key: &str| query.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='));
+    if value("list").is_some_and(|list| !list.is_empty()) {
+        return String::new();
+    }
+    let id = match host.to_ascii_lowercase().as_str() {
+        "youtu.be" => Some(path),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+            if path == "watch" {
+                value("v")
+            } else {
+                path.strip_prefix("shorts/").or_else(|| path.strip_prefix("live/"))
+            }
+        }
+        _ => None,
+    };
+    id.filter(|id| is_video_id(id)).unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]
@@ -209,6 +248,29 @@ mod tests {
         assert_eq!(link_id("drift://play/abc\ndefghijk"), "");
         assert_eq!(link_id("drift://plaé"), "");
         assert_eq!(link_id("\u{3000}drift://play/a_c-efghijk\u{a0}"), "a_c-efghijk");
+    }
+
+    #[test]
+    fn video_link_edges() {
+        for link in [
+            " http://YouTube.com/watch?app=desktop&v=a_c-efghijk#t=1 ",
+            "https://m.youtube.com/shorts/a_c-efghijk/",
+            "https://www.youtube.com/live/a_c-efghijk?feature=share",
+            "https://music.youtube.com/watch?v=a_c-efghijk&list=",
+        ] {
+            assert_eq!(video_link_id(link), "a_c-efghijk", "{link}");
+        }
+        for link in [
+            "https://music.youtube.com/playlist?list=PL1",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/@channel",
+            "https://youtube.com.example.com/watch?v=a_c-efghijk",
+            "https://example.com/watch?v=a_c-efghijk",
+            "a_c-efghijk",
+            "https://",
+        ] {
+            assert_eq!(video_link_id(link), "", "{link}");
+        }
     }
 
     #[test]
