@@ -226,11 +226,11 @@ enum Kind {
 }
 
 fn typed(kind: Kind, raw: Vec<String>) -> Option<Value> {
-    let first = || raw.first().cloned().unwrap_or_default();
+    let first = raw.first().map_or("", String::as_str);
     Some(match kind {
         Kind::String => Value::String(raw.join(", ")),
-        Kind::Int => Value::from(first().trim().parse::<i64>().ok()?),
-        Kind::Bool => Value::Bool(first() == "true"),
+        Kind::Int => Value::from(first.trim().parse::<i64>().ok()?),
+        Kind::Bool => Value::Bool(first == "true"),
         Kind::List => Value::Array(raw.into_iter().map(Value::String).collect()),
     })
 }
@@ -295,9 +295,7 @@ fn read_registry() -> BTreeMap<String, Vec<String>> {
     let Ok(root) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\drift\drift") else { return found };
     for &(key, _) in QT_KEYS {
         let (folder, name) = key.rsplit_once('/').unwrap_or(("", key));
-        let Ok(parent) = (if folder.is_empty() { root.open_subkey("") } else { root.open_subkey(folder) }) else {
-            continue;
-        };
+        let Ok(parent) = root.open_subkey(folder) else { continue };
         let Ok(value) = parent.get_raw_value(name) else { continue };
         let values = match value.vtype {
             RegType::REG_DWORD => parent.get_value::<u32, _>(name).map(|n| vec![n.to_string()]).ok(),

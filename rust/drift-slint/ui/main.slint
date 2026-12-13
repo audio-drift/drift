@@ -559,7 +559,6 @@ component SeekBar inherits Rectangle {
     in property <float> value;
     in property <float> maximum;
     in property <bool> enabled;
-    out property <bool> pressed: touch.pressed;
     out property <float> shown: touch.pressed ? root.dragged : root.value;
     callback seek(float);
 
@@ -752,6 +751,12 @@ component Slider inherits Rectangle {
 component Clock inherits Label {
     width: 44px;
     color: Theme.text-muted;
+}
+
+// A shortcut's key, in the shortcuts panel.
+component KeyLabel inherits Label {
+    color: Theme.accent;
+    font-weight: 600;
 }
 
 export component MainWindow inherits Window {
@@ -1096,7 +1101,6 @@ export component MainWindow inherits Window {
                 spacing: 12px;
                 Label {
                     horizontal-stretch: 1;
-                    vertical-alignment: center;
                     text: root.error;
                     color: Theme.error;
                     wrap: word-wrap;
@@ -1112,7 +1116,6 @@ export component MainWindow inherits Window {
                 spacing: 12px;
                 Label {
                     horizontal-stretch: 1;
-                    vertical-alignment: center;
                     text: Tr.tr("Drift closed because of an error last time");
                     color: Theme.text-muted;
                     overflow: elide;
@@ -1607,73 +1610,73 @@ export component MainWindow inherits Window {
                         spacing-vertical: 10px;
 
                         Row {
-                            Label { text: "Space"; color: Theme.accent; font-weight: 600; min-width: 72px; }
+                            KeyLabel { text: "Space"; min-width: 72px; }
                             Label { text: Tr.tr("Play or pause"); }
                         }
                         Row {
-                            Label { text: "N  P"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "N  P"; }
                             Label { text: Tr.tr("Next or previous track"); }
                         }
                         Row {
-                            Label { text: "X"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "X"; }
                             Label { text: Tr.tr("Never play this track again"); }
                         }
                         Row {
-                            Label { text: "H"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "H"; }
                             Label { text: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track"); }
                         }
                         Row {
-                            Label { text: "F"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "F"; }
                             Label { text: Tr.tr("Liked songs and their radio"); }
                         }
                         Row {
-                            Label { text: "← →"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "← →"; }
                             Label { text: Tr.tr("Seek 10 seconds"); }
                         }
                         Row {
-                            Label { text: "↑ ↓"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "↑ ↓"; }
                             Label { text: Tr.tr("Volume"); }
                         }
                         Row {
-                            Label { text: "M"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "M"; }
                             Label { text: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute"); }
                         }
                         Row {
-                            Label { text: "R"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "R"; }
                             Label { text: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track"); }
                         }
                         Row {
-                            Label { text: "L"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "L"; }
                             Label {
                                 text: root.normalize ? Tr.tr("Stop leveling the loudness of tracks") : Tr.tr("Level the loudness of tracks");
                             }
                         }
                         Row {
-                            Label { text: "Ctrl+L"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Ctrl+L"; }
                             Label { text: Tr.tr("Search or change playlist"); }
                         }
                         Row {
-                            Label { text: "G"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "G"; }
                             Label { text: Tr.tr("Moods and genres"); }
                         }
                         Row {
-                            Label { text: "Enter"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Enter"; }
                             Label { text: Tr.tr("Search, or play the picked song"); }
                         }
                         Row {
-                            Label { text: "Esc"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Esc"; }
                             Label { text: Tr.tr("Close search results"); }
                         }
                         Row {
-                            Label { text: "D"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "D"; }
                             Label { text: root.discord ? Tr.tr("Hide the track from Discord") : Tr.tr("Show the track in Discord"); }
                         }
                         Row {
-                            Label { text: "B"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "B"; }
                             Label { text: Tr.tr("Report a bug"); }
                         }
                         Row {
-                            Label { text: "S"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "S"; }
                             Label {
                                 text: root.browser != ""
                                     ? Tr.arg("Signed in through %1 (S: next browser)", root.browser)
@@ -1681,28 +1684,28 @@ export component MainWindow inherits Window {
                             }
                         }
                         Row {
-                            Label { text: "T"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "T"; }
                             Label { text: Tr.tr("Appearance: themes and the background"); }
                         }
                         Row {
-                            Label { text: "?"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "?"; }
                             Label { text: Tr.tr("Show shortcuts"); }
                         }
                         Row {
-                            Label { text: "Q"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Q"; }
                             Label { text: Tr.tr("Quit"); }
                         }
                         // Global hotkeys, see smtc.rs.
                         if root.windows: Row {
-                            Label { text: "Alt+X"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Alt+X"; }
                             Label { text: Tr.tr("Play or pause, from anywhere"); }
                         }
                         if root.windows: Row {
-                            Label { text: "Alt+C"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Alt+C"; }
                             Label { text: Tr.tr("Next track, from anywhere"); }
                         }
                         if root.windows: Row {
-                            Label { text: "Alt+V  Alt+B"; color: Theme.accent; font-weight: 600; }
+                            KeyLabel { text: "Alt+V  Alt+B"; }
                             Label { text: Tr.tr("Volume down or up, from anywhere"); }
                         }
                     }

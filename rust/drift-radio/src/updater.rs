@@ -22,7 +22,7 @@ const LATEST: &str = "https://api.github.com/repos/audio-drift/drift/releases/la
 /// Anything a release points to outside of this is ignored.
 const RELEASES: &str = "https://github.com/audio-drift/drift/releases/";
 /// The asset this platform updates from.
-pub const INSTALLER: &str = if cfg!(target_os = "macos") { "Drift-macos.dmg" } else { "Drift-setup-x64.exe" };
+const INSTALLER: &str = if cfg!(target_os = "macos") { "Drift-macos.dmg" } else { "Drift-setup-x64.exe" };
 
 /// How often releases are looked for: Drift stays in the tray for days.
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -49,7 +49,7 @@ fn wait(time: Duration) {
 
 /// A release as GitHub's API describes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Release {
+struct Release {
     /// "0.4.0", from the tag, digits and dots only.
     pub version: String,
     /// Its page, or the latest release's.
@@ -61,7 +61,7 @@ pub struct Release {
 }
 
 /// The numbers of a version, up to the first thing that isn't one, as `QVersionNumber::fromString` reads it.
-pub fn version_numbers(text: &str) -> Vec<u64> {
+fn version_numbers(text: &str) -> Vec<u64> {
     let mut numbers = Vec::new();
     for part in text.split('.') {
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
@@ -83,12 +83,12 @@ fn normalized(text: &str) -> Vec<u64> {
 }
 
 /// True if `candidate` is a version later than `current`.
-pub fn is_newer(candidate: &str, current: &str) -> bool {
+fn is_newer(candidate: &str, current: &str) -> bool {
     !version_numbers(candidate).is_empty() && normalized(candidate) > normalized(current)
 }
 
 /// Reads GitHub's answer for the latest release.
-pub fn parse_release(json: &[u8]) -> Release {
+fn parse_release(json: &[u8]) -> Release {
     let object: Value = serde_json::from_slice(json).unwrap_or(Value::Null);
     let tag = object["tag_name"].as_str().unwrap_or_default();
     let tag = tag.strip_prefix('v').unwrap_or(tag);
@@ -116,16 +116,9 @@ pub fn parse_release(json: &[u8]) -> Release {
 }
 
 fn hash_of(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1 << 16];
-    loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
-            return Some(hex(&hash.finalize()));
-        }
-        hash.update(&buffer[..read]);
-    }
+    std::io::copy(&mut File::open(path).ok()?, &mut hash).ok()?;
+    Some(hex(&hash.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -141,8 +134,7 @@ fn bundle() -> Option<PathBuf> {
 /// installer again; on macOS, a Drift.app in a folder Drift may write to.
 fn installed() -> bool {
     if cfg!(windows) {
-        std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").is_file()))
-            == Some(true)
+        std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|dir| dir.join("unins000.exe").is_file()))
     } else if cfg!(target_os = "macos") {
         bundle().is_some_and(|app| {
             app.extension().is_some_and(|e| e == "app")

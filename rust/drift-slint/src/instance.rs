@@ -3,7 +3,7 @@
 //! line) and quits, and the running one shows its window and plays the link.
 //! A Unix socket in the user's runtime folder, or a named pipe on Windows.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name, Stream};
@@ -58,22 +58,12 @@ pub fn claim(link: &str) -> std::io::Result<Claim> {
 pub fn serve(listener: interprocess::local_socket::Listener, launched: impl Fn(String) + Send + 'static) {
     let _ = std::thread::Builder::new().name("instance".into()).spawn(move || {
         for stream in listener.incoming().filter_map(Result::ok) {
+            // One line, at most a few kilobytes: a link, from whoever connects.
             let mut line = String::new();
-            let _ = BufReader::new(stream).take_line(&mut line);
+            let _ = BufReader::new(stream).take(4096).read_line(&mut line);
             launched(line);
         }
     });
-}
-
-trait TakeLine {
-    fn take_line(self, line: &mut String) -> std::io::Result<usize>;
-}
-
-impl<R: BufRead> TakeLine for R {
-    /// One line, at most a few kilobytes: a link, from whoever connects.
-    fn take_line(self, line: &mut String) -> std::io::Result<usize> {
-        self.take(4096).read_line(line)
-    }
 }
 
 /// Removes the socket file at exit.

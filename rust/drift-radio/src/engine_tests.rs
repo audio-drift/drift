@@ -87,6 +87,15 @@ fn fresh(settings: &settings::Shared) -> Backend<FakeIo> {
     Backend::new(FakeIo::default(), I18n::new("en"), settings.clone())
 }
 
+/// The radio of the song "s", with these tracks from its mix up next.
+fn seeded(settings: &settings::Shared, tracks: &[Track]) -> Backend<FakeIo> {
+    let mut backend = fresh(settings);
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    backend.add_radio(&seed, tracks);
+    backend
+}
+
 fn track(id: &str, title: &str, artist: &str) -> Track {
     Track::new(id, title, artist)
 }
@@ -204,10 +213,7 @@ fn plays_queued_track_and_rebuilds_up_next_from_it() {
 
 #[test]
 fn previous_goes_back_and_next_returns() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &[track("a", "A", "X"), track("b", "B", "X"), track("c", "C", "X")]);
+    let mut backend = seeded(&settings(), &[track("a", "A", "X"), track("b", "B", "X"), track("c", "C", "X")]);
     backend.command(Command::Previous); // nothing has played yet
     assert!(backend.current().id.is_empty());
     backend.command(Command::TogglePause);
@@ -447,10 +453,7 @@ fn failed_stream_is_resolved_once() {
 
 #[test]
 fn stops_after_tracks_fail_in_a_row() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     for _ in 0..3 {
         // yt-dlp fails, so mpv gets the watch page, and fails on it too.
@@ -464,10 +467,7 @@ fn stops_after_tracks_fail_in_a_row() {
 
 #[test]
 fn next_stream_waits_for_current_to_play() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &[track("first", "First", "C"), track("second", "Second", "C")]);
+    let mut backend = seeded(&settings(), &[track("first", "First", "C"), track("second", "Second", "C")]);
     backend.command(Command::TogglePause);
     assert_eq!(backend.current().id, "first");
     backend.resolved(None);
@@ -507,10 +507,7 @@ fn skipping_loads_only_resolved_streams() {
 
 #[test]
 fn a_skip_waits_for_the_run_about_to_find_its_link() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.found("m0", false);
     // m1 is the one yt-dlp is at: a new run would only start over.
@@ -539,10 +536,7 @@ fn a_run_is_worth_waiting_for_once_it_has_run_longer_than_the_tracks_ahead_take(
 
 #[test]
 fn a_track_the_quick_run_passes_by_is_resolved_at_once() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     // The next one's link came, so there is none for the track waiting; the rest can wait.
     backend.found("m1", false);
@@ -556,10 +550,7 @@ fn a_track_the_quick_run_passes_by_is_resolved_at_once() {
 
 #[test]
 fn a_track_passed_by_is_resolved_at_once_though_the_next_link_is_refused() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.found("m1", true);
     assert_eq!(backend.io().killed_resolves, 1);
@@ -571,10 +562,7 @@ fn a_track_passed_by_is_resolved_at_once_though_the_next_link_is_refused() {
 
 #[test]
 fn a_quick_link_refused_for_the_track_waiting_is_looked_for_again_at_once() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.found("m0", true);
     assert_eq!(backend.io().killed_resolves, 1);
@@ -593,10 +581,7 @@ fn a_quick_link_refused_for_the_track_waiting_is_looked_for_again_at_once() {
 
 #[test]
 fn quick_links_refused_every_time_leave_the_track_to_its_page() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     for _ in 0..=MORE_LINKS {
         assert!(backend.io().loads.is_empty());
@@ -609,10 +594,7 @@ fn quick_links_refused_every_time_leave_the_track_to_its_page() {
 fn signed_in_each_track_gets_a_resolve_with_every_format() {
     let settings = settings();
     settings.lock().set("cookies", "firefox");
-    let mut backend = fresh(&settings);
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings, &mix(5));
     backend.command(Command::TogglePause);
     backend.resolved(Some("https://stream/m0"));
     assert_eq!(backend.io().resolves, ["m0", "m1"]);
@@ -621,11 +603,8 @@ fn signed_in_each_track_gets_a_resolve_with_every_format() {
 
 #[test]
 fn signing_in_ends_the_run_for_the_next_tracks() {
-    let mut backend = fresh(&settings());
+    let mut backend = seeded(&settings(), &mix(5));
     backend.io().browsers = vec!["firefox".into()];
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
     backend.command(Command::TogglePause);
     backend.found("m0", false);
     backend.command(Command::NextBrowser);
@@ -827,10 +806,7 @@ fn snapshots_share_lists_that_did_not_change() {
 
 #[test]
 fn a_killed_resolve_that_found_its_link_still_serves_previous() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.command(Command::Next);
     assert_eq!(backend.current().id, "m1");
@@ -848,10 +824,7 @@ fn a_killed_resolve_that_found_its_link_still_serves_previous() {
 
 #[test]
 fn covers_of_the_next_tracks_are_ready_before_a_skip() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     assert_eq!(backend.io().covers, ["m0", "m1", "m2"]);
     backend.command(Command::TogglePause);
     assert_eq!(backend.io().covers, ["m0", "m1", "m2", "m3"]);
@@ -968,10 +941,7 @@ fn site_errors_are_not_blamed_on_cookies() {
 fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
     let settings = settings();
     settings.lock().set("cookies", "firefox");
-    let mut backend = fresh(&settings);
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &[track("a", "A", "B"), track("b", "B", "B")]);
+    let mut backend = seeded(&settings, &[track("a", "A", "B"), track("b", "B", "B")]);
     backend.command(Command::TogglePause);
     let stderr = b"ERROR: [youtube] a: The page needs to be reloaded.\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
@@ -992,10 +962,7 @@ fn a_sign_in_yt_dlp_fails_with_is_left_off_for_the_run() {
 
 #[test]
 fn an_out_of_date_yt_dlp_is_said_to_be() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     let outdated = "yt-dlp seems out of date: YouTube won't play with it (The page needs to be reloaded.). \
                     Update it with “sudo pacman -Syu yt-dlp”, then press N.";
@@ -1020,11 +987,8 @@ fn an_out_of_date_yt_dlp_is_said_to_be() {
 
 #[test]
 fn an_out_of_date_yt_dlp_of_drift_s_own_updates_itself() {
-    let mut backend = fresh(&settings());
+    let mut backend = seeded(&settings(), &mix(3));
     backend.io().own_ytdlp = true;
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(3));
     backend.command(Command::TogglePause);
     backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
     // The track waits for the update rather than going to mpv, and no other yt-dlp starts meanwhile.
@@ -1045,11 +1009,8 @@ fn an_out_of_date_yt_dlp_of_drift_s_own_updates_itself() {
 
 #[test]
 fn the_latest_yt_dlp_failing_is_said_to_be() {
-    let mut backend = fresh(&settings());
+    let mut backend = seeded(&settings(), &mix(3));
     backend.io().own_ytdlp = true;
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(3));
     backend.command(Command::TogglePause);
     let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
@@ -1069,11 +1030,8 @@ fn the_latest_yt_dlp_failing_is_said_to_be() {
 
 #[test]
 fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
-    let mut backend = fresh(&settings());
+    let mut backend = seeded(&settings(), &mix(6));
     backend.io().own_ytdlp = true;
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(6));
     backend.command(Command::TogglePause);
     backend.found("m0", false);
     // The yt-dlp finding the next tracks' links runs first; the update waits for it to end.
@@ -1098,10 +1056,7 @@ fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
 
 #[test]
 fn a_video_s_own_trouble_is_no_reason_to_update() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(3));
+    let mut backend = seeded(&settings(), &mix(3));
     backend.command(Command::TogglePause);
     backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: Video unavailable\n".to_vec());
     assert!(backend.error().is_empty());
@@ -1113,10 +1068,7 @@ fn a_video_s_own_trouble_is_no_reason_to_update() {
 fn a_skip_during_the_try_without_the_sign_in_signs_in_again() {
     let settings = settings();
     settings.lock().set("cookies", "firefox");
-    let mut backend = fresh(&settings);
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(3));
+    let mut backend = seeded(&settings, &mix(3));
     backend.command(Command::TogglePause);
     backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
     assert_eq!(backend.io().resolves, ["m0", "m0"]);
@@ -1132,10 +1084,7 @@ fn a_skip_during_the_try_without_the_sign_in_signs_in_again() {
 
 #[test]
 fn a_refused_link_is_replaced_before_its_turn() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.resolved(Some("https://stream/m0"));
     backend.resolved_refused();
@@ -1148,10 +1097,7 @@ fn a_refused_link_is_replaced_before_its_turn() {
 
 #[test]
 fn a_track_whose_links_are_all_refused_goes_to_its_page() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     for _ in 0..=MORE_LINKS {
         assert!(backend.io().loads.is_empty());
@@ -1163,10 +1109,7 @@ fn a_track_whose_links_are_all_refused_goes_to_its_page() {
 
 #[test]
 fn a_refused_link_of_a_skipped_track_is_not_kept() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.command(Command::Next);
     // The killed run for m0 had its link already, a refused one.
@@ -1184,10 +1127,7 @@ const AGE: &[u8] =
 
 #[test]
 fn an_age_restricted_track_leaves_up_next_before_its_turn() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.resolved(Some("https://stream/m0"));
     backend.resolved_output(false, Vec::new(), AGE.to_vec());
@@ -1200,10 +1140,7 @@ fn an_age_restricted_track_leaves_up_next_before_its_turn() {
 
 #[test]
 fn an_age_restricted_track_playing_now_is_skipped_at_once() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &mix(5));
+    let mut backend = seeded(&settings(), &mix(5));
     backend.command(Command::TogglePause);
     backend.resolved_output(false, Vec::new(), AGE.to_vec());
     assert_eq!(backend.error(), "Couldn't play “Mix 0”, skipped it.");
@@ -1234,10 +1171,7 @@ fn an_age_restricted_track_is_tried_both_ways_when_signed_in() {
 
 #[test]
 fn shows_the_format_of_the_stream_playing() {
-    let mut backend = fresh(&settings());
-    let seed = track("s", "Seed", "A");
-    backend.set_seeds(vec![seed.clone()]);
-    backend.add_radio(&seed, &[track("a", "A", "C"), track("b", "B", "C")]);
+    let mut backend = seeded(&settings(), &[track("a", "A", "C"), track("b", "B", "C")]);
     let stdout = b"opus 256\nhttps://stream/a\n".to_vec();
     backend.resolved_output(true, stdout, Vec::new());
     backend.command(Command::TogglePause);

@@ -74,8 +74,8 @@ pub struct App {
     window: RefCell<Option<MainWindow>>,
     pub engine: Handle,
     pub i18n: I18n,
-    pub discord: Discord,
-    pub updater: Updater,
+    discord: Discord,
+    updater: Updater,
     revision: Cell<i32>,
     look: Cell<Look>,
     settings: Shared,
@@ -125,12 +125,6 @@ impl App {
         self.followers.borrow_mut().push(follower);
     }
 
-    /// A translation in the language in use.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn tr(&self, source: &str) -> String {
-        self.i18n.tr(source)
-    }
-
     /// The window, if it is built.
     pub fn window(&self) -> Option<MainWindow> {
         self.window.borrow().as_ref().map(ComponentHandle::clone_strong)
@@ -144,6 +138,10 @@ impl App {
                 self.refresh_backdrop(true);
             }
         }
+        self.tell_followers(view);
+    }
+
+    fn tell_followers(&self, view: &Snapshot) {
         for follower in self.followers.borrow().iter() {
             follower(self, view);
         }
@@ -213,9 +211,7 @@ impl App {
                 window.global::<Tr>().set_revision(self.revision.get());
             }
             self.engine.send(Command::SetLanguage(self.i18n.language()));
-            for follower in self.followers.borrow().iter() {
-                follower(self, &self.engine.snapshot());
-            }
+            self.tell_followers(&self.engine.snapshot());
         }
     }
 
@@ -374,13 +370,8 @@ impl App {
         let Some(window) = self.window() else { return };
         match picture {
             Ok(picture) => {
-                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &picture.rgba,
-                    picture.width,
-                    picture.height,
-                );
                 let theme = window.global::<Theme>();
-                theme.set_backdrop(slint::Image::from_rgba8(pixels));
+                theme.set_backdrop(image(&picture.rgba, picture.width, picture.height));
                 theme.set_has_backdrop(true);
             }
             Err(e) => {
@@ -391,13 +382,13 @@ impl App {
     }
 
     /// The theme picked in Appearance.
-    pub fn pick_theme(&self, id: &str) {
+    fn pick_theme(&self, id: &str) {
         self.settings.lock().set(THEME, id);
         self.repaint();
     }
 
     /// "theme", "none", "cover" or "image" (the picture chosen last).
-    pub fn set_background(&self, mode: &str) {
+    fn set_background(&self, mode: &str) {
         let has_image = !self.settings.lock().string(BACKGROUND_IMAGE).is_empty();
         if mode == "image" && !has_image {
             self.choose_image();
@@ -408,7 +399,7 @@ impl App {
     }
 
     /// A picture from disk becomes the background.
-    pub fn set_image(&self, path: &Path) {
+    fn set_image(&self, path: &Path) {
         self.settings.lock().update(
             vec![(BACKGROUND, "image".into()), (BACKGROUND_IMAGE, path.to_string_lossy().into_owned().into())],
             &[],
@@ -418,7 +409,7 @@ impl App {
     }
 
     /// The system's file dialog, for a picture.
-    pub fn choose_image(&self) {
+    fn choose_image(&self) {
         let start = {
             let settings = self.settings.lock();
             let last = PathBuf::from(settings.string(BACKGROUND_IMAGE));
@@ -439,18 +430,18 @@ impl App {
         });
     }
 
-    pub fn set_blur(&self, blur: i32) {
+    fn set_blur(&self, blur: i32) {
         self.settings.lock().set(BACKGROUND_BLUR, blur.clamp(0, 100));
         self.repaint();
     }
 
-    pub fn set_dim(&self, dim: i32) {
+    fn set_dim(&self, dim: i32) {
         self.settings.lock().set(BACKGROUND_DIM, dim.clamp(0, 100));
         self.repaint();
     }
 
     /// The themes folder in the file manager, with an example theme in it the first time.
-    pub fn open_themes_folder(&self) {
+    fn open_themes_folder(&self) {
         let Some(dir) = themes::themes_dir() else { return };
         if let Err(e) = themes::ensure_dir(&dir) {
             drift_radio::log::note("theme", &format!("{}: {e}", dir.display()));
@@ -488,9 +479,7 @@ impl App {
             set_offer(&window, &offer);
         }
         *self.offer.borrow_mut() = offer;
-        for follower in self.followers.borrow().iter() {
-            follower(self, &self.engine.snapshot());
-        }
+        self.tell_followers(&self.engine.snapshot());
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -582,6 +571,7 @@ impl App {
         window.on_dislike(send(|| Command::Dislike));
         window.on_toggle_like(send(|| Command::ToggleLike));
         window.on_play_likes(send(|| Command::PlayLikes));
+        window.on_next_browser(send(|| Command::NextBrowser));
 
         let send_with = |make: fn(i32) -> Command| {
             let engine = self.sender();
@@ -596,20 +586,19 @@ impl App {
         window.on_change_volume(send_with(|v| Command::ChangeVolume(i64::from(v))));
         window.on_set_volume(send_with(|v| Command::SetVolume(i64::from(v))));
 
-        let engine = self.sender();
-        window.on_submit(move |text| engine.send(Command::Submit(text.into())));
-        let engine = self.sender();
-        window.on_play_query(move |text| engine.send(Command::PlayQuery(text.into())));
-        let engine = self.sender();
-        window.on_unlike(move |id| engine.send(Command::Unlike(id.into())));
-        let engine = self.sender();
-        window.on_play_liked(move |id| engine.send(Command::PlayLiked(id.into())));
+        let send_text = |make: fn(String) -> Command| {
+            let engine = self.sender();
+            move |text: SharedString| engine.send(make(text.into()))
+        };
+        window.on_submit(send_text(Command::Submit));
+        window.on_play_query(send_text(Command::PlayQuery));
+        window.on_unlike(send_text(Command::Unlike));
+        window.on_play_liked(send_text(Command::PlayLiked));
+
         let engine = self.sender();
         window.on_set_normalize(move |on| engine.send(Command::SetNormalize(on)));
         let engine = self.sender();
         window.on_set_repeat(move |on| engine.send(Command::SetRepeat(on)));
-        let engine = self.sender();
-        window.on_next_browser(move || engine.send(Command::NextBrowser));
 
         let app = Rc::downgrade(self);
         let weak = window.as_weak();
@@ -634,12 +623,6 @@ impl App {
             }
         });
         let app = Rc::downgrade(self);
-        window.on_choose_image(move || {
-            if let Some(app) = app.upgrade() {
-                app.choose_image();
-            }
-        });
-        let app = Rc::downgrade(self);
         window.on_set_blur(move |blur| {
             if let Some(app) = app.upgrade() {
                 app.set_blur(blur);
@@ -651,18 +634,20 @@ impl App {
                 app.set_dim(dim);
             }
         });
-        let app = Rc::downgrade(self);
-        window.on_open_themes_folder(move || {
-            if let Some(app) = app.upgrade() {
-                app.open_themes_folder();
+        let call = |work: fn(&App)| {
+            let app = Rc::downgrade(self);
+            move || {
+                if let Some(app) = app.upgrade() {
+                    work(&app);
+                }
             }
-        });
-        let app = Rc::downgrade(self);
-        window.on_reload_themes(move || {
-            if let Some(app) = app.upgrade() {
-                app.reload_themes();
-            }
-        });
+        };
+        window.on_choose_image(call(App::choose_image));
+        window.on_open_themes_folder(call(App::open_themes_folder));
+        window.on_reload_themes(call(App::reload_themes));
+        window.on_install_update(call(App::install_update));
+        window.on_report_bug(call(App::report_bug));
+        window.on_dismiss_crash(call(|app| app.set_crash(None)));
         // A picture dropped onto the window becomes its background (X11, Windows and macOS: winit has no drops on Wayland).
         {
             use slint::winit_030::winit::event::WindowEvent;
@@ -679,24 +664,6 @@ impl App {
                 EventResult::Propagate
             });
         }
-        let app = Rc::downgrade(self);
-        window.on_install_update(move || {
-            if let Some(app) = app.upgrade() {
-                app.install_update();
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_report_bug(move || {
-            if let Some(app) = app.upgrade() {
-                app.report_bug();
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_dismiss_crash(move || {
-            if let Some(app) = app.upgrade() {
-                app.set_crash(None);
-            }
-        });
         window.on_quit(|| {
             let _ = slint::quit_event_loop();
         });
@@ -735,6 +702,10 @@ fn color([r, g, b, a]: Rgba) -> slint::Color {
     slint::Color::from_argb_u8(a, r, g, b)
 }
 
+fn image(rgba: &[u8], width: u32, height: u32) -> slint::Image {
+    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(rgba, width, height))
+}
+
 fn clear_backdrop(window: &MainWindow) {
     let theme = window.global::<Theme>();
     theme.set_has_backdrop(false);
@@ -768,7 +739,7 @@ fn latin(text: &str) -> SharedString {
     lower.into()
 }
 
-pub fn clock(seconds: f64) -> SharedString {
+fn clock(seconds: f64) -> SharedString {
     let s = seconds.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60).into()
 }
@@ -803,7 +774,7 @@ fn sections(genres: &[EngineSection]) -> ModelRc<GenreSection> {
 }
 
 /// Copies what changed in a snapshot into the window; `all` for a window just built.
-pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
+fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     let changed = |bits: u32| all || view.changed(bits);
     if changed(changed::CURRENT) {
         window.set_has_track(!view.current.id.is_empty());
@@ -861,12 +832,7 @@ pub fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::COVER) {
         match &view.cover {
             Some((_, cover)) => {
-                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &cover.rgba,
-                    cover.side,
-                    cover.side,
-                );
-                window.set_cover(slint::Image::from_rgba8(pixels));
+                window.set_cover(image(&cover.rgba, cover.side, cover.side));
                 window.set_has_cover(true);
             }
             None => {

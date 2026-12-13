@@ -428,7 +428,7 @@ pub enum YtdlpUpdate {
 
 /// What a `yt-dlp -U` run said: "Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp",
 /// "yt-dlp is up to date (stable@2026.12.06 from yt-dlp/yt-dlp)", or an error (exit 1).
-pub fn update_result(outcome: &Outcome) -> YtdlpUpdate {
+fn update_result(outcome: &Outcome) -> YtdlpUpdate {
     let Outcome::Finished { success, stdout, stderr } = outcome else {
         return YtdlpUpdate::Failed("couldn't start it".into());
     };
@@ -463,15 +463,15 @@ pub fn ytdlp_update_command() -> String {
     let found = find("yt-dlp");
     let path = if found.is_absolute() { Some(found) } else { on_path(&found) };
     let Some(path) = path else { return update_command(Path::new("yt-dlp"), false, false) };
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| path.parent() == Some(dir)));
-    update_command(&path, beside.unwrap_or(false), Path::new("/usr/bin/pacman").exists())
+    let beside = std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|dir| path.parent() == Some(dir)));
+    update_command(&path, beside, Path::new("/usr/bin/pacman").exists())
 }
 
 /// How yt-dlp at `path` is updated: by Homebrew or pacman if it came from them, as either
 /// refuses `yt-dlp -U`, and by itself otherwise; the copy beside Drift (Windows' and the
 /// portable zip's) by its full path, as it isn't on `PATH`; Windows' installs it per user,
 /// where it can update itself.
-pub fn update_command(path: &Path, beside_drift: bool, pacman: bool) -> String {
+fn update_command(path: &Path, beside_drift: bool, pacman: bool) -> String {
     if cfg!(target_os = "macos") && HOMEBREW.iter().any(|dir| path.starts_with(dir)) {
         return "brew upgrade yt-dlp".into();
     }

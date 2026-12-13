@@ -74,12 +74,12 @@ pub fn start(app: &Rc<App>) {
             return;
         }
         *last.borrow_mut() = Some(state);
-        show.set_text(app.tr("Show Drift"));
-        pause.set_text(app.tr(if view.playing { "Pause" } else { "Play" }));
-        next.set_text(app.tr("Next"));
-        update.set_text(app.tr(if offer.ready { "Restart and update" } else { "Download the update" }));
-        report.set_text(app.tr("Report a bug"));
-        quit.set_text(app.tr("Quit"));
+        show.set_text(app.i18n.tr("Show Drift"));
+        pause.set_text(app.i18n.tr(if view.playing { "Pause" } else { "Play" }));
+        next.set_text(app.i18n.tr("Next"));
+        update.set_text(app.i18n.tr(if offer.ready { "Restart and update" } else { "Download the update" }));
+        report.set_text(app.i18n.tr("Report a bug"));
+        quit.set_text(app.i18n.tr("Quit"));
         pause.set_enabled(has_track);
         next.set_enabled(has_track);
         let offered = !offer.version.is_empty();

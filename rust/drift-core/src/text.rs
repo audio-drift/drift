@@ -16,11 +16,7 @@ pub const DOT: &str = " • ";
 /// assert_eq!(drift_core::text::runs(Some(&v)), "Waka Waka");
 /// ```
 pub fn runs<'a, N: JsonNode<'a>>(text: Option<N>) -> String {
-    let mut joined = String::new();
-    for run in member(text, "runs").into_iter().flat_map(JsonNode::elements) {
-        joined.push_str(text_of(run.get("text")));
-    }
-    joined
+    member(text, "runs").into_iter().flat_map(JsonNode::elements).map(|run| text_of(run.get("text"))).collect()
 }
 
 /// The text of a search row's column: 0 its title, 1 its details.
@@ -144,11 +140,6 @@ pub fn song_key(track: &Track) -> String {
     if key.is_empty() { track.id.clone() } else { key }
 }
 
-/// `QString::trimmed()`: Unicode whitespace off both ends.
-fn qt_trimmed(text: &str) -> &str {
-    text.trim_matches(char::is_whitespace)
-}
-
 /// A playlist link starts its radio; anything else is a search.
 ///
 /// ```
@@ -158,7 +149,8 @@ fn qt_trimmed(text: &str) -> &str {
 /// assert!(!is_link("city pop"));
 /// ```
 pub fn is_link(text: &str) -> bool {
-    let trimmed = qt_trimmed(text);
+    // `QString::trimmed()` trims Unicode whitespace, as `str::trim` does.
+    let trimmed = text.trim();
     trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.contains("list=")
 }
 
@@ -176,13 +168,10 @@ pub fn is_link(text: &str) -> bool {
 /// ```
 pub fn link_id(link: &str) -> String {
     const PREFIX: &str = "drift://play/";
-    let link = qt_trimmed(link);
-    let Some(head) = link.get(..PREFIX.len()) else { return String::new() };
-    if !head.eq_ignore_ascii_case(PREFIX) {
-        return String::new();
-    }
-    let rest = &link[PREFIX.len()..];
-    let id = rest.strip_suffix('/').unwrap_or(rest);
+    let id = match link.trim().split_at_checked(PREFIX.len()) {
+        Some((head, rest)) if head.eq_ignore_ascii_case(PREFIX) => rest.strip_suffix('/').unwrap_or(rest),
+        _ => "",
+    };
     if is_video_id(id) { id.to_owned() } else { String::new() }
 }
 
@@ -200,7 +189,7 @@ fn is_video_id(id: &str) -> bool {
 /// assert_eq!(video_link_id("https://www.youtube.com/watch?v=pRpeEdMmmQ0&list=PL1"), "");
 /// ```
 pub fn video_link_id(link: &str) -> String {
-    let link = qt_trimmed(link);
+    let link = link.trim();
     let Some(rest) = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")) else {
         return String::new();
     };

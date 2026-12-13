@@ -81,6 +81,11 @@ fn loop_file(repeat: bool) -> &'static str {
     if repeat { "inf" } else { "no" }
 }
 
+/// The genre has a name and something to load its playlists from: a catalog page, a search or one playlist.
+fn playable(genre: &Genre) -> bool {
+    !genre.title.is_empty() && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty())
+}
+
 /// A cover, square, as RGBA bytes (not premultiplied), row by row.
 #[derive(Debug)]
 pub struct Cover {
@@ -772,11 +777,7 @@ impl<I: Io> Backend<I> {
             repeat: self.repeat,
             status: self.status.clone(),
             error: self.error.clone(),
-            upcoming: if share(changed::UPCOMING) {
-                Arc::clone(&previous.upcoming)
-            } else {
-                Arc::new(self.radio.queue().iter().cloned().collect())
-            },
+            upcoming: if share(changed::UPCOMING) { Arc::clone(&previous.upcoming) } else { Arc::new(self.queue()) },
             results: if share(changed::RESULTS) {
                 Arc::clone(&previous.results)
             } else {
@@ -874,7 +875,7 @@ impl<I: Io> Backend<I> {
         if self.fetch.take().is_some() {
             self.io.kill_fetch();
         }
-        self.abort_mix();
+        self.mix_request = None;
         self.genre_request = None;
         self.genre_playlists.clear();
         self.genre_seeds.clear();
@@ -1123,7 +1124,7 @@ impl<I: Io> Backend<I> {
 
     /// Endless radio of a mood or genre; by value, as a retry passes the one playing.
     pub fn start_genre(&mut self, genre: Genre) {
-        if genre.title.is_empty() || (genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty()) {
+        if !playable(&genre) {
             return;
         }
         self.clear_results();
@@ -1137,12 +1138,12 @@ impl<I: Io> Backend<I> {
 
     /// Asks for the genre's playlists, or for the songs of the one it is.
     fn request_genre(&mut self) {
-        let genre = self.genre.clone();
         self.genre_playlists.clear();
         self.genre_seeds.clear();
-        self.set_status(&arg(&self.tr("Loading %1…"), &[&genre.title]));
+        self.set_status(&arg(&self.tr("Loading %1…"), &[&self.genre.title]));
+        let genre = &self.genre;
         if !genre.playlist.is_empty() {
-            self.genre_playlists = vec![genre.playlist];
+            self.genre_playlists = vec![genre.playlist.clone()];
             self.fetch_genre_playlist();
             return;
         }
@@ -1153,7 +1154,7 @@ impl<I: Io> Backend<I> {
                 endpoint: "browse",
                 body: json!({"browseId": "FEmusic_moods_and_genres_category", "params": genre.params}),
                 language: "en".into(),
-                region: genre.region,
+                region: genre.region.clone(),
             }
         };
         let token = self.token();
@@ -1219,27 +1220,18 @@ impl<I: Io> Backend<I> {
 
     fn genre_seeds_loaded(&mut self) {
         // Curated playlists share their hits; each song leads the radio once.
-        let mut keys = std::collections::HashSet::new();
+        let mut keys = HashSet::new();
         let seeds: Vec<Track> = std::mem::take(&mut self.genre_seeds)
             .into_iter()
             .filter(|track| keys.insert(song_key(track)))
-            .map(|mut track| {
-                track.from_playlist = true;
-                track
-            })
+            .map(|track| Track { from_playlist: true, ..track })
             .collect();
         if seeds.is_empty() {
             let error = arg(&self.tr("%1 has no playable tracks."), &[&self.genre.title]);
             self.load_failed(&error, false);
             return;
         }
-        self.load_done();
-        self.set_status("");
-        self.set_seeds(seeds);
-        if !std::mem::take(&mut self.resuming) {
-            self.waiting = true;
-        }
-        self.refill();
+        self.seeds_loaded(seeds, "");
     }
 
     fn play_id(&mut self, id: &str) {
@@ -1277,8 +1269,7 @@ impl<I: Io> Backend<I> {
             playlist: part(4),
             ..Genre::default()
         };
-        let has_genre = !genre.title.is_empty()
-            && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty());
+        let has_genre = playable(&genre);
         let nothing_to_resume =
             if likes_radio { self.likes.tracks().is_empty() } else { !has_genre && self.playlist_url.is_empty() };
         if chain || nothing_to_resume {
@@ -1418,44 +1409,44 @@ impl<I: Io> Backend<I> {
             return;
         }
         self.fetch = None;
-        let (ok, seeds, stderr) = match outcome {
-            Outcome::FailedToStart => {
-                let error = if cfg!(target_os = "macos") {
-                    self.tr("yt-dlp isn't installed. Install it with: brew install yt-dlp")
-                } else {
-                    self.tr("yt-dlp isn't installed. Install it with: omarchy-pkg-add yt-dlp")
-                };
-                self.load_failed(&error, false);
+        let Outcome::Finished { success, stdout, stderr } = outcome else {
+            let error = if cfg!(target_os = "macos") {
+                self.tr("yt-dlp isn't installed. Install it with: brew install yt-dlp")
+            } else {
+                self.tr("yt-dlp isn't installed. Install it with: omarchy-pkg-add yt-dlp")
+            };
+            self.load_failed(&error, false);
+            return;
+        };
+        if !success {
+            crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
+            if self.cookies_unreadable(&stderr) {
+                // Load it again without the sign-in.
+                self.fetch_playlist();
                 return;
             }
-            Outcome::Finished { success, stdout, stderr } => {
-                if !success {
-                    crate::log::note("yt-dlp", &format!("playlist failed:\n{}", tools::last_lines(&stderr, 5)));
-                    if self.cookies_unreadable(&stderr) {
-                        // Load it again without the sign-in.
-                        self.fetch_playlist();
-                        return;
-                    }
-                }
-                let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
-                (success, seeds, stderr)
-            }
-        };
+        }
+        let seeds = if success { simd::parse_entries(&stdout) } else { Vec::new() };
         if seeds.is_empty() {
-            let error = if ok {
+            let error = if success {
                 self.tr("That playlist has no playable tracks.")
             } else {
                 arg(&self.tr("Couldn't load the playlist: %1"), &[&tools::last_line(&stderr)])
             };
-            self.load_failed(&error, !ok && tools::unreachable(&stderr));
+            self.load_failed(&error, !success && tools::unreachable(&stderr));
             return;
         }
-        self.load_done();
         // Only a playlist that loads is worth starting from at the next launch.
         self.settings.lock().set("playlistUrl", self.playlist_url.as_str());
-        let count = seeds.len() as i64;
+        let status = self.i18n.trn("%n tracks in playlist", seeds.len() as i64);
+        self.seeds_loaded(seeds, &status);
+    }
+
+    /// The playlist's or genre's songs have loaded, and lead the radio from now on.
+    fn seeds_loaded(&mut self, seeds: Vec<Track>, status: &str) {
+        self.load_done();
+        self.set_status(status);
         self.set_seeds(seeds);
-        self.set_status(&self.i18n.trn("%n tracks in playlist", count));
         if !std::mem::take(&mut self.resuming) {
             self.waiting = true;
         }
@@ -1572,9 +1563,10 @@ impl<I: Io> Backend<I> {
         let (current, history) = (&self.current.id, &self.history);
         self.covers
             .retain(|id, _| id == current || next.contains(id) || history.iter().rev().take(2).any(|t| t.id == *id));
-        let missing: Vec<String> = next.into_iter().filter(|id| !self.covers.contains_key(id)).collect();
-        for id in missing {
-            self.fetch_cover(&id);
+        for id in next {
+            if !self.covers.contains_key(&id) {
+                self.fetch_cover(&id);
+            }
         }
     }
 
@@ -1731,7 +1723,7 @@ impl<I: Io> Backend<I> {
 
     fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome, refused: bool) {
         // A run killed for a skip fails too; only the one still wanted is worth noting.
-        let pending = self.resolving.as_ref().is_some_and(|run| run.token == token);
+        let pending = self.resolving.take_if(|run| run.token == token).is_some();
         let retry = self.signed_out_retry.take_if(|(retry, ..)| *retry == token);
         let mut age_restricted = false;
         let (mut url, mut quality) = match outcome {
@@ -1744,7 +1736,6 @@ impl<I: Io> Backend<I> {
                     crate::log::note("yt-dlp", &format!("{id} failed:\n{}", tools::last_lines(&stderr, 5)));
                     if self.cookies_unreadable(&stderr) {
                         // Resolved again, without the sign-in.
-                        self.resolving = None;
                         self.resolve_next();
                         return;
                     }
@@ -1753,7 +1744,6 @@ impl<I: Io> Backend<I> {
                     if outdated && retry.is_none() && self.update_ytdlp(YTDLP_RECHECK) {
                         // The track waits for the new yt-dlp, which resolves it again.
                         self.set_status(&self.tr("Updating yt-dlp…"));
-                        self.resolving = None;
                         return;
                     }
                     if retry.is_none() && self.signed_in() {
@@ -1786,7 +1776,6 @@ impl<I: Io> Backend<I> {
         }
         if refused && !url.is_empty() {
             if pending && self.another_link(id) {
-                self.resolving = None;
                 self.resolve_next();
                 return;
             }
@@ -1797,7 +1786,6 @@ impl<I: Io> Backend<I> {
             self.refused_links.remove(id);
         }
         if pending {
-            self.resolving = None;
             if age_restricted {
                 self.drop_unplayable(id);
             } else {
@@ -1991,15 +1979,13 @@ impl<I: Io> Backend<I> {
 
     /// Hands the browser to yt-dlp's runs and to mpv's, unless its cookies failed.
     fn apply_cookies(&mut self) {
-        let browser = if self.cookies_broken { String::new() } else { self.cookies.clone() };
-        self.io.set_cookies(&browser);
+        self.io.set_cookies(if self.cookies_broken { "" } else { &self.cookies });
         self.set_mpv_cookies();
     }
 
     /// Hands the browser to mpv's yt-dlp alone.
     fn set_mpv_cookies(&mut self) {
-        let signed_in = !self.cookies_broken && !self.cookies.is_empty();
-        let raw = if signed_in { format!("cookies-from-browser={}", self.cookies) } else { String::new() };
+        let raw = if self.signed_in() { format!("cookies-from-browser={}", self.cookies) } else { String::new() };
         self.io.mpv_command(json!(["set_property", "ytdl-raw-options", raw]));
     }
 
@@ -2027,8 +2013,8 @@ impl<I: Io> Backend<I> {
         if self.resolving.is_some() {
             self.end_run();
         }
-        let current = self.current.id.clone();
-        self.streams.retain(|id, _| *id == current);
+        let current = &self.current.id;
+        self.streams.retain(|id, _| id == current);
         let status = if self.cookies.is_empty() {
             self.tr("Not signed in to YouTube: regular quality from the next track.")
         } else {
@@ -2103,11 +2089,13 @@ impl<I: Io> Backend<I> {
     }
 
     fn track_ended(&mut self, failed: bool) {
-        if failed {
-            let how = if self.loaded_stream { "its stream" } else { "its page" };
-            crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
+        if !failed {
+            self.play_next();
+            return;
         }
-        if failed && self.loaded_stream {
+        let how = if self.loaded_stream { "its stream" } else { "its page" };
+        crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
+        if self.loaded_stream {
             // The link went bad after it was found (they expire after a few hours); try the page instead.
             self.loaded_stream = false;
             self.streams.remove(&self.current.id);
@@ -2118,11 +2106,7 @@ impl<I: Io> Backend<I> {
             self.set_quality(String::new());
             return;
         }
-        if failed {
-            self.skip_failed();
-        } else {
-            self.play_next();
-        }
+        self.skip_failed();
     }
 
     /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
@@ -2283,17 +2267,12 @@ impl<I: Io> Backend<I> {
         self.io.post(token, Request::new("next", body));
     }
 
-    fn abort_mix(&mut self) {
-        self.mix_request = None;
-    }
-
     fn play_queued(&mut self, index: usize) {
         let Some(track) = self.radio.take_at(index) else { return };
         // The tracks it replaces were never heard, so other mixes may bring them back.
         self.radio.drop_unheard();
         self.radio.push_back(track.clone());
         // Its own mix comes next; a playlist's seeds take over after it, a song's radio goes on from it.
-        self.abort_mix();
         self.fetch_mix(&track);
         if self.chain {
             self.radio.set_chain_seed(track);

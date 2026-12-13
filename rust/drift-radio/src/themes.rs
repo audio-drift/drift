@@ -290,7 +290,8 @@ fn name_of(css: &str, id: &str) -> String {
         .and_then(|rest| rest.split_once("*/"))
         .map(|(comment, _)| comment.trim())
         .filter(|name| !name.is_empty() && !name.contains('\n') && name.chars().count() <= 40)
-        .map_or_else(|| id.to_owned(), str::to_owned)
+        .unwrap_or(id)
+        .to_owned()
 }
 
 /// `css` without its comments.
@@ -349,17 +350,10 @@ pub fn parse(css: &str, dir: Option<&Path>) -> Palette {
             "progress" => set_or_auto(&mut palette.progress, auto, color()),
             "like" | "heart" => set_or_auto(&mut palette.like, auto, color()),
             "error" => set(&mut palette.error, color()),
-            "accent" if auto => palette.accent = None,
-            "accent" => palette.accent = color().or(palette.accent),
-            "accent-text" | "accent-foreground" if auto => palette.accent_text = None,
-            "accent-text" | "accent-foreground" => palette.accent_text = color().or(palette.accent_text),
-            "radius" if auto => palette.radius = None,
-            "radius" => palette.radius = parse_length(value).map(|r| r.min(64)).or(palette.radius),
-            "background-image" => {
-                if let Some(backdrop) = parse_backdrop(value, dir) {
-                    palette.backdrop = backdrop;
-                }
-            }
+            "accent" => set_or_auto(&mut palette.accent, auto, color()),
+            "accent-text" | "accent-foreground" => set_or_auto(&mut palette.accent_text, auto, color()),
+            "radius" => set_or_auto(&mut palette.radius, auto, parse_length(value).map(|r| r.min(64))),
+            "background-image" => set(&mut palette.backdrop, parse_backdrop(value, dir)),
             "background-blur" => set(&mut palette.blur, parse_length(value).map(|b| b.min(100))),
             "background-dim" => set(&mut palette.dim, parse_fraction(value)),
             _ => {}
@@ -374,8 +368,8 @@ fn set<T>(slot: &mut T, value: Option<T>) {
     }
 }
 
-/// A colour that `auto` leaves to Drift; one that can't be read changes nothing.
-fn set_or_auto(slot: &mut Option<Rgba>, auto: bool, value: Option<Rgba>) {
+/// A value that `auto` leaves to Drift; one that can't be read changes nothing.
+fn set_or_auto<T>(slot: &mut Option<T>, auto: bool, value: Option<T>) {
     if auto {
         *slot = None;
     } else if value.is_some() {
@@ -416,24 +410,17 @@ pub fn parse_color(value: &str) -> Option<Rgba> {
     if !(3..=4).contains(&parts.len()) {
         return None;
     }
-    let channel = |part: &str| -> Option<u8> {
+    // A finite number, a percentage taken through `percent`.
+    let number = |part: &str, percent: fn(f64) -> f64| -> Option<f64> {
         let v = match part.strip_suffix('%') {
-            Some(percent) => percent.parse::<f64>().ok()? * 2.55,
+            Some(digits) => percent(digits.parse::<f64>().ok()?),
             None => part.parse::<f64>().ok()?,
         };
-        v.is_finite().then(|| v.round().clamp(0.0, 255.0) as u8)
+        v.is_finite().then_some(v)
     };
+    let channel = |part: &str| number(part, |p| p * 2.55).map(|v| v.round().clamp(0.0, 255.0) as u8);
     let alpha = match parts.get(3) {
-        Some(part) => {
-            let v = match part.strip_suffix('%') {
-                Some(percent) => percent.parse::<f64>().ok()? / 100.0,
-                None => part.parse::<f64>().ok()?,
-            };
-            if !v.is_finite() {
-                return None;
-            }
-            (v.clamp(0.0, 1.0) * 255.0).round() as u8
-        }
+        Some(part) => (number(part, |p| p / 100.0)?.clamp(0.0, 1.0) * 255.0).round() as u8,
         None => 0xff,
     };
     Some([channel(parts[0])?, channel(parts[1])?, channel(parts[2])?, alpha])
