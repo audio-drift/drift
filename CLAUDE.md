@@ -23,7 +23,7 @@ A session that already starts in a worktree uses that one. If the name is taken,
 
 **Commit only when the user says so.** Until then leave the changes uncommitted in the worktree, and end with its path, what changed and what was checked. The go-ahead covers that commit, on the worktree's own branch, never on master; pushing and opening a PR need their own, unless the user asked for them too.
 
-**Let the user try it first.** When the app itself changed, offer a local build before the commit; on a yes, run `bin\build-windows.ps1` (without `-Run`) in the worktree and give the full path of its `dist\Drift\drift.exe`, with what to try. The user quits the running Drift (Q) and starts it.
+**Let the user try it first.** When the app itself changed, offer a local build before the commit; on a yes, run `bin\build-windows.ps1` (without `-Run`) in the worktree and give the full path of its `dist\Drift\drift.exe`, with what to try; on a Mac, `bin/build-macos` and the full path of its `dist/Drift.app`. The user quits the running Drift (Q) and starts it.
 
 **Leave what others use alone:**
 
@@ -56,6 +56,8 @@ Needs Rust 1.95 or later (the MSVC toolchain on Windows). `drift` also takes `--
 `bin/install` runs `makepkg -fsi` in `pkgbuild/`, which builds the app (Arch package, app launcher entry).
 
 On Windows, `powershell -ExecutionPolicy Bypass -File bin\build-windows.ps1` builds `dist\Drift` to test locally: `drift.exe` as the release workflow builds it, with `mpv.exe` and the folder `yt-dlp` beside it. `-Run` also starts it, stopping the Drift that runs (it uses the installed one's settings).
+
+On macOS, `bin/build-macos` builds `dist/Drift.app` to test locally, as the release workflow builds it but for this Mac's architecture only; it starts nothing.
 
 Runtime needs `mpv` and `yt-dlp` on every platform. Drift looks for each beside `drift` (`drift.exe`) first, then on `PATH` (`tools::find`; on macOS Homebrew's bin folders come first, as a Finder launch has none; on Windows `yt-dlp\yt-dlp.exe` there comes before `yt-dlp.exe`). On a Windows dev machine put `mpv.exe` and the folder `yt-dlp` next to the `drift.exe` that runs, from the same sources the release workflow uses:
 
@@ -105,6 +107,6 @@ Invoke-WebRequest $mpv.browser_download_url -OutFile "$env:TEMP\mpv.7z"
 - `Drift-setup-x64.exe` (Inno Setup, `windows/drift.iss`, version from `pkgver`) and `Drift-windows-x64.zip`: `drift.exe` with the C runtime linked in (`+crt-static`), and the bundled `mpv.exe` and yt-dlp (the folder `yt-dlp`, from `yt-dlp_win.zip`). `drift.iss`'s `[InstallDelete]` removes the Qt app's DLLs and plugin folders when it updates over a Qt install, and the single `yt-dlp.exe` of Drift up to 0.9.4.
 - the Arch package (`pkgbuild/PKGBUILD`, cargo in `build()`).
 - `drift_<version>_amd64.deb`: built on `ubuntu-22.04` (a binary needs a glibc and OpenSSL at least as new as those it was built with, so it runs on Ubuntu 22.04+ and Debian 12+) and packed by `bin/deb`, which takes the library depends from `dpkg-shlibdeps` and adds `mpv` and what winit opens at run time; `yt-dlp` is only recommended. CI installs it with apt and starts it under Xvfb.
-- `Drift-macos.dmg`: a universal `Drift.app` (`lipo` of the aarch64 and x86_64 builds, `macos/Info.plist` with its `${...}` placeholders filled by `sed`, `drift.icns`, ad-hoc signed, no bundled mpv/yt-dlp: those come from Homebrew).
+- `Drift-macos.dmg`: a universal `Drift.app`, built by `bin/build-macos aarch64-apple-darwin x86_64-apple-darwin` (`lipo` of the aarch64 and x86_64 builds, `macos/Info.plist` with its `${...}` placeholders filled by `sed`, `drift.icns`, ad-hoc signed, no bundled mpv/yt-dlp: those come from Homebrew).
 
 Each but the Arch package smoke-starts the binary for five seconds. Pushing a `v*` tag attaches all five to a release. The updater takes `Drift-setup-x64.exe` on Windows and `Drift-macos.dmg` on macOS by those exact names. Keep `pkgver` in `pkgbuild/PKGBUILD` and `version` in `rust/drift-slint/Cargo.toml` in step with the tag (the workflow checks both).

@@ -17,6 +17,7 @@ on:
       - src/i18n/**
       - pkgbuild/**
       - bin/deb
+      - bin/build-macos
       - windows/**
       - macos/**
       - LICENSE
@@ -215,8 +216,6 @@ jobs:
   # on the Mac it runs on.
   macos:
     runs-on: macos-latest
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v4
 
@@ -231,35 +230,21 @@ jobs:
           # Its own key misses the workspace Cargo.toml, where the release profile is.
           key: ${{ hashFiles('rust/Cargo.toml') }}
 
-      # One cargo for both targets, so their builds share the runner's cores and run side by side.
+      # dist/Drift.app, universal, as bin/build-macos builds it locally.
       - name: Build
-        run: cargo build --release --locked -p drift-slint --target aarch64-apple-darwin --target x86_64-apple-darwin --manifest-path rust/Cargo.toml
+        run: bin/build-macos aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Bundle
+      - name: Disk image
         run: |
-          version=$(sed -n 's/^pkgver=//p' pkgbuild/PKGBUILD)
-          app=build/dmg/Drift.app
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create -output "$app/Contents/MacOS/Drift" rust/target/{aarch64,x86_64}-apple-darwin/release/drift
-          cp pkgbuild/drift.icns "$app/Contents/Resources/"
-          sed -e 's/${EXECUTABLE_NAME}/Drift/' -e 's/${ASSETCATALOG_COMPILER_APPICON_NAME}/drift/' \
-            -e "s/\${QMAKE_FULL_VERSION}/$version/" -e "s/\${MACOSX_DEPLOYMENT_TARGET}/$MACOSX_DEPLOYMENT_TARGET/" \
-            macos/Info.plist > "$app/Contents/Info.plist"
-          plutil -lint "$app/Contents/Info.plist"
-          if grep -q '\${' "$app/Contents/Info.plist"; then echo "Info.plist has a placeholder left"; exit 1; fi
-          printf 'APPL????' > "$app/Contents/PkgInfo"
-          # Signed ad hoc: Apple silicon runs nothing unsigned, and there is no developer ID.
-          codesign --force --sign - "$app"
-
           # A window that can't be made ends Drift right away.
-          "$app/Contents/MacOS/Drift" &
+          dist/Drift.app/Contents/MacOS/Drift &
           sleep 5
           kill -0 $! || { echo "Drift exited"; exit 1; }
           kill $!
 
           # The updater looks for Drift.app at the top of the image.
-          ln -s /Applications build/dmg/Applications
-          hdiutil create -srcfolder build/dmg -volname Drift -format UDZO Drift-macos.dmg
+          ln -s /Applications dist/Applications
+          hdiutil create -srcfolder dist -volname Drift -format UDZO Drift-macos.dmg
 
       - uses: actions/upload-artifact@v4
         with:
