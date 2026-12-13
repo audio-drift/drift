@@ -1,5 +1,5 @@
 # Builds Drift for Windows to test it locally: dist\Drift with drift.exe, mpv.exe and
-# yt-dlp.exe, the same files the Release workflow puts in the portable zip.
+# the folder yt-dlp, the same files the Release workflow puts in the portable zip.
 #
 #   powershell -ExecutionPolicy Bypass -File bin\build-windows.ps1 [-Run]
 #
@@ -45,20 +45,38 @@ Stop-Drift (Get-Process drift -ErrorAction SilentlyContinue | Where-Object Path 
 Copy-Item "$root\rust\target\$target\release\drift.exe" $exe -Force
 
 $installed = Join-Path $env:LOCALAPPDATA 'Programs\Drift'
-foreach ($tool in 'yt-dlp.exe', 'mpv.exe') {
-    $file = Join-Path $dist $tool
-    if (Test-Path $file) { continue }
-    if (Test-Path "$installed\$tool") {
-        Write-Host "Copying $tool from $installed"
-        Copy-Item "$installed\$tool" $file
-        continue
+
+# yt-dlp unpacked, in a folder of its own (yt-dlp.exe and _internal), which starts several times
+# faster than the single yt-dlp.exe. An installed Drift up to 0.9.4 has only that single file.
+$ytdlp = Join-Path $dist 'yt-dlp'
+if (-not (Test-Path "$ytdlp\yt-dlp.exe")) {
+    # Unpacked to another name first, so one cut short isn't taken for the real one next time.
+    $part = "$ytdlp.part"
+    foreach ($left in $ytdlp, $part) {
+        if (Test-Path $left) { Remove-Item $left -Recurse -Force }
     }
-    Write-Host "Downloading $tool"
-    if ($tool -eq 'yt-dlp.exe') {
-        # To another name first, so a download cut short isn't taken for the real one next time.
-        Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile "$file.part" -UseBasicParsing
-        Move-Item "$file.part" $file -Force
+    if (Test-Path "$installed\yt-dlp\yt-dlp.exe") {
+        Write-Host "Copying yt-dlp from $installed"
+        Copy-Item "$installed\yt-dlp" $part -Recurse
     } else {
+        Write-Host 'Downloading yt-dlp'
+        $archive = Join-Path $env:TEMP 'yt-dlp_win.zip'
+        Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip -OutFile $archive -UseBasicParsing
+        Expand-Archive $archive $part
+        Remove-Item $archive
+    }
+    Move-Item $part $ytdlp
+}
+# The single file an earlier build left there: Drift runs the folder's.
+if (Test-Path "$dist\yt-dlp.exe") { Remove-Item "$dist\yt-dlp.exe" }
+
+$mpv = Join-Path $dist 'mpv.exe'
+if (-not (Test-Path $mpv)) {
+    if (Test-Path "$installed\mpv.exe") {
+        Write-Host "Copying mpv.exe from $installed"
+        Copy-Item "$installed\mpv.exe" $mpv
+    } else {
+        Write-Host 'Downloading mpv.exe'
         $7z = "$env:ProgramFiles\7-Zip\7z.exe"
         if (-not (Test-Path $7z)) { throw "mpv comes as a .7z: install 7-Zip, or put mpv.exe in $dist" }
         $asset = (Invoke-RestMethod https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest).assets |

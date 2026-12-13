@@ -61,7 +61,7 @@ struct Release {
 }
 
 /// The numbers of a version, up to the first thing that isn't one, as `QVersionNumber::fromString` reads it.
-fn version_numbers(text: &str) -> Vec<u64> {
+pub(crate) fn version_numbers(text: &str) -> Vec<u64> {
     let mut numbers = Vec::new();
     for part in text.split('.') {
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
@@ -83,7 +83,7 @@ fn normalized(text: &str) -> Vec<u64> {
 }
 
 /// True if `candidate` is a version later than `current`.
-fn is_newer(candidate: &str, current: &str) -> bool {
+pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
     !version_numbers(candidate).is_empty() && normalized(candidate) > normalized(current)
 }
 
@@ -100,19 +100,26 @@ fn parse_release(json: &[u8]) -> Release {
         page: page.map_or_else(|| format!("{RELEASES}latest"), str::to_owned),
         ..Release::default()
     };
-    for asset in object["assets"].as_array().into_iter().flatten() {
-        let url = asset["browser_download_url"].as_str().unwrap_or_default();
-        // GitHub hashes every uploaded asset itself: "sha256:<hex>".
-        let digest = asset["digest"].as_str().unwrap_or_default().to_ascii_lowercase();
-        if !url.starts_with(RELEASES) || asset["name"] != INSTALLER {
-            continue;
-        }
-        if let Some(hex) = digest.strip_prefix("sha256:").filter(|h| h.len() == 64) {
-            release.installer = url.to_owned();
-            release.sha256 = hex.to_owned();
-        }
+    if let Some((installer, sha256)) = asset(&object, RELEASES, INSTALLER) {
+        release.installer = installer;
+        release.sha256 = sha256;
     }
     release
+}
+
+/// The download link of the file `name` in a release as GitHub's API describes it, and its SHA-256
+/// in lowercase hex: none unless the link is under `site` and GitHub says the hash.
+pub(crate) fn asset(release: &Value, site: &str, name: &str) -> Option<(String, String)> {
+    release["assets"].as_array()?.iter().find_map(|asset| {
+        let url = asset["browser_download_url"].as_str().unwrap_or_default();
+        if !url.starts_with(site) || asset["name"] != name {
+            return None;
+        }
+        // GitHub hashes every uploaded asset itself: "sha256:<hex>".
+        let digest = asset["digest"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let hex = digest.strip_prefix("sha256:").filter(|h| h.len() == 64)?;
+        Some((url.to_owned(), hex.to_owned()))
+    })
 }
 
 fn hash_of(path: &Path) -> Option<String> {
@@ -192,12 +199,60 @@ pub struct Offer {
     pub ready: bool,
 }
 
-/// Why an installer wasn't downloaded.
-enum DownloadError {
+/// Why a file wasn't downloaded.
+pub(crate) enum DownloadError {
     /// The connection failed, and may work the next minute.
     Network(String),
     /// The file is wrong or can't be written: no use getting all of it again soon.
     File(String),
+}
+
+impl DownloadError {
+    /// What went wrong.
+    pub(crate) fn why(&self) -> &str {
+        let (Self::Network(why) | Self::File(why)) = self;
+        why
+    }
+}
+
+/// Downloads `url` to `path`, given `limit` to do so, and checks the file against `sha256`;
+/// `each` is called after every piece of it.
+pub(crate) fn download(
+    url: &str,
+    user_agent: &str,
+    limit: Duration,
+    path: &Path,
+    sha256: &str,
+    mut each: impl FnMut(),
+) -> Result<(), DownloadError> {
+    let file_error = |e: std::io::Error| DownloadError::File(e.to_string());
+    // Written under another name, so a download cut short leaves nothing at `path`.
+    let part = path.with_extension("part");
+    let fetched = (|| {
+        let mut response = crate::net::get(url, user_agent, limit).map_err(DownloadError::Network)?;
+        let mut file = File::create(&part).map_err(file_error)?;
+        let mut body = response.body_mut().with_config().limit(1 << 30).reader();
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let read = body.read(&mut buffer).map_err(|e| DownloadError::Network(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+            file.write_all(&buffer[..read]).map_err(file_error)?;
+            each();
+        }
+        drop(file);
+        if hex(&hash.finalize()) != sha256 {
+            return Err(DownloadError::File("it isn't the file GitHub has the hash of".into()));
+        }
+        std::fs::rename(&part, path).map_err(file_error)
+    })();
+    if fetched.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    fetched
 }
 
 #[derive(Default)]
@@ -354,8 +409,7 @@ impl Updater {
         if !known || !path.is_file() {
             crate::log::note("update", &format!("{} is out, downloading it", release.version));
             if let Err(e) = download(&release, &path) {
-                let (DownloadError::Network(why) | DownloadError::File(why)) = &e;
-                crate::log::note("update", &format!("couldn't download {}: {why}", release.version));
+                crate::log::note("update", &format!("couldn't download {}: {}", release.version, e.why()));
                 self.offer_release(&release, None);
                 return matches!(e, DownloadError::File(_));
             }
@@ -376,40 +430,15 @@ impl Updater {
 
     /// Downloads the installer to `path` and checks it.
     fn download(&self, release: &Release, path: &Path) -> Result<(), DownloadError> {
-        let file_error = |e: std::io::Error| DownloadError::File(e.to_string());
-        // Written under another name, so a download cut short leaves nothing at `path`.
-        let part = path.with_extension("part");
-        let fetched = (|| {
-            let started = Instant::now();
-            let mut response = crate::net::get(&release.installer, &self.user_agent(), Duration::from_secs(30 * 60))
-                .map_err(DownloadError::Network)?;
-            let mut file = File::create(&part).map_err(file_error)?;
-            let mut body = response.body_mut().with_config().limit(1 << 30).reader();
-            let mut hash = Sha256::new();
-            let mut buffer = vec![0; 1 << 16];
-            let mut slow = false;
-            loop {
-                let read = body.read(&mut buffer).map_err(|e| DownloadError::Network(e.to_string()))?;
-                if read == 0 {
-                    break;
-                }
-                hash.update(&buffer[..read]);
-                file.write_all(&buffer[..read]).map_err(file_error)?;
-                if !slow && started.elapsed() > SLOW {
-                    slow = true;
-                    self.offer_release(release, None);
-                }
+        let started = Instant::now();
+        let mut slow = false;
+        let limit = Duration::from_secs(30 * 60);
+        download(&release.installer, &self.user_agent(), limit, path, &release.sha256, || {
+            if !slow && started.elapsed() > SLOW {
+                slow = true;
+                self.offer_release(release, None);
             }
-            drop(file);
-            if hex(&hash.finalize()) != release.sha256 {
-                return Err(DownloadError::File("it isn't the file GitHub has the hash of".into()));
-            }
-            std::fs::rename(&part, path).map_err(file_error)
-        })();
-        if fetched.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        fetched
+        })
     }
 
     /// Offers `release`: to install it from `installer`, or without one its page. An installer

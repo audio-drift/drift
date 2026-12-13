@@ -9,16 +9,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Homebrew's bin folders, where mpv, yt-dlp and the JavaScript runtime yt-dlp calls live on a Mac.
 const HOMEBREW: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 
-/// `name` beside this executable if it is there, else `name` for `PATH` to find.
+/// `name` beside this executable if it is there, else `name` for `PATH` to find. On Windows a
+/// folder `name` there comes first, as yt-dlp is in one ([`own_ytdlp`]).
 pub fn find(name: &str) -> PathBuf {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(&file)));
+    let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let folder = dir.iter().filter(|_| cfg!(windows)).map(|dir| dir.join(name).join(&file));
+    let beside = dir.iter().map(|dir| dir.join(&file));
     let homebrew = HOMEBREW.iter().filter(|_| cfg!(target_os = "macos")).map(|dir| PathBuf::from(dir).join(&file));
-    beside.into_iter().chain(homebrew).find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(file))
+    folder.chain(beside).chain(homebrew).find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(file))
 }
 
 /// A command with no console window on Windows, no inherited stdin, and
@@ -189,8 +193,8 @@ pub struct Job(Arc<Mutex<Option<Running>>>);
 
 struct Running {
     child: Child,
-    /// On Windows yt-dlp.exe unpacks itself and runs as a second process, which killing
-    /// the first one leaves going, holding its output open; the job ends both.
+    /// On Windows a yt-dlp.exe that is a single file unpacks itself and runs as a second process,
+    /// which killing the first one leaves going, holding its output open; the job ends both.
     #[cfg(windows)]
     tree: Option<tree::Tree>,
 }
@@ -404,62 +408,72 @@ pub fn ytdlp_outdated(stderr: &[u8]) -> bool {
         .any(|line| SIGNS.iter().any(|s| line.contains(s)))
 }
 
-/// On Windows, the yt-dlp that came with Drift, beside `drift.exe`: in a folder the user owns
-/// (the installer's is per user, and the zip's is wherever it was unpacked), so it can update
-/// itself. None elsewhere, where yt-dlp is Homebrew's or the system's and updated with them.
+/// On Windows, the yt-dlp that came with Drift: `yt-dlp.exe` in the folder `yt-dlp` beside
+/// `drift.exe`, with the libraries it needs (`_internal`) unpacked next to it. Drift keeps that
+/// one up to date itself (`ytdlp.rs`). None elsewhere, where yt-dlp is Homebrew's or the system's
+/// and updated with them, and none for a single `yt-dlp.exe` put beside `drift.exe` by hand.
 pub fn own_ytdlp() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let path = std::env::current_exe().ok()?.parent()?.join("yt-dlp.exe");
+    let path = std::env::current_exe().ok()?.parent()?.join("yt-dlp").join("yt-dlp.exe");
     path.is_file().then_some(path)
 }
 
-/// How `yt-dlp -U` went.
+/// How updating Drift's own yt-dlp went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum YtdlpUpdate {
     /// Updated, to this version.
     Updated(String),
     /// It is the latest already.
     UpToDate,
-    /// It couldn't: why, as yt-dlp put it.
+    /// It couldn't: why.
     Failed(String),
 }
 
-/// What a `yt-dlp -U` run said: "Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp",
-/// "yt-dlp is up to date (stable@2026.12.06 from yt-dlp/yt-dlp)", or an error (exit 1).
-fn update_result(outcome: &Outcome) -> YtdlpUpdate {
-    let Outcome::Finished { success, stdout, stderr } = outcome else {
-        return YtdlpUpdate::Failed("couldn't start it".into());
-    };
-    let text = String::from_utf8_lossy(stdout);
-    if let Some(label) = text.lines().find_map(|line| line.trim().strip_prefix("Updated yt-dlp to ")) {
-        let label = label.split_whitespace().next().unwrap_or_default();
-        return YtdlpUpdate::Updated(label.rsplit('@').next().unwrap_or(label).to_owned());
-    }
-    if *success && text.lines().any(|line| line.contains("yt-dlp is up to date")) {
-        return YtdlpUpdate::UpToDate;
-    }
-    YtdlpUpdate::Failed(site_error(stderr))
+/// Why a program didn't say its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoVersion {
+    /// It couldn't be started.
+    NotFound,
+    /// It took too long, and was ended.
+    Silent,
 }
 
-/// Runs `yt-dlp -U` on [`own_ytdlp`] and waits for it; None without one.
-pub fn update_own_ytdlp() -> Option<YtdlpUpdate> {
-    let path = own_ytdlp()?;
-    let (send, receive) = std::sync::mpsc::channel();
-    let _job = Job::ytdlp(vec!["-U".into()], move |outcome| {
-        let _ = send.send(outcome);
+/// The first line `program --version` prints, given `limit` to do so.
+pub fn version(program: &PathBuf, limit: Duration) -> Result<String, NoVersion> {
+    let spawned = command(program).arg("--version").stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = spawned else { return Err(NoVersion::NotFound) };
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut stdout) = stdout {
+            let _ = stdout.read_to_string(&mut text);
+        }
+        text
     });
-    let result = receive.recv().map_or(YtdlpUpdate::Failed(String::new()), |outcome| update_result(&outcome));
-    if matches!(result, YtdlpUpdate::Updated(_)) {
-        // yt-dlp leaves the old copy to a `del` it starts as it exits, which its job ends along with it.
-        let _ = std::fs::remove_file(path.with_extension("exe.old"));
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(NoVersion::Silent);
+            }
+        }
     }
-    Some(result)
+    let text = reader.join().unwrap_or_default();
+    Ok(text.lines().next().unwrap_or_default().trim().to_owned())
 }
 
-/// The command that updates the yt-dlp Drift runs, for the window to show.
+/// The command that updates the yt-dlp Drift runs, for the window to show. Empty for Drift's own
+/// ([`own_ytdlp`]): Drift updates that one itself, and `-U` would put the single file in its folder.
 pub fn ytdlp_update_command() -> String {
+    if own_ytdlp().is_some() {
+        return String::new();
+    }
     let found = find("yt-dlp");
     let path = if found.is_absolute() { Some(found) } else { on_path(&found) };
     let Some(path) = path else { return update_command(Path::new("yt-dlp"), false, false) };
@@ -532,36 +546,6 @@ mod tests {
         assert!(!unreachable(b"ERROR: [youtube:tab] PLx: The playlist does not exist.\n"));
         // What another try doesn't mend.
         assert!(!unreachable(b"ERROR: [youtube:tab] PLx: Failed to parse JSON (caused by JSONDecodeError('x'))\n"));
-    }
-
-    #[test]
-    fn what_yt_dlp_u_said() {
-        let run = |success: bool, stdout: &str, stderr: &str| Outcome::Finished {
-            success,
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: stderr.as_bytes().to_vec(),
-        };
-        let updated = run(
-            true,
-            "Current version: stable@2026.10.26 from yt-dlp/yt-dlp\nLatest version: stable@2026.12.06 from \
-             yt-dlp/yt-dlp\nCurrent Build Hash: 0a1b\nUpdating to stable@2026.12.06 from yt-dlp/yt-dlp ...\n\
-             Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp\n",
-            "",
-        );
-        assert_eq!(update_result(&updated), YtdlpUpdate::Updated("2026.12.06".into()));
-        let latest = run(
-            true,
-            "Latest version: stable@2026.12.06 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.12.06 from \
-             yt-dlp/yt-dlp)\n",
-            "",
-        );
-        assert_eq!(update_result(&latest), YtdlpUpdate::UpToDate);
-        let refused = run(false, "", "ERROR: Unable to obtain version info (HTTP Error 403: rate limit exceeded)\n");
-        assert_eq!(
-            update_result(&refused),
-            YtdlpUpdate::Failed("Unable to obtain version info (HTTP Error 403: rate limit exceeded)".into())
-        );
-        assert!(matches!(update_result(&Outcome::FailedToStart), YtdlpUpdate::Failed(_)));
     }
 
     #[test]

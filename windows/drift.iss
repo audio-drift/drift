@@ -1,5 +1,5 @@
 ; Windows installer for Drift, built by the Release workflow from dist\Drift
-; (drift.exe, mpv.exe and yt-dlp.exe). Installs per user, no admin rights.
+; (drift.exe, mpv.exe and the folder yt-dlp). Installs per user, no admin rights.
 ; ISCC /DAppVersion=<pkgver> windows\drift.iss
 
 #ifndef AppVersion
@@ -46,7 +46,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [InstallDelete]
 ; Drift up to 0.7 was a Qt app, with its libraries and plugins beside drift.exe; an update
-; over it would leave them there. Nothing Drift ships now is a DLL or in a folder.
+; over it would leave them there. Nothing beside drift.exe is a DLL now, and yt-dlp's is the only folder.
 Type: files; Name: "{app}\*.dll"
 Type: files; Name: "{app}\vc_redist.x64.exe"
 Type: filesandordirs; Name: "{app}\generic"
@@ -58,12 +58,21 @@ Type: filesandordirs; Name: "{app}\qml"
 Type: filesandordirs; Name: "{app}\styles"
 Type: filesandordirs; Name: "{app}\tls"
 Type: filesandordirs; Name: "{app}\translations"
-
-[UninstallDelete]
-; Drift updates the yt-dlp.exe beside it with yt-dlp -U, which writes the new copy as .new
-; and moves the one it replaces to .old; either can be left behind.
+; Drift up to 0.9.4 had yt-dlp as one file beside drift.exe, which updated itself through .new and .old.
+Type: files; Name: "{app}\yt-dlp.exe"
 Type: files; Name: "{app}\yt-dlp.exe.old"
 Type: files; Name: "{app}\yt-dlp.exe.new"
+; It is a folder now, which Drift replaces with a newer one from yt-dlp's releases. This installer's
+; goes in whole, rather than among the files of the one Drift put there.
+Type: filesandordirs; Name: "{app}\yt-dlp"
+
+[UninstallDelete]
+; A yt-dlp Drift put there itself, and what an update of it cut short leaves beside it.
+Type: filesandordirs; Name: "{app}\yt-dlp"
+Type: filesandordirs; Name: "{app}\yt-dlp.new"
+Type: filesandordirs; Name: "{app}\yt-dlp.old"
+Type: files; Name: "{app}\yt-dlp.new.zip"
+Type: files; Name: "{app}\yt-dlp.new.part"
 
 [Files]
 Source: "..\dist\Drift\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion

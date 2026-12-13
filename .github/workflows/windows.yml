@@ -91,13 +91,19 @@ jobs:
           if ($p.HasExited) { throw "drift.exe exited with $($p.ExitCode)" }
           Stop-Process $p
 
-          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile "$dist/yt-dlp.exe"
+          # yt-dlp unpacked, in a folder of its own: the single yt-dlp.exe unpacks itself on every
+          # start, which takes it two seconds where this takes under half of one.
+          Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip -OutFile yt-dlp_win.zip
+          7z x yt-dlp_win.zip "-o$dist/yt-dlp"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$dist/yt-dlp/yt-dlp.exe" --version
+          if ($LASTEXITCODE) { throw "the unpacked yt-dlp doesn't run" }
           gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-x86_64-2*.7z' --dir mpv
           7z e (Get-ChildItem mpv/*.7z | Select-Object -First 1).FullName "-o$dist" mpv.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           Copy-Item LICENSE, README.md $dist
-          Get-ChildItem $dist | Format-Table Name, Length
+          Get-ChildItem $dist, "$dist/yt-dlp" | Format-Table Name, Length
           # 7z is several times faster than Compress-Archive.
           7z a -tzip Drift-windows-x64.zip "./$dist"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
