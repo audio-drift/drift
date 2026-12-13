@@ -1,0 +1,47 @@
+#!/bin/sh
+# Builds Drift for macOS: dist/Drift.app, as the Release workflow puts it in Drift-macos.dmg.
+#
+#   bin/build-macos [target...]
+#
+# With no target it builds for this Mac only; the release passes aarch64-apple-darwin and
+# x86_64-apple-darwin, joined into one universal binary. mpv and yt-dlp come from Homebrew on
+# the Mac it runs on. It starts and stops nothing: quit the running Drift (Q) and open the app.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
+if [ $# -eq 0 ]; then
+    set -- "$(rustc -vV | sed -n 's/^host: //p')"
+fi
+
+# One cargo for all the targets, so their builds share the cores and run side by side.
+targets=
+for target in "$@"; do
+    targets="$targets --target $target"
+done
+# shellcheck disable=SC2086 # target names have no spaces
+cargo build --release --locked -p drift-slint --manifest-path "$ROOT/rust/Cargo.toml" $targets
+
+# The arguments become the binaries, which may have spaces in their path.
+for target in "$@"; do
+    set -- "$@" "$ROOT/rust/target/$target/release/drift"
+    shift
+done
+
+version=$(sed -n 's/^pkgver=//p' "$ROOT/pkgbuild/PKGBUILD")
+app="$ROOT/dist/Drift.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+lipo -create -output "$app/Contents/MacOS/Drift" "$@"
+cp "$ROOT/pkgbuild/drift.icns" "$app/Contents/Resources/"
+sed -e 's/${EXECUTABLE_NAME}/Drift/' -e 's/${ASSETCATALOG_COMPILER_APPICON_NAME}/drift/' \
+    -e "s/\${QMAKE_FULL_VERSION}/$version/" -e "s/\${MACOSX_DEPLOYMENT_TARGET}/$MACOSX_DEPLOYMENT_TARGET/" \
+    "$ROOT/macos/Info.plist" > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+if grep -q '\${' "$app/Contents/Info.plist"; then echo "Info.plist has a placeholder left"; exit 1; fi
+printf 'APPL????' > "$app/Contents/PkgInfo"
+# Signed ad hoc: Apple silicon runs nothing unsigned, and there is no developer ID.
+codesign --force --sign - "$app"
+
+echo "Built $app"

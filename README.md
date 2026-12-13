@@ -178,6 +178,9 @@ allowed in System Settings → Privacy & Security → Open Anyway (or
 `xattr -dr com.apple.quarantine /Applications/Drift.app`). After that Drift
 updates itself from new releases. It follows the macOS language.
 
+To build by hand, `bin/build-macos` builds the same `Drift.app` into `dist/`,
+for this Mac's architecture only.
+
 ## Windows
 
 The `Release` GitHub Actions workflow builds `Drift-setup-x64.exe`, an
