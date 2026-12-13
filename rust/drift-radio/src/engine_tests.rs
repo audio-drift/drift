@@ -14,7 +14,11 @@ struct FakeIo {
     resolve_tokens: Vec<u64>,
     /// The quick runs for several tracks' links.
     link_runs: Vec<(u64, Vec<String>)>,
+    /// The runs asking YouTube's player.
+    direct_runs: Vec<(u64, Vec<String>)>,
     killed_resolves: usize,
+    /// How far a test moved the clock on.
+    elapsed: Duration,
     covers: Vec<String>,
     loads: Vec<String>,
     /// The last load was to wait paused.
@@ -48,6 +52,9 @@ impl Io for FakeIo {
     fn find_links(&mut self, token: u64, ids: &[String]) {
         self.link_runs.push((token, ids.to_vec()));
     }
+    fn direct_links(&mut self, token: u64, ids: &[String]) {
+        self.direct_runs.push((token, ids.to_vec()));
+    }
     fn kill_resolve(&mut self) {
         self.killed_resolves += 1;
     }
@@ -78,19 +85,35 @@ impl Io for FakeIo {
     fn fetch_cover(&mut self, id: &str) {
         self.covers.push(id.to_owned());
     }
+    fn now(&self) -> Instant {
+        Instant::now() + self.elapsed
+    }
 }
 
 fn settings() -> settings::Shared {
     settings::Shared::new(Settings::in_memory())
 }
 
+/// The radio with links from yt-dlp alone, as most tests are about its ways.
 fn fresh(settings: &settings::Shared) -> Backend<FakeIo> {
-    Backend::new(FakeIo::default(), I18n::new("en"), settings.clone())
+    let mut backend = Backend::new(FakeIo::default(), I18n::new("en"), settings.clone());
+    backend.direct = false;
+    backend
+}
+
+/// The radio of the song "s" as [`seeded`], with links asked of YouTube's player first.
+fn direct(settings: &settings::Shared, tracks: &[Track]) -> Backend<FakeIo> {
+    let mut backend = fresh(settings);
+    backend.direct = true;
+    seed(backend, tracks)
 }
 
 /// The radio of the song "s", with these tracks from its mix up next.
 fn seeded(settings: &settings::Shared, tracks: &[Track]) -> Backend<FakeIo> {
-    let mut backend = fresh(settings);
+    seed(fresh(settings), tracks)
+}
+
+fn seed(mut backend: Backend<FakeIo>, tracks: &[Track]) -> Backend<FakeIo> {
     let seed = track("s", "Seed", "A");
     backend.set_seeds(vec![seed.clone()]);
     backend.add_radio(&seed, tracks);
@@ -127,6 +150,29 @@ impl Backend<FakeIo> {
     fn links_run_ends(&mut self) {
         let token = self.io.link_runs.last().expect("a links run").0;
         self.handle(Message::LinksEnded(token, Outcome::Finished { success: true, stdout: vec![], stderr: vec![] }));
+    }
+
+    /// The direct run with this index finds this link.
+    fn direct_found_by(&mut self, run: usize, id: &str, refused: bool) {
+        let token = self.io.direct_runs[run].0;
+        let link = Link { id: id.into(), format: "opus 133".into(), url: format!("https://direct/{id}"), refused };
+        self.handle(Message::Link(token, link));
+    }
+
+    /// The last direct run finds this link.
+    fn direct_found(&mut self, id: &str, refused: bool) {
+        self.direct_found_by(self.io.direct_runs.len() - 1, id, refused);
+    }
+
+    /// The last direct run ends.
+    fn direct_ends(&mut self) {
+        let token = self.io.direct_runs.last().expect("a direct run").0;
+        self.handle(Message::DirectEnded(token));
+    }
+
+    /// The tracks each direct run was started for.
+    fn direct_runs(&self) -> Vec<Vec<&str>> {
+        self.io.direct_runs.iter().map(|(_, ids)| ids.iter().map(String::as_str).collect()).collect()
     }
 
     /// The tracks each links run was started for.
@@ -563,12 +609,141 @@ fn a_track_whose_link_is_missing_gets_it_though_later_ones_have_theirs() {
 #[test]
 fn a_run_is_worth_waiting_for_once_it_has_run_longer_than_the_tracks_ahead_take() {
     let started = Instant::now();
-    let run = Run { token: 1, ids: ["a", "b", "c"].map(String::from).to_vec(), started };
+    let mut run = Run { token: 1, ids: ["a", "b", "c"].map(String::from).to_vec(), started, direct: false };
     let after = |seconds| started + Duration::from_secs(seconds);
     assert!(run.worth_waiting("a", started));
     assert!(!run.worth_waiting("c", after(1)));
     assert!(run.worth_waiting("b", after(1)) && run.worth_waiting("c", after(2)));
     assert!(!run.worth_waiting("d", after(60)));
+    // A direct run has nothing to start: a new one beats waiting for any but the video it is on.
+    run.direct = true;
+    assert!(run.worth_waiting("a", after(60)));
+    assert!(!run.worth_waiting("b", after(60)));
+}
+
+#[test]
+fn signed_out_links_are_asked_of_the_player_first() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.direct_runs(), [["m0", "m1", "m2", "m3", "m4"]]);
+    assert!(backend.link_runs().is_empty() && backend.io().resolves.is_empty());
+    // The track waiting loads as soon as its link comes.
+    backend.direct_found("m0", false);
+    assert_eq!(backend.io().loads, ["https://direct/m0"]);
+    assert_eq!(backend.view().quality, "Opus 133 kbps");
+}
+
+#[test]
+fn signed_in_links_never_come_from_the_player() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = direct(&settings, &mix(5));
+    backend.command(Command::TogglePause);
+    assert!(backend.direct_runs().is_empty());
+    assert_eq!(backend.io().resolves, ["m0"]);
+}
+
+#[test]
+fn a_direct_miss_goes_the_quick_way_then_the_slow_one() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    // The player passed the track waiting by.
+    backend.direct_found("m1", false);
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert!(backend.missed_direct.contains("m0") && !backend.missed_links.contains("m0"));
+    // yt-dlp looks only for what the player missed, and judges it as before.
+    assert_eq!(backend.link_runs(), [["m0"]]);
+    backend.links_run_ends();
+    assert_eq!(backend.io().resolves, ["m0"]);
+    backend.resolved(Some("https://stream/m0"));
+    assert_eq!(backend.io().loads, ["https://stream/m0"]);
+    // The next tracks are the player's again.
+    assert_eq!(backend.direct_runs()[1], ["m2", "m3", "m4", "s"]);
+}
+
+#[test]
+fn a_refused_direct_link_is_looked_for_again_then_left_to_mpv() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    for _ in 0..=MORE_LINKS {
+        assert!(backend.io().loads.is_empty());
+        backend.direct_found("m0", true);
+    }
+    assert_eq!(backend.direct_runs().len(), 1 + MORE_LINKS as usize);
+    assert!(backend.direct_runs().iter().all(|run| run[0] == "m0"));
+    assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
+    assert!(backend.link_runs().is_empty());
+}
+
+#[test]
+fn direct_rests_after_misses_in_a_row_and_comes_back() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.direct_ends();
+    // As if there were no direct links: yt-dlp looks for them all.
+    assert_eq!(backend.link_runs(), [["m0", "m1", "m2", "m3", "m4", "s"]]);
+    backend.command(Command::PlayId("aaaaaaaaaaa".into()));
+    assert_eq!(backend.link_runs()[1], ["aaaaaaaaaaa"]);
+    assert_eq!(backend.direct_runs().len(), 1);
+    backend.io().elapsed = DIRECT_REST;
+    backend.command(Command::PlayId("bbbbbbbbbbb".into()));
+    assert_eq!(backend.direct_runs()[1], ["bbbbbbbbbbb"]);
+}
+
+#[test]
+fn a_direct_link_after_misses_keeps_direct_on() {
+    // Before anything plays, the player is asked for the queue's links.
+    let mut backend = direct(&settings(), &mix(4));
+    assert_eq!(backend.direct_runs(), [["m0", "m1", "m2", "m3"]]);
+    // Three it can't play, as an album blocked in the country, then one it can.
+    backend.direct_found("m3", false);
+    backend.direct_ends();
+    assert!(backend.direct_rest.is_none());
+    // yt-dlp looks only for those three; the rest is the player's still.
+    assert_eq!(backend.link_runs(), [["m0", "m1", "m2"]]);
+    for id in ["m0", "m1", "m2"] {
+        backend.found(id, false);
+    }
+    backend.links_run_ends();
+    // Two tracks on, the next links come from the player again.
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    assert_eq!(backend.direct_runs()[1], ["s"]);
+    assert_eq!(backend.link_runs().len(), 1);
+}
+
+#[test]
+fn a_direct_link_between_misses_keeps_direct_on() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.direct_found("m0", false);
+    // Two missed, a link, one missed: never three in a row.
+    backend.direct_found("m3", false);
+    backend.direct_ends();
+    assert!(backend.direct_rest.is_none());
+    assert_eq!(backend.link_runs(), [["m1", "m2", "m4"]]);
+}
+
+#[test]
+fn a_skip_stops_the_direct_run_unless_it_is_on_that_track() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.direct_found("m0", false);
+    // The player is on m1 now: waiting for it beats starting over.
+    backend.command(Command::Next);
+    assert_eq!(backend.io().killed_resolves, 0);
+    backend.direct_found("m1", false);
+    // Not on m3: a new run starts with it.
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "m3");
+    assert_eq!(backend.io().killed_resolves, 1);
+    assert_eq!(backend.direct_runs()[1][0], "m3");
+    // The stopped run's link to m2 came anyway: P plays it, with no run of its own.
+    backend.direct_found_by(0, "m2", false);
+    backend.command(Command::Previous);
+    assert_eq!(backend.io().loads.last().map(String::as_str), Some("https://direct/m2"));
+    assert!(backend.missed_direct.is_empty());
 }
 
 #[test]
