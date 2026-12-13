@@ -183,7 +183,7 @@ updates itself from new releases. It follows the macOS language.
 The `Release` GitHub Actions workflow builds `Drift-setup-x64.exe`, an
 installer that needs no admin rights and adds Drift to the Start menu, and
 `Drift-windows-x64.zip`, the same files to unzip anywhere. Both bundle
-`mpv.exe` and `yt-dlp.exe` beside `drift.exe`. Run it from the Actions tab,
+`mpv.exe` and yt-dlp (the folder `yt-dlp`) beside `drift.exe`. Run it from the Actions tab,
 or push a `v*` tag to attach both to a release. Drift follows the Windows
 display language. The installer script is `windows/drift.iss`.
 The same tag also gets the Arch package (`drift-<version>-x86_64.pkg.tar.zst`)
@@ -193,7 +193,9 @@ keep `pkgver` in `pkgbuild/PKGBUILD` and the version in
 
 To build by hand: `cargo build --release -p drift-slint` in `rust/` (MSVC
 toolchain), and put `mpv.exe` and `yt-dlp.exe` beside `drift.exe` (or on
-`PATH`).
+`PATH`). yt-dlp starts several times faster from the folder its
+`yt-dlp_win.zip` unpacks to, put there as `yt-dlp`, and Drift keeps that
+one up to date; `bin\build-windows.ps1` does all of it.
 
 An installed Drift checks GitHub for a new release at launch and every six hours,
 downloads the installer, and offers "Restart and update"; the zip and the

@@ -3,10 +3,8 @@
 //! a crash, the end of `drift.log`) and opened in the browser. Drift sends
 //! nothing itself: the user reads it all and decides whether to submit.
 
-use std::io::Read;
-use std::process::Stdio;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::engine::Snapshot;
 use crate::tools;
@@ -19,7 +17,7 @@ pub const MAX_URL: usize = 7500;
 const MAX_LINE: usize = 300;
 /// A crash keeps at most this much at first, so the log still fits beside it.
 const MAX_CRASH: usize = 2500;
-/// How long `--version` may take: yt-dlp.exe unpacks itself first.
+/// How long `--version` may take: a yt-dlp.exe that is a single file unpacks itself first.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What goes into a report.
@@ -68,33 +66,12 @@ pub fn environment() -> Environment {
 }
 
 fn version(tool: &str) -> String {
-    let spawned =
-        tools::command(&tools::find(tool)).arg("--version").stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-    let Ok(mut child) = spawned else { return "not found".into() };
-    let stdout = child.stdout.take();
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_string(&mut text);
-        }
-        text
-    });
-    let deadline = Instant::now() + VERSION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return "didn't answer".into();
-            }
-        }
+    match tools::version(&tools::find(tool), VERSION_TIMEOUT) {
+        // "mpv v0.39.0 Copyright © 2000-2024 mpv/MPlayer/mplayer2 projects"
+        Ok(line) => line.split(" Copyright").next().unwrap_or_default().trim().to_owned(),
+        Err(tools::NoVersion::NotFound) => "not found".into(),
+        Err(tools::NoVersion::Silent) => "didn't answer".into(),
     }
-    let text = reader.join().unwrap_or_default();
-    let line = text.lines().next().unwrap_or_default();
-    // "mpv v0.39.0 Copyright © 2000-2024 mpv/MPlayer/mplayer2 projects"
-    line.split(" Copyright").next().unwrap_or_default().trim().to_owned()
 }
 
 fn os() -> String {

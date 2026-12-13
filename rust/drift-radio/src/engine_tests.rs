@@ -58,7 +58,8 @@ impl Io for FakeIo {
         self.browsers.clone()
     }
     fn ytdlp_update(&self) -> String {
-        "sudo pacman -Syu yt-dlp".into()
+        // Drift updates its own itself, as the real one says.
+        if self.own_ytdlp { String::new() } else { "sudo pacman -Syu yt-dlp".into() }
     }
     fn update_ytdlp(&mut self) -> bool {
         self.ytdlp_updates += usize::from(self.own_ytdlp);
@@ -491,7 +492,7 @@ fn skipping_loads_only_resolved_streams() {
     assert_eq!(backend.current().id, "t3");
     assert_eq!(backend.io().killed_resolves, 2);
     // Each skip starts a yt-dlp with the track first at once, without waiting for the killed one to go.
-    let runs = [vec!["t1", "t2", "t3"], vec!["t2", "t3", "t4", "t5"], vec!["t3", "t4", "t5", "s"]];
+    let runs = [vec!["t1", "t2", "t3", "t4", "t5"], vec!["t2", "t3", "t4", "t5", "s"], vec!["t3", "t4", "t5", "s"]];
     assert_eq!(backend.link_runs()[..3], runs);
     backend.found("t3", false);
     assert_eq!(backend.io().loads, ["https://stream/t3"]);
@@ -516,11 +517,47 @@ fn a_skip_waits_for_the_run_about_to_find_its_link() {
     backend.found("m1", false);
     assert_eq!(backend.io().loads, ["https://stream/m0", "https://stream/m1"]);
     assert_eq!(backend.link_runs().len(), 1);
-    // Once it ends, the track that has come up since gets its link.
-    backend.found("m2", false);
-    backend.found("m3", false);
+}
+
+#[test]
+fn links_are_found_a_few_at_a_time() {
+    let nine: Vec<Track> = (1..=9).map(|i| track(&format!("t{i}"), &format!("Track {i}"), "C")).collect();
+    // A mix gives five tracks at most.
+    let mut backend = seeded(&settings(), &nine[..5]);
+    backend.add_radio(&track("s", "Seed", "A"), &nine[5..]);
+    backend.command(Command::TogglePause);
+    // One yt-dlp for the first five.
+    assert_eq!(backend.link_runs(), [["t1", "t2", "t3", "t4", "t5"]]);
+    for i in 1..=5 {
+        backend.found(&format!("t{i}"), false);
+    }
     backend.links_run_ends();
-    assert_eq!(backend.link_runs()[1], ["m4"]);
+    // None for each track that comes up, while more than two of the next ones have their links.
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    backend.command(Command::Next);
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.link_runs().len(), 1);
+    // With two left, one finds the links of all that have come up since.
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "t3");
+    assert_eq!(backend.link_runs()[1..], [["t6", "t7", "t8"]]);
+    assert_eq!(backend.io().killed_resolves, 0);
+}
+
+#[test]
+fn a_track_whose_link_is_missing_gets_it_though_later_ones_have_theirs() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    for id in ["m0", "m1", "m2", "m3", "m4"] {
+        backend.found(id, false);
+    }
+    backend.links_run_ends();
+    assert_eq!(backend.link_runs().len(), 1);
+    // The next track's link is gone, as one YouTube refused is: it is found before its turn,
+    // though the three after it have theirs.
+    backend.streams.remove("m1");
+    backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+    assert_eq!(backend.link_runs()[1], ["m1", "s"]);
 }
 
 #[test]
@@ -545,7 +582,7 @@ fn a_track_the_quick_run_passes_by_is_resolved_at_once() {
     assert!(backend.error().is_empty());
     backend.resolved(Some("https://stream/m0"));
     assert_eq!(backend.io().loads, ["https://stream/m0"]);
-    assert_eq!(backend.link_runs()[1], ["m2", "m3"]);
+    assert_eq!(backend.link_runs()[1], ["m2", "m3", "m4", "s"]);
 }
 
 #[test]
@@ -557,7 +594,7 @@ fn a_track_passed_by_is_resolved_at_once_though_the_next_link_is_refused() {
     assert_eq!(backend.io().resolves, ["m0"]);
     // m1 gets another link after it.
     backend.resolved(Some("https://stream/m0"));
-    assert_eq!(backend.link_runs()[1], ["m1", "m2", "m3"]);
+    assert_eq!(backend.link_runs()[1], ["m1", "m2", "m3", "m4", "s"]);
 }
 
 #[test]
@@ -566,13 +603,14 @@ fn a_quick_link_refused_for_the_track_waiting_is_looked_for_again_at_once() {
     backend.command(Command::TogglePause);
     backend.found("m0", true);
     assert_eq!(backend.io().killed_resolves, 1);
-    assert_eq!(backend.link_runs()[1], ["m0", "m1", "m2", "m3"]);
+    assert_eq!(backend.link_runs()[1], ["m0", "m1", "m2", "m3", "m4", "s"]);
     backend.found("m0", false);
     assert_eq!(backend.io().loads, ["https://stream/m0"]);
     // Refused ahead of its turn, another is looked for once the run has ended.
     backend.found("m1", true);
-    backend.found("m2", false);
-    backend.found("m3", false);
+    for id in ["m2", "m3", "m4", "s"] {
+        backend.found(id, false);
+    }
     assert_eq!(backend.link_runs().len(), 2);
     backend.links_run_ends();
     assert_eq!(backend.link_runs()[2], ["m1"]);
@@ -1028,6 +1066,69 @@ fn the_latest_yt_dlp_failing_is_said_to_be() {
     assert_eq!(backend.io().loads, ["https://www.youtube.com/watch?v=m0"]);
 }
 
+/// Drift's own yt-dlp is out of date, and updating it fails: "m0" goes to mpv's watch page.
+fn own_ytdlp_update_failed() -> Backend<FakeIo> {
+    let mut backend = seeded(&settings(), &mix(4));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Failed("no network".into())));
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    backend
+}
+
+#[test]
+fn drift_s_own_yt_dlp_it_couldn_t_update_names_no_command() {
+    let backend = own_ytdlp_update_failed();
+    // Its -U would put the single file in the folder: N tries Drift's own update again instead.
+    assert_eq!(
+        backend.error(),
+        "yt-dlp seems out of date: YouTube won't play with it (The page needs to be reloaded.). Drift couldn't \
+         update it; press N to try again."
+    );
+    assert!(!backend.error().contains("-U"));
+}
+
+#[test]
+fn n_tries_the_update_drift_couldn_t_make_again_at_once() {
+    let mut backend = own_ytdlp_update_failed();
+    backend.command(Command::Next);
+    // No hour has passed, but N asked for it.
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m1: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().resolves.last().map(String::as_str), Some("m1"));
+    assert_eq!(backend.io().ytdlp_updates, 2);
+    assert_eq!(backend.view().status, "Updating yt-dlp…");
+}
+
+#[test]
+fn the_update_drift_couldn_t_make_waits_for_n() {
+    let mut backend = own_ytdlp_update_failed();
+    // The watch page fails as well and the radio moves on by itself: no update until the hour is up.
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m1: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().resolves.last().map(String::as_str), Some("m1"));
+    assert_eq!(backend.io().ytdlp_updates, 1);
+}
+
+#[test]
+fn a_yt_dlp_just_updated_that_still_fails_is_the_latest_one() {
+    let mut backend = seeded(&settings(), &mix(3));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    backend.resolved_output(false, Vec::new(), stderr.to_vec());
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    assert_eq!(
+        backend.error(),
+        "YouTube won't play with yt-dlp, though it is the latest one (The page needs to be reloaded.). A fix usually \
+         comes within days, and Drift updates yt-dlp then."
+    );
+}
+
 #[test]
 fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
     let mut backend = seeded(&settings(), &mix(6));
@@ -1036,7 +1137,7 @@ fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
     backend.found("m0", false);
     // The yt-dlp finding the next tracks' links runs first; the update waits for it to end.
     backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
-    for i in 1..=PREFETCH {
+    for i in 1..=LINKS_AHEAD {
         backend.found(&format!("m{i}"), false);
     }
     backend.handle(Message::Mpv(mpv::Event::Position(2.0)));
@@ -1045,8 +1146,9 @@ fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
     backend.handle(Message::Mpv(mpv::Event::Position(3.0)));
     assert_eq!(backend.io().ytdlp_updates, 1);
     // No yt-dlp starts while it is replaced.
-    backend.command(Command::Next);
-    backend.command(Command::Next);
+    for _ in 0..3 {
+        backend.command(Command::Next);
+    }
     assert_eq!(backend.link_runs().len(), 1);
     backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
     assert_eq!(backend.link_runs().len(), 2);

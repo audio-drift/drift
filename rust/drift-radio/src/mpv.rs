@@ -92,6 +92,10 @@ impl Mpv {
         if cfg!(target_os = "macos") {
             args.push("--input-media-keys=no".into());
         }
+        if let Some(ytdlp) = tools::own_ytdlp() {
+            // In a folder of its own, where mpv doesn't look. Appended, a path with a comma stays whole.
+            args.push(format!("--script-opts-append=ytdl_hook-ytdl_path={}", ytdlp.display()));
+        }
         let mut command = tools::command(&tools::find("mpv"));
         command.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(target_os = "linux")]

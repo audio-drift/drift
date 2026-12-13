@@ -24,10 +24,13 @@ inotify = { version = "0.11", default-features = false }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# yt-dlp comes unpacked on Windows, and its updates as a zip. Only what unpacks one, with the
+# inflate that png and ureq already bring.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Settings the Qt app kept in the registry, read once on the first run.
 winreg = "0.55"
 # Discord's pipe is read with a time limit, by asking how many bytes wait in it.
-# yt-dlp.exe runs as two processes; a job object ends them both.
+# yt-dlp.exe may start other processes; a job object ends them all.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

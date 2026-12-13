@@ -22,5 +22,7 @@ pub mod themes;
 pub mod tools;
 pub mod updater;
 pub mod watch;
+#[cfg(windows)]
+pub mod ytdlp;
 
 pub use engine::{Command, CommandSender, Cover, Handle, Snapshot};
