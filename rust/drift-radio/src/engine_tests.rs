@@ -17,6 +17,8 @@ struct FakeIo {
     killed_resolves: usize,
     covers: Vec<String>,
     loads: Vec<String>,
+    /// The last load was to wait paused.
+    loaded_paused: bool,
     commands: Vec<Value>,
     refills: Vec<Duration>,
     /// The browser yt-dlp signs in through.
@@ -65,7 +67,8 @@ impl Io for FakeIo {
     fn mpv_command(&mut self, args: Value) {
         self.commands.push(args);
     }
-    fn mpv_load(&mut self, url: &str) {
+    fn mpv_load(&mut self, url: &str, paused: bool) {
+        self.loaded_paused = paused;
         self.loads.push(url.to_owned());
     }
     fn refill_after(&mut self, delay: Duration) {
@@ -1347,4 +1350,270 @@ fn an_out_of_date_yt_dlp_is_updated_before_the_playlist_goes_on() {
     backend.handle(Message::Fetched(token, playlist_of_one()));
     assert_eq!(ids(&backend.queue()), ["p1"]);
     assert_eq!(backend.current().id, "a");
+}
+
+const PLAYLIST: &str = "https://music.youtube.com/playlist?list=PLy";
+
+/// "a" playing from its stream, "b" to "g" after it, enough not to look for more.
+fn playing() -> Backend<FakeIo> {
+    let mut backend = fresh(&settings());
+    let seed = track("s", "Seed", "A");
+    backend.set_seeds(vec![seed.clone()]);
+    // A mix gives four songs at most.
+    backend.add_radio(&seed, &["a", "b", "c", "d"].map(|id| track(id, id, "X")));
+    backend.add_radio(&seed, &["e", "f", "g"].map(|id| track(id, id, "X")));
+    backend.command(Command::TogglePause);
+    backend.found("a", false);
+    backend.handle(Message::Mpv(mpv::Event::Position(5.0)));
+    backend
+}
+
+impl Backend<FakeIo> {
+    /// The last playlist's yt-dlp ends.
+    fn fetched(&mut self, outcome: Outcome) {
+        let token = self.io.fetches.last().expect("a playlist's run").0;
+        self.handle(Message::Fetched(token, outcome));
+    }
+}
+
+fn failure(stderr: &str) -> Outcome {
+    Outcome::Finished { success: false, stdout: Vec::new(), stderr: stderr.as_bytes().to_vec() }
+}
+
+fn offline() -> Outcome {
+    failure("ERROR: [youtube:tab] PLy: Unable to download API page (caused by TransportError('no network'))")
+}
+
+#[test]
+fn a_playlist_that_fails_to_load_leaves_the_radio_as_it_was() {
+    let mut backend = playing();
+    backend.settings.lock().set("playlistUrl", "https://old/?list=PLx");
+    backend.playlist_url = "https://old/?list=PLx".into();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    assert!(backend.queue().is_empty());
+    backend.fetched(failure("ERROR: [youtube:tab] PLy: The playlist does not exist."));
+    assert!(backend.error().contains("does not exist"));
+    assert_eq!(ids(&backend.queue()), ["b", "c", "d", "e", "f", "g"]);
+    assert_eq!(backend.current().id, "a");
+    assert_eq!(backend.view().playlist_url, "https://old/?list=PLx");
+    assert_eq!(backend.settings.lock().string("playlistUrl"), "https://old/?list=PLx");
+    assert!(backend.io().refills.is_empty());
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "b");
+
+    // One that loads takes over, and is the one to start from next time.
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(playlist_of_one());
+    assert_eq!(backend.current().id, "p1");
+    assert_eq!(backend.settings.lock().string("playlistUrl"), PLAYLIST);
+    assert!(backend.kept.is_none());
+}
+
+#[test]
+fn the_radio_goes_on_though_its_track_ended_while_a_playlist_failed() {
+    let mut backend = playing();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    assert_eq!(backend.current().id, "a");
+    backend.fetched(offline());
+    assert_eq!(backend.current().id, "b");
+    assert_eq!(ids(&backend.queue()), ["c", "d", "e", "f", "g"]);
+}
+
+#[test]
+fn a_mix_being_looked_up_is_asked_for_again_after_a_failed_playlist() {
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    let mix = backend.io().posts.last().unwrap().1.clone();
+    let queue = backend.queue();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(offline());
+    assert_eq!(backend.io().posts.len(), 2);
+    assert_eq!(backend.io().posts[1].1, mix);
+    assert_eq!(backend.queue(), queue);
+}
+
+#[test]
+fn a_song_s_radio_goes_on_after_a_failed_playlist() {
+    let mut backend = playing();
+    backend.command(Command::PlayId("e".into()));
+    let mix = backend.io().posts.last().unwrap().1.clone();
+    backend.command(Command::Pause);
+    backend.command(Command::Submit(PLAYLIST.into()));
+    assert!(!backend.view().chain);
+    backend.fetched(offline());
+    assert!(backend.view().chain);
+    assert_eq!(backend.io().posts.last().unwrap().1, mix);
+    // Moving on plays, and the window hears of it.
+    backend.take_changes();
+    backend.radio.push_back(track("f", "F", "X"));
+    backend.command(Command::Next);
+    assert!(backend.playing());
+    assert_ne!(backend.take_changes() & changed::PLAYING, 0);
+}
+
+#[test]
+fn a_genre_that_fails_to_load_leaves_the_radio_as_it_was() {
+    let mut backend = playing();
+    backend.command(Command::PlayQuery("phonk".into()));
+    // A second one started meanwhile doesn't lose the way back.
+    backend.command(Command::PlayQuery("techno".into()));
+    backend.command(Command::Dislike);
+    backend.fail_last();
+    assert!(backend.error().contains("Techno"));
+    assert!(backend.genre().is_empty());
+    // "a", disliked while it loaded, stays disliked.
+    assert_eq!(backend.settings.lock().strings("disliked"), ["a"]);
+    assert!(backend.radio().is_disliked("a"));
+    assert_eq!(backend.queue()[0].id, "b");
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "b");
+}
+
+#[test]
+fn a_track_gone_back_to_while_a_playlist_failed_keeps_its_place() {
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "a");
+    backend.fetched(offline());
+    assert_eq!(ids(&backend.queue()), ["b", "c", "d", "e", "f", "g"]);
+}
+
+#[test]
+fn likes_given_while_a_playlist_failed_lead_the_liked_songs_radio() {
+    let mut backend = fresh(&settings());
+    backend.set_likes(likes(&["a", "b"]));
+    backend.command(Command::PlayLikes);
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Unlike("a".into()));
+    backend.likes.add(track("c", "C", "X"));
+    backend.fetched(offline());
+    assert!(backend.view().likes_radio);
+    assert_eq!(ids(backend.radio().seeds()), ["b", "c"]);
+}
+
+#[test]
+fn a_playlist_resumed_offline_is_loaded_once_there_is_a_network() {
+    let mut backend = resumed_playlist();
+    backend.fetched(offline());
+    assert_eq!(backend.io().refills, [Duration::from_secs(5)]);
+    backend.found("a", false);
+    backend.handle(Message::Mpv(mpv::Event::Position(5.0)));
+    backend.handle(Message::Refill);
+    assert_eq!(backend.io().fetches.len(), 2);
+    backend.fetched(offline());
+    assert_eq!(backend.io().refills, [Duration::from_secs(5), Duration::from_secs(10)]);
+    // The track ends first; N tries at once, and once only while that runs.
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    backend.handle(Message::Refill);
+    assert_eq!(backend.io().fetches.len(), 3);
+    backend.fetched(offline());
+    // So does Play.
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.io().fetches.len(), 4);
+    backend.fetched(playlist_of_one());
+    assert!(backend.error().is_empty());
+    assert_eq!(backend.current().id, "p1");
+    assert!(backend.playing());
+}
+
+#[test]
+fn a_playlist_loaded_at_last_leaves_the_resumed_track_playing() {
+    let mut backend = resumed_playlist();
+    backend.fetched(offline());
+    backend.handle(Message::Refill);
+    backend.fetched(playlist_of_one());
+    assert_eq!(backend.current().id, "a");
+    assert_eq!(ids(&backend.queue()), ["p1"]);
+}
+
+#[test]
+fn a_link_with_nothing_behind_it_is_not_tried_over_and_over() {
+    let mut backend = resumed_playlist();
+    backend.fetched(failure("ERROR: [youtube:tab] PLx: The playlist does not exist."));
+    assert!(backend.io().refills.is_empty());
+}
+
+#[test]
+fn a_genre_resumed_offline_is_asked_for_again() {
+    let settings = settings();
+    {
+        let mut s = settings.lock();
+        s.set("last/track", vec!["a", "Song A", "X"]);
+        s.set("last/chain", false);
+        s.set("last/genre", vec!["Chill", "chill"]);
+    }
+    let mut backend = fresh(&settings);
+    backend.command(Command::Resume);
+    backend.fail_last();
+    assert_eq!(backend.io().refills.len(), 1);
+    backend.handle(Message::Refill);
+    assert_eq!(backend.io().posts.len(), 2);
+    assert_eq!(backend.io.posts[1].1, backend.io.posts[0].1);
+    assert_eq!(backend.current().id, "a");
+}
+
+#[test]
+fn a_song_s_link_plays_the_song() {
+    let mut backend = playing();
+    backend.command(Command::Submit("https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=x".into()));
+    assert_eq!(backend.current().id, "dQw4w9WgXcQ");
+    assert!(backend.io().fetches.is_empty());
+    assert!(backend.view().chain);
+}
+
+#[test]
+fn a_track_paused_while_its_link_is_looked_for_waits() {
+    let mut backend = playing();
+    backend.command(Command::PlayId("e".into()));
+    assert!(backend.awaiting_stream);
+    backend.command(Command::Pause);
+    // At once, as mpv may not be running to say so.
+    assert!(!backend.playing());
+    backend.resolved(Some("https://stream/e"));
+    assert_eq!(backend.io().loads.last().unwrap(), "https://stream/e");
+    assert!(backend.io().loaded_paused);
+
+    // Another track plays.
+    backend.command(Command::PlayId("f".into()));
+    assert!(backend.playing());
+    backend.command(Command::TogglePause);
+    backend.command(Command::TogglePause);
+    backend.found("f", false);
+    assert_eq!(backend.io().loads.last().unwrap(), "https://stream/f");
+    assert!(!backend.io().loaded_paused);
+}
+
+#[test]
+fn a_stream_that_goes_bad_goes_on_from_where_it_was() {
+    let mut backend = playing();
+    backend.handle(Message::Mpv(mpv::Event::Position(150.0)));
+    backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!(backend.io().loads.last().unwrap(), &tools::watch_url("a"));
+    assert!(backend.io().loaded_paused);
+    backend.handle(Message::Mpv(mpv::Event::Position(0.0)));
+    assert_eq!(backend.io().commands.last(), Some(&json!(["seek", 150, "absolute"])));
+}
+
+#[test]
+fn a_search_left_behind_does_not_bring_its_results() {
+    let mut backend = playing();
+    backend.command(Command::Submit("foo".into()));
+    let songs = backend.io().posts.len() - 2;
+    let token = backend.io().posts[songs].0;
+    backend.command(Command::PlayQuery("phonk".into()));
+    backend.take_changes();
+    backend.handle(Message::Reply(token, Ok(b"{}".to_vec())));
+    assert_eq!(backend.take_changes(), 0);
+    assert_eq!(backend.status(), "Loading Phonk…");
+    // Closed, it isn't said to go on.
+    backend.command(Command::Submit("foo".into()));
+    backend.command(Command::ClearResults);
+    assert!(backend.status().is_empty());
 }

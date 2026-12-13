@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use drift_core::{Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Track, is_link, simd, song_key};
+use drift_core::{
+    Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Track, is_link, simd, song_key, video_link_id,
+};
 use serde_json::{Value, json};
 
 use crate::i18n::{I18n, arg};
@@ -91,7 +93,7 @@ pub struct Cover {
 /// What the window and the media controls ask for, as `Backend`'s invokables.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// A playlist link starts its radio; anything else searches.
+    /// A playlist link starts its radio, a song's link the song's; anything else searches.
     Submit(String),
     /// Empties the search results.
     ClearResults,
@@ -284,7 +286,7 @@ pub enum Message {
     LinksEnded(u64, Outcome),
     /// From mpv.
     Mpv(mpv::Event),
-    /// The wait after a failed mix lookup is over.
+    /// The wait after a failed mix lookup, or a failed load of a playlist or genre, is over.
     Refill,
     /// A cover arrived.
     Cover(String, Option<Arc<Cover>>),
@@ -334,8 +336,8 @@ pub trait Io {
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
     fn mpv_command(&mut self, args: Value);
-    /// Plays `url` in mpv, starting it if needed.
-    fn mpv_load(&mut self, url: &str);
+    /// Loads `url` in mpv, starting it if needed, to play at once or to wait `paused`.
+    fn mpv_load(&mut self, url: &str, paused: bool);
     /// Sends [`Message::Refill`] after `delay`.
     fn refill_after(&mut self, delay: Duration);
     /// Fetches a cover; it comes as [`Message::Cover`].
@@ -380,6 +382,18 @@ enum GenreStage {
     Playlist,
 }
 
+/// The radio a new playlist or genre takes over from, until that has loaded.
+struct Kept {
+    radio: RadioQueue<SplitMix64>,
+    chain: bool,
+    genre: Genre,
+    likes_radio: bool,
+    playlist_url: String,
+    /// The song whose mix was being looked up.
+    mix_seed: Option<Track>,
+    waiting: bool,
+}
+
 /// The radio itself, as `Backend`.
 pub struct Backend<I: Io> {
     io: I,
@@ -420,6 +434,12 @@ pub struct Backend<I: Io> {
     awaiting_stream: bool,
 
     playlist_url: String,
+    /// What the playlist or genre loading took over from; it goes on if that can't be loaded.
+    kept: Option<Kept>,
+    /// Failed loads in a row of the playlist or genre, with no radio to go back to.
+    load_failures: u32,
+    /// A [`Message::Refill`] that tries the load again is on its way.
+    load_retry_due: bool,
     status: String,
     error: String,
     error_clears_on_play: bool,
@@ -431,6 +451,7 @@ pub struct Backend<I: Io> {
     current: Track,
     history: Vec<Track>,
     waiting: bool,
+    /// As mpv says, or as asked while the track has yet to be loaded.
     paused: bool,
     loaded_stream: bool,
     resuming: bool,
@@ -518,6 +539,9 @@ impl<I: Io> Backend<I> {
             streams: HashMap::new(),
             awaiting_stream: false,
             playlist_url,
+            kept: None,
+            load_failures: 0,
+            load_retry_due: false,
             status: String::new(),
             error: String::new(),
             error_clears_on_play: false,
@@ -600,7 +624,10 @@ impl<I: Io> Backend<I> {
             Message::Link(token, link) => self.link_found(token, link),
             Message::LinksEnded(token, outcome) => self.links_ended(token, &outcome),
             Message::Mpv(event) => self.mpv_event(event),
-            Message::Refill => self.refill(),
+            Message::Refill => {
+                self.load_retry_due = false;
+                if self.load_failures > 0 { self.reload() } else { self.refill() }
+            }
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
             Message::Cover(id, cover) => {
                 self.cover_requests.remove(&id);
@@ -670,7 +697,8 @@ impl<I: Io> Backend<I> {
             Command::PlayUrl(url) => {
                 self.current = Track::new(FILE, url.clone(), "");
                 self.loaded_stream = true;
-                self.io.mpv_load(&url);
+                self.paused = false;
+                self.io.mpv_load(&url, false);
                 self.emit(changed::CURRENT | changed::PLAYING);
             }
         }
@@ -859,14 +887,117 @@ impl<I: Io> Backend<I> {
         self.chain = false;
         self.set_mode();
         self.failures = 0;
+        self.load_failures = 0;
         self.waiting = false;
         self.resuming = false;
         self.set_error("", false);
         self.emit(changed::UPCOMING);
     }
 
+    /// Sets the radio aside for a playlist or genre about to load. One still loading has no songs to keep.
+    fn keep_radio(&mut self) {
+        if self.kept.is_none() && self.radio.has_seeds() {
+            self.kept = Some(Kept {
+                radio: self.radio.clone(),
+                chain: self.chain,
+                genre: self.genre.clone(),
+                likes_radio: self.likes_radio,
+                playlist_url: self.playlist_url.clone(),
+                mix_seed: self.mix_request.map(|_| self.mix_seed.clone()),
+                waiting: self.waiting,
+            });
+        }
+    }
+
+    /// Goes back to the radio set aside, with what was liked and disliked since. False if there is none.
+    fn restore_radio(&mut self) -> bool {
+        let Some(mut kept) = self.kept.take() else { return false };
+        for id in kept.radio.disliked().difference(self.radio.disliked()).cloned().collect::<Vec<_>>() {
+            kept.radio.undislike(&id);
+        }
+        for id in self.radio.disliked() {
+            kept.radio.dislike(id.clone());
+        }
+        // What going back put ahead of the songs still to come.
+        while let Some(track) = self.radio.queue().len().checked_sub(1).and_then(|last| self.radio.take_at(last)) {
+            kept.radio.push_front(track);
+        }
+        kept.radio.set_current(self.current.clone());
+        self.radio = kept.radio;
+        self.chain = kept.chain;
+        self.genre = kept.genre;
+        self.likes_radio = kept.likes_radio;
+        self.playlist_url = kept.playlist_url;
+        self.resuming = false;
+        // The track playing may have ended meanwhile.
+        self.waiting |= kept.waiting;
+        if self.likes_radio {
+            self.follow_likes();
+        }
+        self.emit(changed::GENRE | changed::PLAYLIST_URL);
+        if let Some(seed) = kept.mix_seed {
+            self.fetch_mix(&seed);
+        }
+        self.queue_changed();
+        self.refill();
+        true
+    }
+
+    /// Makes the liked songs' radio lead with the songs liked now.
+    fn follow_likes(&mut self) {
+        for track in self.likes.tracks().iter() {
+            if self.radio.seeds().iter().all(|seed| seed.id != track.id) {
+                self.radio.add_seed(Track { from_playlist: true, ..track.clone() });
+            }
+        }
+        let gone: Vec<String> =
+            self.radio.seeds().iter().filter(|s| self.likes.get(&s.id).is_none()).map(|s| s.id.clone()).collect();
+        for id in gone {
+            self.radio.remove_seed(&id);
+        }
+    }
+
+    /// The playlist or genre couldn't be loaded: the radio before goes on. Without one the load is tried
+    /// again, by itself if it may work in a while (`retry`), and by N or Play either way.
+    fn load_failed(&mut self, error: &str, retry: bool) {
+        self.set_status("");
+        self.set_error(error, false);
+        if self.restore_radio() {
+            return;
+        }
+        self.load_failures += 1;
+        if retry && !self.load_retry_due {
+            self.load_retry_due = true;
+            self.io.refill_after(Duration::from_secs(5 * u64::from(self.load_failures.min(6))));
+        }
+    }
+
+    /// The playlist or genre has loaded, so there is no way back to the radio before.
+    fn load_done(&mut self) {
+        self.kept = None;
+        if std::mem::take(&mut self.load_failures) > 0 {
+            self.set_error("", false);
+        }
+    }
+
+    /// Tries the playlist or genre that failed to load again, unless that is under way.
+    fn reload(&mut self) {
+        if self.fetch.is_some() || self.genre_request.is_some() {
+            return;
+        }
+        if self.genre.title.is_empty() {
+            self.set_status(&self.tr("Loading playlist…"));
+            self.fetch_playlist();
+        } else {
+            self.request_genre();
+        }
+    }
+
     fn submit(&mut self, text: &str) {
-        if is_link(text) {
+        let video = video_link_id(text);
+        if !video.is_empty() {
+            self.play_id(&video);
+        } else if is_link(text) {
             self.start(text);
         } else {
             self.search(text);
@@ -905,6 +1036,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn clear_results(&mut self) {
+        // A search still under way mustn't bring the results back.
+        if self.search_request.take().is_some() && self.status == self.tr("Searching…") {
+            self.set_status("");
+        }
         self.playlist_search_request = None;
         self.results.clear();
         self.playlists.clear();
@@ -992,10 +1127,19 @@ impl<I: Io> Backend<I> {
             return;
         }
         self.clear_results();
+        self.keep_radio();
         self.reset();
-        self.genre = genre.clone();
+        self.genre = genre;
         self.set_mode();
         self.emit(changed::GENRE);
+        self.request_genre();
+    }
+
+    /// Asks for the genre's playlists, or for the songs of the one it is.
+    fn request_genre(&mut self) {
+        let genre = self.genre.clone();
+        self.genre_playlists.clear();
+        self.genre_seeds.clear();
         self.set_status(&arg(&self.tr("Loading %1…"), &[&genre.title]));
         if !genre.playlist.is_empty() {
             self.genre_playlists = vec![genre.playlist];
@@ -1027,10 +1171,8 @@ impl<I: Io> Backend<I> {
                 }
             }
             Err(e) if self.genre_playlists.is_empty() => {
-                self.resuming = false;
-                self.set_status("");
                 let error = arg(&self.tr("Couldn't load %1: %2"), &[&self.genre.title, &e]);
-                self.set_error(&error, false);
+                self.load_failed(&error, true);
                 return;
             }
             Err(_) => {}
@@ -1066,10 +1208,8 @@ impl<I: Io> Backend<I> {
         match result {
             Ok(json) => self.genre_seeds.extend(simd::parse_radio(&json)),
             Err(e) if self.genre_playlists.is_empty() && self.genre_seeds.is_empty() => {
-                self.resuming = false;
-                self.set_status("");
                 let error = arg(&self.tr("Couldn't load %1: %2"), &[&self.genre.title, &e]);
-                self.set_error(&error, false);
+                self.load_failed(&error, true);
                 return;
             }
             Err(_) => {}
@@ -1088,13 +1228,13 @@ impl<I: Io> Backend<I> {
                 track
             })
             .collect();
-        self.set_status("");
         if seeds.is_empty() {
-            self.resuming = false;
             let error = arg(&self.tr("%1 has no playable tracks."), &[&self.genre.title]);
-            self.set_error(&error, false);
+            self.load_failed(&error, false);
             return;
         }
+        self.load_done();
+        self.set_status("");
         self.set_seeds(seeds);
         if !std::mem::take(&mut self.resuming) {
             self.waiting = true;
@@ -1168,6 +1308,7 @@ impl<I: Io> Backend<I> {
             self.save_dislikes();
         }
         self.clear_results();
+        self.kept = None;
         self.reset();
         self.set_seeds(vec![song.clone()]);
         self.chain = true;
@@ -1180,6 +1321,7 @@ impl<I: Io> Backend<I> {
     /// The liked songs become the radio's, with nothing of it queued yet.
     fn lead_with_likes(&mut self) {
         self.clear_results();
+        self.kept = None;
         self.reset();
         self.likes_radio = true;
         self.emit(changed::GENRE);
@@ -1253,11 +1395,11 @@ impl<I: Io> Backend<I> {
         if url.is_empty() {
             return;
         }
-        self.playlist_url.clone_from(&url);
-        self.settings.lock().set("playlistUrl", url.as_str());
-        self.emit(changed::PLAYLIST_URL);
         self.clear_results();
+        self.keep_radio();
         self.reset();
+        self.playlist_url = url;
+        self.emit(changed::PLAYLIST_URL);
         self.set_status(&self.tr("Loading playlist…"));
         self.fetch_playlist();
     }
@@ -1278,13 +1420,12 @@ impl<I: Io> Backend<I> {
         self.fetch = None;
         let (ok, seeds, stderr) = match outcome {
             Outcome::FailedToStart => {
-                self.set_status("");
                 let error = if cfg!(target_os = "macos") {
                     self.tr("yt-dlp isn't installed. Install it with: brew install yt-dlp")
                 } else {
                     self.tr("yt-dlp isn't installed. Install it with: omarchy-pkg-add yt-dlp")
                 };
-                self.set_error(&error, false);
+                self.load_failed(&error, false);
                 return;
             }
             Outcome::Finished { success, stdout, stderr } => {
@@ -1301,15 +1442,17 @@ impl<I: Io> Backend<I> {
             }
         };
         if seeds.is_empty() {
-            self.set_status("");
             let error = if ok {
                 self.tr("That playlist has no playable tracks.")
             } else {
                 arg(&self.tr("Couldn't load the playlist: %1"), &[&tools::last_line(&stderr)])
             };
-            self.set_error(&error, false);
+            self.load_failed(&error, !ok && tools::unreachable(&stderr));
             return;
         }
+        self.load_done();
+        // Only a playlist that loads is worth starting from at the next launch.
+        self.settings.lock().set("playlistUrl", self.playlist_url.as_str());
         let count = seeds.len() as i64;
         self.set_seeds(seeds);
         self.set_status(&self.i18n.trn("%n tracks in playlist", count));
@@ -1436,6 +1579,11 @@ impl<I: Io> Backend<I> {
     }
 
     fn play_next(&mut self) {
+        self.advance(false);
+    }
+
+    /// Goes on to the next track, to play or to wait `paused`.
+    fn advance(&mut self, paused: bool) {
         let Some(next) = self.radio.pop_next() else {
             self.waiting = true;
             self.set_status(&self.tr("Finding the next track…"));
@@ -1443,6 +1591,7 @@ impl<I: Io> Backend<I> {
             return;
         };
         self.waiting = false;
+        self.paused = paused;
         if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
             self.history.push(std::mem::take(&mut self.current));
             if self.history.len() > HISTORY {
@@ -1502,7 +1651,7 @@ impl<I: Io> Backend<I> {
             self.loaded_stream = !stream.url.is_empty();
             let url = if self.loaded_stream { stream.url.clone() } else { tools::watch_url(&self.current.id) };
             let quality = stream.quality.clone();
-            self.io.mpv_load(&url);
+            self.io.mpv_load(&url, self.paused);
             self.set_quality(quality);
             return;
         }
@@ -1512,7 +1661,7 @@ impl<I: Io> Backend<I> {
         self.awaiting_stream = true;
         self.loaded_stream = false;
         self.io.mpv_command(json!(["stop"]));
-        self.io.mpv_command(json!(["set_property", "pause", false]));
+        self.io.mpv_command(json!(["set_property", "pause", self.paused]));
         // The track playing comes first: the resolve for a later one is ended, and this one's starts at once
         // rather than once that yt-dlp has gone, which on a quick run of skips held each up by seconds.
         // One about to find this track's link too goes on.
@@ -1963,7 +2112,9 @@ impl<I: Io> Backend<I> {
             self.loaded_stream = false;
             self.streams.remove(&self.current.id);
             let url = tools::watch_url(&self.current.id);
-            self.io.mpv_load(&url);
+            // From where it stopped, or where it was to start.
+            self.resume_at = self.position.max(self.resume_at);
+            self.io.mpv_load(&url, self.paused);
             self.set_quality(String::new());
             return;
         }
@@ -1993,7 +2144,8 @@ impl<I: Io> Backend<I> {
             let error = arg(&self.tr("Couldn't play “%1”, skipped it."), &[&self.current.title]);
             self.set_error(&error, true);
         }
-        self.play_next();
+        // Paused while its link was looked for, the next one waits too.
+        self.advance(self.paused);
     }
 
     fn mpv_event(&mut self, event: mpv::Event) {
@@ -2064,7 +2216,17 @@ impl<I: Io> Backend<I> {
             self.paused = !self.paused;
             self.emit(changed::PLAYING);
         } else if !self.current.id.is_empty() {
-            self.io.mpv_command(json!(["set_property", "pause", !self.paused]));
+            let paused = !self.paused;
+            self.io.mpv_command(json!(["set_property", "pause", paused]));
+            if self.awaiting_stream {
+                // mpv may not be running yet, and the load to come has to know.
+                self.paused = paused;
+                self.emit(changed::PLAYING);
+            }
+            if self.waiting && self.load_failures > 0 {
+                // The track may have ended, with nothing loaded to follow it.
+                self.reload();
+            }
         } else if self.radio.has_seeds() {
             self.play_next();
         } else if !self.genre.title.is_empty() {
@@ -2085,6 +2247,9 @@ impl<I: Io> Backend<I> {
         self.set_error("", false);
         if self.radio.has_seeds() {
             self.play_next();
+        } else if self.load_failures > 0 {
+            self.waiting = true;
+            self.reload();
         }
     }
 
@@ -2417,7 +2582,7 @@ impl Io for RealIo {
         }
     }
 
-    fn mpv_load(&mut self, url: &str) {
+    fn mpv_load(&mut self, url: &str, paused: bool) {
         if self.mpv.as_ref().is_none_or(|mpv| !mpv.alive()) {
             self.mpv = None;
             let send = self.send.clone();
@@ -2437,7 +2602,7 @@ impl Io for RealIo {
             }
         }
         if let Some(mpv) = &self.mpv {
-            mpv.load(url);
+            mpv.load(url, paused);
         }
     }
 

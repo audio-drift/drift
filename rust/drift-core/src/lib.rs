@@ -45,4 +45,4 @@ pub use model::{Genre, Playlist, Track};
 pub use parse::{parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio, parse_search};
 pub use queue::{AddRadio, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};
-pub use text::{is_link, link_id, song_key};
+pub use text::{is_link, link_id, song_key, video_link_id};

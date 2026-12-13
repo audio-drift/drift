@@ -140,10 +140,10 @@ impl Mpv {
         self.alive.load(Ordering::Relaxed)
     }
 
-    /// Plays `url` from the start.
-    pub fn load(&self, url: &str) {
+    /// Loads `url` from the start, to play at once or to wait `paused`.
+    pub fn load(&self, url: &str, paused: bool) {
         self.command(json!(["loadfile", url, "replace"]));
-        self.command(json!(["set_property", "pause", false]));
+        self.command(json!(["set_property", "pause", paused]));
     }
 }
 
