@@ -8,6 +8,7 @@
 //! goes through [`Io`], so tests drive it with a fake that only records.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -76,6 +77,11 @@ const LINKS_LEFT: usize = 2;
 const STREAM_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 /// How many more links a track gets when YouTube refuses the one yt-dlp found.
 const MORE_LINKS: u32 = 2;
+/// Videos in a row [`Io::direct_links`] finds nothing for before it rests for [`DIRECT_REST`]:
+/// YouTube has changed something, and every track would wait for it first to no end.
+const DIRECT_MISSES: u32 = 3;
+/// How long the links all come from yt-dlp, as they did before direct links, once direct rests.
+const DIRECT_REST: Duration = Duration::from_secs(60 * 60);
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -294,6 +300,8 @@ pub enum Message {
     Link(u64, Link),
     /// The links run with this token ended.
     LinksEnded(u64, Outcome),
+    /// The direct links run with this token ended.
+    DirectEnded(u64),
     /// From mpv.
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup, or a failed load of a playlist or genre, is over.
@@ -306,12 +314,12 @@ pub enum Message {
     YtdlpUpdated(tools::YtdlpUpdate),
 }
 
-/// A stream link [`Io::find_links`] found.
+/// A stream link [`Io::find_links`] or [`Io::direct_links`] found.
 #[derive(Clone, Debug)]
 pub struct Link {
     /// The video's id.
     pub id: String,
-    /// yt-dlp's "opus 144".
+    /// yt-dlp's "opus 144", or the same from the player's answer.
     pub format: String,
     /// The link.
     pub url: String,
@@ -333,6 +341,10 @@ pub trait Io {
     /// videos that [`resolve`](Self::resolve) does. Each comes as [`Message::Link`] once it is found
     /// and tried, in the order of `ids`, and the end as [`Message::LinksEnded`].
     fn find_links(&mut self, token: u64, ids: &[String]);
+    /// Asks YouTube's player for the links of these videos, one by one, without yt-dlp
+    /// ([`direct::link`](crate::direct::link)). Each found comes as [`Message::Link`], in the order
+    /// of `ids`, why one isn't goes into the log, and the end comes as [`Message::DirectEnded`].
+    fn direct_links(&mut self, token: u64, ids: &[String]);
     /// Signs yt-dlp's runs from now on in with this browser's cookies, none if empty.
     fn set_cookies(&mut self, browser: &str);
     /// The browsers yt-dlp could take cookies from, by its names for them.
@@ -342,7 +354,8 @@ pub trait Io {
     /// Looks for a newer yt-dlp than the one that came with Drift (Windows') and puts it in its place;
     /// how it went comes as [`Message::YtdlpUpdated`]. False if there is none of Drift's own.
     fn update_ytdlp(&mut self) -> bool;
-    /// Kills the run of [`resolve`](Self::resolve) or [`find_links`](Self::find_links).
+    /// Kills the run of [`resolve`](Self::resolve) or [`find_links`](Self::find_links), or stops
+    /// that of [`direct_links`](Self::direct_links) after the video it is on.
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
     fn mpv_command(&mut self, args: Value);
@@ -366,19 +379,25 @@ struct Stream {
     expiry: Instant,
 }
 
-/// A yt-dlp looking for stream links.
+/// A yt-dlp, or [`Io::direct_links`], looking for stream links.
 struct Run {
     token: u64,
     /// The videos it hasn't answered for yet, in its order.
     ids: Vec<String>,
     started: Instant,
+    /// It is [`Io::direct_links`]' run.
+    direct: bool,
 }
 
 impl Run {
     /// True if waiting for this run's link to `id` beats starting a run for it: each video before it
-    /// takes about a second, and a new run would spend again the time this one has run, on starting.
+    /// takes yt-dlp about a second, and a new run would spend again the time this one has run, on
+    /// starting. A direct run has nothing to start, so only the video it is on is worth waiting for.
     fn worth_waiting(&self, id: &str, now: Instant) -> bool {
         let ahead = self.ids.iter().position(|i| i == id);
+        if self.direct {
+            return ahead == Some(0);
+        }
         ahead.is_some_and(|ahead| now.duration_since(self.started).as_secs() >= ahead as u64)
     }
 }
@@ -438,6 +457,15 @@ pub struct Backend<I: Io> {
     resolving: Option<Run>,
     /// Videos [`Io::find_links`] found nothing for, each left to a [`Io::resolve`] of its own.
     missed_links: HashSet<String>,
+    /// Signed out, links are asked of YouTube's player first ([`Io::direct_links`]). The tests of
+    /// yt-dlp's ways turn it off.
+    direct: bool,
+    /// Videos [`Io::direct_links`] found nothing for, each left to yt-dlp's ways.
+    missed_direct: HashSet<String>,
+    /// Videos in a row [`Io::direct_links`] found nothing for.
+    direct_misses: u32,
+    /// Direct links rest until then, after [`DIRECT_MISSES`].
+    direct_rest: Option<Instant>,
     /// The videos whose links YouTube refused, and how many in a row.
     refused_links: HashMap<String, u32>,
     streams: HashMap<String, Stream>,
@@ -545,6 +573,10 @@ impl<I: Io> Backend<I> {
             playlists: Vec::new(),
             resolving: None,
             missed_links: HashSet::new(),
+            direct: true,
+            missed_direct: HashSet::new(),
+            direct_misses: 0,
+            direct_rest: None,
             refused_links: HashMap::new(),
             streams: HashMap::new(),
             awaiting_stream: false,
@@ -633,6 +665,7 @@ impl<I: Io> Backend<I> {
             Message::Resolved(token, id, outcome, refused) => self.resolve_finished(token, &id, outcome, refused),
             Message::Link(token, link) => self.link_found(token, link),
             Message::LinksEnded(token, outcome) => self.links_ended(token, &outcome),
+            Message::DirectEnded(token) => self.direct_ended(token),
             Message::Mpv(event) => self.mpv_event(event),
             Message::Refill => {
                 self.load_retry_due = false;
@@ -1680,11 +1713,20 @@ impl<I: Io> Backend<I> {
         let run = self.resolving.as_mut().filter(|run| run.token == token);
         let place = run.as_ref().and_then(|run| run.ids.iter().position(|i| *i == id));
         let pending = place.is_some();
+        let mut passed = Vec::new();
         if let (Some(run), Some(place)) = (run, place) {
-            self.missed_links.extend(run.ids.drain(..=place).take(place));
-            self.ytdlp_outdated = false;
+            passed = run.ids.drain(..=place).take(place).collect();
+            if run.direct {
+                // The videos it passed have no link of their own, but this one says direct works.
+                self.missed_direct.extend(passed.iter().cloned());
+                self.direct_misses = 0;
+            } else {
+                self.missed_links.extend(passed.iter().cloned());
+                // A link from yt-dlp says it isn't out of date; one from the player says nothing of it.
+                self.ytdlp_outdated = false;
+            }
         }
-        if self.awaiting_stream && self.missed_links.contains(&self.current.id) && pending {
+        if self.awaiting_stream && passed.contains(&self.current.id) {
             // The run passed the track waiting by, so it needn't wait for the rest.
             self.end_run();
         }
@@ -1724,6 +1766,38 @@ impl<I: Io> Backend<I> {
             self.missed_links.extend(run.ids);
         }
         self.resolve_next();
+    }
+
+    /// The direct links run ended. What it found nothing for goes yt-dlp's ways; why is in the log.
+    fn direct_ended(&mut self, token: u64) {
+        let Some(run) = self.resolving.take_if(|run| run.token == token) else { return };
+        self.direct_missed(run.ids);
+        self.resolve_next();
+    }
+
+    /// A direct run ended with nothing for these videos, its last. After [`DIRECT_MISSES`] in a row,
+    /// across runs, with no link after them, it rests, and yt-dlp finds every link as it did before
+    /// there were direct ones.
+    fn direct_missed(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.direct_misses += ids.len() as u32;
+        self.missed_direct.extend(ids);
+        if self.direct_misses >= DIRECT_MISSES {
+            self.direct_misses = 0;
+            self.direct_rest = Some(self.io.now() + DIRECT_REST);
+            let line = format!("no link for {DIRECT_MISSES} videos in a row, yt-dlp finds them all for an hour");
+            crate::log::note("direct", &line);
+        }
+    }
+
+    /// Links are asked of YouTube's player first; a rest that is over ends here.
+    fn direct_on(&mut self, now: Instant) -> bool {
+        if self.direct_rest.take_if(|until| now >= *until).is_some() {
+            crate::log::note("direct", "trying direct links again");
+        }
+        self.direct && self.direct_rest.is_none()
     }
 
     fn resolve_finished(&mut self, token: u64, id: &str, outcome: Outcome, refused: bool) {
@@ -1863,7 +1937,7 @@ impl<I: Io> Backend<I> {
         self.io.set_cookies("");
         let token = self.token();
         self.io.resolve(token, id);
-        self.resolving = Some(Run { token, ids: vec![id.to_owned()], started: self.io.now() });
+        self.resolving = Some(Run { token, ids: vec![id.to_owned()], started: self.io.now(), direct: false });
         self.signed_out_retry = Some((token, cause, outdated));
     }
 
@@ -2079,6 +2153,7 @@ impl<I: Io> Backend<I> {
             |id: &str| id == current.id || queue.iter().any(|t| t.id == id) || history.iter().any(|t| t.id == id);
         self.streams.retain(|id, stream| stream.expiry > now && reachable(id));
         self.missed_links.retain(|id| reachable(id));
+        self.missed_direct.retain(|id| reachable(id));
         self.refused_links.retain(|id, _| reachable(id));
         // The track waiting comes first.
         let mut wanted: Vec<String> = self.awaiting_stream.then(|| current.id.clone()).into_iter().collect();
@@ -2090,13 +2165,24 @@ impl<I: Io> Backend<I> {
         wanted.extend(next.map(|t| t.id.clone()));
         let Some(first) = wanted.first() else { return };
         // Signed in, each goes the slower way, which finds every format a Premium account gets.
+        // Signed out, YouTube's player is asked first, then yt-dlp the quick way, then the slower one.
         if self.signed_in() || self.missed_links.contains(first) {
             wanted.truncate(1);
         } else {
-            wanted.retain(|id| !self.missed_links.contains(id));
+            let first_missed_direct = self.missed_direct.contains(first);
+            let direct = self.direct_on(now);
+            if direct && !first_missed_direct {
+                wanted.retain(|id| !self.missed_direct.contains(id));
+                let token = self.token();
+                self.io.direct_links(token, &wanted);
+                self.resolving = Some(Run { token, ids: wanted, started: now, direct: true });
+                return;
+            }
+            // While direct links are on, yt-dlp only looks for those they missed.
+            wanted.retain(|id| !self.missed_links.contains(id) && (!direct || self.missed_direct.contains(id)));
             let token = self.token();
             self.io.find_links(token, &wanted);
-            self.resolving = Some(Run { token, ids: wanted, started: now });
+            self.resolving = Some(Run { token, ids: wanted, started: now, direct: false });
             return;
         }
         if self.signed_out_retry.take().is_some() {
@@ -2105,7 +2191,7 @@ impl<I: Io> Backend<I> {
         }
         let token = self.token();
         self.io.resolve(token, &wanted[0]);
-        self.resolving = Some(Run { token, ids: wanted, started: now });
+        self.resolving = Some(Run { token, ids: wanted, started: now, direct: false });
     }
 
     fn track_ended(&mut self, failed: bool) {
@@ -2460,6 +2546,8 @@ struct RealIo {
     pending: Vec<Value>,
     fetch: tools::Job,
     resolve: tools::Job,
+    /// Set to stop the direct links run after the video it is on; each run has its own.
+    direct_stop: Arc<AtomicBool>,
     /// `--cookies-from-browser` and the browser, or nothing.
     cookies: Vec<String>,
 }
@@ -2553,8 +2641,31 @@ impl Io for RealIo {
         });
     }
 
+    fn direct_links(&mut self, token: u64, ids: &[String]) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.direct_stop = Arc::clone(&stop);
+        let (ids, send) = (ids.to_vec(), self.send.clone());
+        self.post_back(move || {
+            // A request can't be taken back: a stopped run ends after the one it is on, whose link
+            // still comes, for a token no one waits for.
+            for id in ids.into_iter().take_while(|_| !stop.load(Ordering::Relaxed)) {
+                match crate::direct::link(&id) {
+                    Ok(found) => {
+                        let link = Link { id, format: found.format, url: found.url, refused: found.refused };
+                        if send.send(Message::Link(token, link)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(why) => crate::log::note("direct", &format!("no link for {id}: {why}")),
+                }
+            }
+            Message::DirectEnded(token)
+        });
+    }
+
     fn kill_resolve(&mut self) {
         self.resolve.kill();
+        self.direct_stop.store(true, Ordering::Relaxed);
     }
 
     fn set_cookies(&mut self, browser: &str) {
@@ -2664,6 +2775,7 @@ impl Handle {
             pending: Vec::new(),
             fetch: tools::Job::default(),
             resolve: tools::Job::default(),
+            direct_stop: Arc::default(),
             cookies: Vec::new(),
         };
         let mut backend = Backend::new(io, i18n, settings);

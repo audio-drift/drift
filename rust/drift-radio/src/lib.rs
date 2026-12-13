@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 pub mod backdrop;
+pub mod direct;
 pub mod discord;
 pub mod engine;
 pub mod i18n;
