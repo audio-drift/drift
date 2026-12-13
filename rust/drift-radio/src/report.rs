@@ -204,11 +204,7 @@ fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    format!("{}…", &text[..text.floor_char_boundary(max)])
 }
 
 /// One table cell: on one line, with no `|` to end it early.
@@ -254,24 +250,20 @@ pub fn body(report: &Report, intro: &str, crash: Option<&str>, log: &[String]) -
 
 /// The issue's title: blank for the user to write, or the panic for a crash.
 pub fn title(report: &Report) -> String {
-    match &report.crash {
-        Some(crash) => {
-            // "Drift 0.8.0: thread 'main' panicked at src/app.rs:42:7: boom"
-            let first = crash.lines().next().unwrap_or_default();
-            let after = first.split_once(" panicked at ").map(|(_, rest)| rest);
-            let title = match after.and_then(|rest| rest.split_once(": ")) {
-                Some((at, message)) => {
-                    // The file's name and line, without its folders or column.
-                    let file = at.rsplit(['/', '\\']).next().unwrap_or(at);
-                    let file = file.rsplit_once(':').map_or(file, |(file, _)| file);
-                    format!("Crash: {} ({file})", message.trim())
-                }
-                None => format!("Crash: {}", after.unwrap_or(first)),
-            };
-            cut(&title, 120)
+    let Some(crash) = &report.crash else { return String::new() };
+    // "Drift 0.8.0: thread 'main' panicked at src/app.rs:42:7: boom"
+    let first = crash.lines().next().unwrap_or_default();
+    let after = first.split_once(" panicked at ").map(|(_, rest)| rest);
+    let title = match after.and_then(|rest| rest.split_once(": ")) {
+        Some((at, message)) => {
+            // The file's name and line, without its folders or column.
+            let file = at.rsplit(['/', '\\']).next().unwrap_or(at);
+            let file = file.rsplit_once(':').map_or(file, |(file, _)| file);
+            format!("Crash: {} ({file})", message.trim())
         }
-        None => String::new(),
-    }
+        None => format!("Crash: {}", after.unwrap_or(first)),
+    };
+    cut(&title, 120)
 }
 
 fn url(title: &str, body: &str) -> String {

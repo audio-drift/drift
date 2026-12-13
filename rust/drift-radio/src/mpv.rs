@@ -7,8 +7,9 @@
 //! the engine sent, then a numbered request, and reads up to its reply,
 //! taking the events that came in meanwhile, every quarter of a second.
 
+use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,7 +107,7 @@ impl Mpv {
             .spawn(move || {
                 let failure = match connect(&path) {
                     Some(stream) => {
-                        let why = run(stream, &receive, &events);
+                        let Err(why) = run(stream, &receive, &events);
                         if !quitting_flag.load(Ordering::Relaxed) {
                             crate::log::note("mpv", &format!("lost mpv: {why}"));
                         }
@@ -186,7 +187,7 @@ type Stream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 type Stream = std::fs::File;
 
-fn connect(path: &PathBuf) -> Option<Stream> {
+fn connect(path: &Path) -> Option<Stream> {
     // mpv takes a moment to create its socket; src/mpv.cpp retries every 50 ms too.
     for _ in 0..200 {
         #[cfg(unix)]
@@ -201,43 +202,30 @@ fn connect(path: &PathBuf) -> Option<Stream> {
     None
 }
 
-fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)) -> String {
+/// Drives the connection until it ends; the error says why.
+fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)) -> Result<Infallible, String> {
     let mut reader = BufReader::new(stream);
     for (id, name) in ["time-pos", "duration", "pause", "volume"].iter().enumerate() {
-        if let Err(e) = send(reader.get_mut(), &json!({"command": ["observe_property", id + 1, name]})) {
-            return e;
-        }
+        send(reader.get_mut(), &json!({"command": ["observe_property", id + 1, name]}))?;
     }
     // mpv's own errors come over the socket as log-message events, for drift.log.
-    if let Err(e) = send(reader.get_mut(), &json!({"command": ["request_log_messages", "error"]})) {
-        return e;
-    }
+    send(reader.get_mut(), &json!({"command": ["request_log_messages", "error"]}))?;
     let mut request = 0u64;
     let mut playback = Playback::default();
     loop {
         match commands.recv_timeout(POLL) {
             Ok(args) => {
-                if let Err(e) = send_command(reader.get_mut(), args, &mut request, &mut playback) {
-                    return e;
-                }
                 // Send the rest of what queued up before reading.
-                while let Ok(args) = commands.try_recv() {
-                    if let Err(e) = send_command(reader.get_mut(), args, &mut request, &mut playback) {
-                        return e;
-                    }
+                for args in std::iter::once(args).chain(commands.try_iter()) {
+                    send_command(reader.get_mut(), args, &mut request, &mut playback)?;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return "closed".into(),
+            Err(RecvTimeoutError::Disconnected) => return Err("closed".into()),
         }
         request += 1;
-        let ping = json!({"command": ["get_property", "pid"], "request_id": request});
-        if let Err(e) = send(reader.get_mut(), &ping) {
-            return e;
-        }
-        if let Err(e) = read_until(&mut reader, request, &mut playback, events) {
-            return e;
-        }
+        send(reader.get_mut(), &json!({"command": ["get_property", "pid"], "request_id": request}))?;
+        read_until(&mut reader, request, &mut playback, events)?;
     }
 }
 

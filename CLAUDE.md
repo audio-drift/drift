@@ -4,6 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Drift is an Omarchy desktop app that also ships for Windows and macOS: endless YouTube Music radio from a playlist link or a song search. It is the Rust app `rust/drift-slint` (Slint window, drawn on the CPU) on `rust/drift-radio` and `rust/drift-core`, built with cargo into one binary, `drift`. It was ported from a C++17 + Qt 6 Quick app; that app is gone from the tree (it is in the git history), and comments that say "the C++ app" or name `backend.cpp`, `Main.qml` and the like point there.
 
+## Who edits
+
+Fable doesn't code here. A session on Claude Fable plans the work, briefs, reviews the diff and runs the checks; every edit is made by a subagent on Opus 5.5 (the `Agent` tool with `model: "opus"`, `claude-opus-5-5`), in the task's worktree.
+
 ## Worktrees
 
 Every task gets a git worktree of its own, on its own branch from a fresh `origin/master`, and is worked on only there. The main checkout is the user's, and other agents may be at work in their worktrees at the same time.

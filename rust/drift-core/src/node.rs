@@ -143,24 +143,6 @@ impl<'a> TapeNode<'a> {
     }
 }
 
-/// Members in Qt's order: as they are when the keys already ascend (the
-/// common case, no allocation), else sorted with the last of a repeat kept.
-enum Members<'a, I> {
-    InOrder(I, TapeNode<'a>),
-    Sorted(std::vec::IntoIter<usize>, TapeNode<'a>),
-}
-
-impl<'a, I: Iterator<Item = (&'a str, usize)>> Iterator for Members<'a, I> {
-    type Item = TapeNode<'a>;
-
-    fn next(&mut self) -> Option<TapeNode<'a>> {
-        match self {
-            Members::InOrder(pairs, node) => pairs.next().map(|(_, slot)| node.at(slot)),
-            Members::Sorted(slots, node) => slots.next().map(|slot| node.at(slot)),
-        }
-    }
-}
-
 impl<'a> JsonNode<'a> for TapeNode<'a> {
     fn get(self, key: &str) -> Option<Self> {
         self.pairs().filter(|(k, _)| *k == key).last().map(|(_, slot)| self.at(slot))
@@ -200,17 +182,17 @@ impl<'a> JsonNode<'a> for TapeNode<'a> {
     }
 
     fn members(self) -> impl Iterator<Item = Self> {
+        // The keys usually ascend already: then the members are read as they are, with no allocation.
         let ascending = self.pairs().zip(self.pairs().skip(1)).all(|((a, _), (b, _))| a < b);
-        if ascending {
-            return Members::InOrder(self.pairs(), self);
+        let mut sorted = Vec::new();
+        if !ascending {
+            // Reversed, then a stable sort: the last of a repeated key comes first, and dedup keeps it.
+            sorted.extend(self.pairs());
+            sorted.reverse();
+            sorted.sort_by_key(|&(key, _)| key);
+            sorted.dedup_by(|a, b| a.0 == b.0);
         }
-        let mut pairs: Vec<(&str, usize)> = self.pairs().collect();
-        pairs.sort_by(|a, b| a.0.cmp(b.0)); // stable: a repeat keeps document order
-        let slots: Vec<usize> = (0..pairs.len())
-            .filter(|&i| pairs.get(i + 1).is_none_or(|next| next.0 != pairs[i].0))
-            .map(|i| pairs[i].1)
-            .collect();
-        Members::Sorted(slots.into_iter(), self)
+        self.pairs().take_while(move |_| ascending).chain(sorted).map(move |(_, slot)| self.at(slot))
     }
 }
 

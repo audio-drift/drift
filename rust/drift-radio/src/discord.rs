@@ -34,7 +34,7 @@ const PING: u32 = 3;
 const PONG: u32 = 4;
 
 /// One message on Discord's socket.
-pub fn frame(opcode: u32, payload: &Value) -> Vec<u8> {
+fn frame(opcode: u32, payload: &Value) -> Vec<u8> {
     let json = payload.to_string();
     let mut bytes = Vec::with_capacity(8 + json.len());
     bytes.extend_from_slice(&opcode.to_le_bytes());
@@ -53,7 +53,7 @@ fn text(value: &str) -> String {
 }
 
 /// What Discord shows for a track `position` seconds in, `now` in milliseconds since 1970.
-pub fn activity(id: &str, title: &str, artist: &str, position: i64, duration: i64, now: i64) -> Value {
+fn activity(id: &str, title: &str, artist: &str, position: i64, duration: i64, now: i64) -> Value {
     let mut activity = json!({
         "type": 2, // Listening
         "status_display_type": 2, // the member list names the song rather than "Drift"
@@ -78,7 +78,7 @@ pub fn activity(id: &str, title: &str, artist: &str, position: i64, duration: i6
 
 /// Where Discord's client listens: its named pipes on Windows, its sockets
 /// in the runtime folder elsewhere, Flatpak's and Snap's included.
-pub fn socket_paths() -> Vec<PathBuf> {
+fn socket_paths() -> Vec<PathBuf> {
     if cfg!(windows) {
         return (0..10).map(|i| PathBuf::from(format!(r"\\.\pipe\discord-ipc-{i}"))).collect();
     }
@@ -329,35 +329,24 @@ impl Discord {
             let mut due: Option<Instant> = None;
             loop {
                 let message = match due {
-                    Some(at) => match receive.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                        Ok(message) => Some(message),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    },
-                    None => match receive.recv() {
-                        Ok(message) => Some(message),
-                        Err(_) => return,
-                    },
+                    Some(at) => receive.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => receive.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 let enabled = state.load(Ordering::Relaxed);
                 match message {
-                    None => {
-                        due = None;
-                        if presence.update(enabled) {
-                            due = Some(Instant::now() + RETRY);
-                        }
-                    }
-                    Some(Message::Snapshot(view)) => {
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => due = presence.update(enabled).then(|| Instant::now() + RETRY),
+                    Ok(Message::Snapshot(view)) => {
                         if presence.heard(&view) && due.is_none() {
                             due = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
-                    Some(Message::Enabled) => {
+                    Ok(Message::Enabled) => {
                         if presence.update(enabled) && due.is_none() {
                             due = Some(Instant::now() + RETRY);
                         }
                     }
-                    Some(Message::Quit) => {
+                    Ok(Message::Quit) => {
                         let _ = presence.update(false);
                         return;
                     }
@@ -420,7 +409,7 @@ impl Presence {
     /// Tells Discord what plays; true if it wasn't reached and should be looked for again.
     #[must_use]
     fn update(&mut self, enabled: bool) -> bool {
-        let view = Arc::clone(&self.view);
+        let view = &self.view;
         let show = enabled && view.playing;
         if self.connection.is_none() {
             // Only a track to show is worth looking for Discord.

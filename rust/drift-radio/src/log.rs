@@ -70,14 +70,14 @@ impl Log {
 pub fn tail_in(dir: &Path, count: usize) -> Vec<String> {
     let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     let (old, new) = (read(OLD), read(FILE));
-    let mut lines: Vec<String> = old.lines().map(str::to_owned).collect();
+    let mut lines: Vec<&str> = old.lines().collect();
     if !lines.is_empty() && !new.is_empty() {
-        lines.push(RUN_BREAK.to_owned());
+        lines.push(RUN_BREAK);
     }
-    lines.extend(new.lines().map(str::to_owned));
+    lines.extend(new.lines());
     let skip = lines.len().saturating_sub(count);
     // An older Drift logged stream links whole.
-    lines.split_off(skip).iter().map(|line| cut_stream_links(line)).collect()
+    lines[skip..].iter().map(|line| cut_stream_links(line)).collect()
 }
 
 /// Where the log goes: the settings folder, nowhere, or (in tests) memory.

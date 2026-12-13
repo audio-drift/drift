@@ -139,10 +139,12 @@ pub fn search_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Track> {
         }
         // "Кино • Группа крови • 4:45": artist, album, length.
         let column = flex_column(renderer, 1);
-        let details: Vec<&str> = column.split(DOT).collect();
-        let last = details[details.len() - 1];
-        let duration = if details.len() > 1 && last.contains(':') { f64::from(seconds(last)) } else { 0.0 };
-        tracks.push(Track { id: id.to_owned(), title, artist: details[0].to_owned(), duration, from_playlist: false });
+        let duration = match column.split(DOT).skip(1).last() {
+            Some(last) if last.contains(':') => f64::from(seconds(last)),
+            _ => 0.0,
+        };
+        let artist = first_section(&column).to_owned();
+        tracks.push(Track { id: id.to_owned(), title, artist, duration, from_playlist: false });
     }
     tracks
 }

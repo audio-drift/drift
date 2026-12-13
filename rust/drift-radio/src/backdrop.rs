@@ -53,7 +53,7 @@ pub fn from_cover(cover: &Cover, blur: u32) -> Option<Picture> {
 }
 
 fn finish(image: DynamicImage, blur: u32) -> Picture {
-    let longest = image.width().max(image.height()).max(1);
+    let longest = image.width().max(image.height());
     let max = if blur > 0 { MAX_BLURRED_SIDE } else { MAX_SIDE };
     let image = if longest > max { image.resize(max, max, FilterType::Triangle) } else { image };
     let mut rgba = image.to_rgba8();

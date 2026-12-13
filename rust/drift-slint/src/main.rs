@@ -158,7 +158,7 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     );
     // Moods and genres are named in the window's language.
     engine.send(Command::SetLanguage(i18n.language()));
-    let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone(), settings.clone()));
+    let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone(), settings));
     app::install(Rc::clone(&app));
     if !demo {
         app.set_crash(drift_radio::log::take_crash());

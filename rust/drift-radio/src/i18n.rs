@@ -42,33 +42,25 @@ impl Catalog {
         Self { language: language.to_owned(), strings }
     }
 
-    /// The language code, "en", "ru", "pt-BR".
-    pub fn language(&self) -> &str {
-        &self.language
-    }
-
     /// The translation of `source`, or `source` itself.
     pub fn tr(&self, source: &str) -> String {
-        match self.strings.get(source) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Object(forms)) => forms.get("other").and_then(Value::as_str).unwrap_or(source).to_owned(),
-            _ => source.to_owned(),
-        }
+        self.form(source, "other").to_owned()
     }
 
     /// The form of a counted string for `n`, with `%n` replaced by it.
     pub fn trn(&self, source: &str, n: i64) -> String {
-        let text = match self.strings.get(source) {
-            Some(Value::Object(forms)) => forms
-                .get(plural_category(&self.language, n))
-                .or_else(|| forms.get("other"))
-                .and_then(Value::as_str)
-                .unwrap_or(source)
-                .to_owned(),
-            Some(Value::String(s)) => s.clone(),
-            _ => source.to_owned(),
-        };
-        text.replace("%n", &n.to_string())
+        self.form(source, plural_category(&self.language, n)).replace("%n", &n.to_string())
+    }
+
+    /// The translation of `source` in plural form `category` (or "other"), or `source` itself.
+    fn form<'a>(&'a self, source: &'a str, category: &str) -> &'a str {
+        match self.strings.get(source) {
+            Some(Value::String(s)) => s,
+            Some(Value::Object(forms)) => {
+                forms.get(category).or_else(|| forms.get("other")).and_then(Value::as_str).unwrap_or(source)
+            }
+            _ => source,
+        }
     }
 }
 
@@ -108,7 +100,7 @@ impl I18n {
 
     /// Switches language; false if it was already this one.
     pub fn set_language(&self, language: &str) -> bool {
-        if self.language() == language {
+        if self.read(|c| c.language == language) {
             return false;
         }
         *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Catalog::load(language);
@@ -208,7 +200,7 @@ pub fn plural_category(language: &str, count: i64) -> &'static str {
             "many"
         };
     }
-    if is(&["ru", "uk"]) || is(&["hr", "sr"]) {
+    if is(&["ru", "uk", "hr", "sr"]) {
         let last = if is(&["ru", "uk"]) { "many" } else { "other" };
         return if n10 == 1 && n100 != 11 {
             "one"
