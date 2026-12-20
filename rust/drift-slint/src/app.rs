@@ -2743,7 +2743,8 @@ mod tests {
         {
             translated(&window.global::<Tr>(), language);
             screen.settle();
-            // In the narrowest window there is, high enough for every shortcut.
+            // In the narrowest window there is, high enough for every shortcut. The column is as wide as its
+            // longest row, so this holds for every one of them.
             window.window().set_size(PhysicalSize::new(600, 1000));
             let text = screen.find(esc).expect("what Esc does");
             assert!(text.min_x() > 16.0 && text.max_x() < 600.0 - 16.0 - 24.0, "{text:?}");
