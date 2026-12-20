@@ -105,6 +105,21 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
     Some(Arc::new(Cover { side, rgba: square.into_raw() }))
 }
 
+/// The most pixels a side of a cover in Up next.
+pub const ROW_COVER: u32 = 96;
+
+/// A cover at [`ROW_COVER`] pixels a side; a smaller one as it is.
+pub fn shrink(cover: &Cover) -> Cover {
+    let whole = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(cover.side, cover.side, cover.rgba.as_slice());
+    match whole {
+        Some(whole) if cover.side > ROW_COVER => {
+            let small = image::imageops::resize(&whole, ROW_COVER, ROW_COVER, image::imageops::FilterType::Triangle);
+            Cover { side: ROW_COVER, rgba: small.into_raw() }
+        }
+        _ => Cover { side: cover.side, rgba: cover.rgba.clone() },
+    }
+}
+
 /// A GET with Drift's user agent, which GitHub's API wants.
 pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
     let response =
@@ -113,4 +128,27 @@ pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http:
         crate::log::note("net", &format!("{url}: {e}"));
         e.to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cover_shrinks_to_a_row_and_never_grows() {
+        // The left half red, the right half blue.
+        let halves = |side: u32| {
+            let pixel = |i: u32| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            Cover { side, rgba: (0..side * side).flat_map(pixel).collect() }
+        };
+        let small = shrink(&halves(180));
+        assert_eq!((small.side, small.rgba.len()), (ROW_COVER, (ROW_COVER * ROW_COVER * 4) as usize));
+        assert_eq!(small.rgba[..4], [255, 0, 0, 255]);
+        assert_eq!(small.rgba[small.rgba.len() - 4..], [0, 0, 255, 255]);
+        for side in [ROW_COVER, 2] {
+            let cover = halves(side);
+            let same = shrink(&cover);
+            assert_eq!((same.side, same.rgba), (side, cover.rgba));
+        }
+    }
 }

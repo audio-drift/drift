@@ -28,6 +28,11 @@ They stay on your computer, in `likes.json` beside the settings
 (`~/.config/drift`, `%APPDATA%\drift` on Windows,
 `~/Library/Application Support/drift` on macOS).
 
+Up next can be shaped without stopping the music: with the mouse over a song,
+the arrow plays it next, the heart likes it and the cross takes it out this
+time. For eight seconds after a song is taken out, or after X, a bar offers to
+undo that (Z).
+
 Audio plays through `mpv` with video off and a small buffer, and `yt-dlp`
 reads the playlist, so the whole thing stays around 200 MB.
 
@@ -38,6 +43,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | Space | Play or pause |
 | N P | Next or previous track |
 | X | Never play this track again |
+| Z | Undo a removal from Up next or "never play again", while the bar offers it |
 | H | Like this track, or take the like back |
 | F | Liked songs and their radio |
 | ← → | Seek 10 seconds |

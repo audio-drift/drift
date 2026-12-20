@@ -24,6 +24,8 @@ use crate::tools;
 /// What mpv reports.
 #[derive(Debug, PartialEq)]
 pub enum Event {
+    /// The file of the load with this number ([`Mpv::load`]) has started: positions from now on are its own.
+    Started(u64),
     /// Seconds into the track.
     Position(f64),
     /// The track's length in seconds.
@@ -52,10 +54,17 @@ pub enum Failure {
     Stopped,
 }
 
+/// What the connection's thread is asked to send.
+enum Order {
+    Command(Value),
+    /// A `loadfile`, with the load's number.
+    Load(u64, Value),
+}
+
 /// The running mpv. Dropping it ends the process.
 pub struct Mpv {
     child: Child,
-    commands: Sender<Value>,
+    commands: Sender<Order>,
     /// Set while the connection lives; [`Self::alive`] reads it.
     alive: Arc<AtomicBool>,
     /// Set when this side ends mpv, so its going isn't reported as a failure.
@@ -101,7 +110,7 @@ impl Mpv {
         #[cfg(target_os = "linux")]
         end_with_parent(&mut command);
         let child = command.spawn().map_err(|_| Failure::NotInstalled)?;
-        let (commands, receive) = mpsc::channel::<Value>();
+        let (commands, receive) = mpsc::channel::<Order>();
         let path = socket.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let quitting = Arc::new(AtomicBool::new(false));
@@ -135,9 +144,9 @@ impl Mpv {
         })
     }
 
-    /// Sends an IPC command, e.g. `["loadfile", url, "replace"]`.
+    /// Sends an IPC command, e.g. `["set_property", "volume", 80]`.
     pub fn command(&self, args: Value) {
-        let _ = self.commands.send(args);
+        let _ = self.commands.send(Order::Command(args));
     }
 
     /// False once mpv has gone, so the next load starts it again.
@@ -145,9 +154,10 @@ impl Mpv {
         self.alive.load(Ordering::Relaxed)
     }
 
-    /// Loads `url` from the start, to play at once or to wait `paused`.
-    pub fn load(&self, url: &str, paused: bool) {
-        self.command(json!(["loadfile", url, "replace"]));
+    /// Loads `url` from the start, to play at once or to wait `paused`. [`Event::Started`] names
+    /// the load by its `number`.
+    pub fn load(&self, number: u64, url: &str, paused: bool) {
+        let _ = self.commands.send(Order::Load(number, json!(["loadfile", url, "replace"])));
         self.command(json!(["set_property", "pause", paused]));
     }
 }
@@ -207,7 +217,7 @@ fn connect(path: &Path) -> Option<Stream> {
 }
 
 /// Drives the connection until it ends; the error says why.
-fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)) -> Result<Infallible, String> {
+fn run(stream: Stream, commands: &mpsc::Receiver<Order>, events: &impl Fn(Event)) -> Result<Infallible, String> {
     let mut reader = BufReader::new(stream);
     for (id, name) in ["time-pos", "duration", "pause", "volume"].iter().enumerate() {
         send(reader.get_mut(), &json!({"command": ["observe_property", id + 1, name]}))?;
@@ -218,10 +228,10 @@ fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)
     let mut playback = Playback::default();
     loop {
         match commands.recv_timeout(POLL) {
-            Ok(args) => {
+            Ok(order) => {
                 // Send the rest of what queued up before reading.
-                for args in std::iter::once(args).chain(commands.try_iter()) {
-                    send_command(reader.get_mut(), args, &mut request, &mut playback)?;
+                for order in std::iter::once(order).chain(commands.try_iter()) {
+                    send_order(reader.get_mut(), order, &mut request, &mut playback)?;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -238,6 +248,8 @@ fn run(stream: Stream, commands: &mpsc::Receiver<Value>, events: &impl Fn(Event)
 /// quick run of skips those arrive after the next load and would land on it.
 #[derive(Debug, Default)]
 struct Playback {
+    /// The engine's number for the last load.
+    load: u64,
     /// The request id of the last `loadfile`, until its reply names its playlist entry.
     load_request: Option<u64>,
     /// That entry; `None` before the first load, or from an mpv too old to name it.
@@ -247,8 +259,9 @@ struct Playback {
 }
 
 impl Playback {
-    /// `loadfile` went out with this request id.
-    fn loading(&mut self, request: u64) {
+    /// The `loadfile` of this load went out with this request id.
+    fn loading(&mut self, load: u64, request: u64) {
+        self.load = load;
         self.load_request = Some(request);
         self.entry = None;
         self.started = false;
@@ -275,18 +288,14 @@ impl Playback {
 }
 
 /// Sends a command; a `loadfile` with a request id, whose reply names the file's entry.
-fn send_command(
-    stream: &mut impl Write,
-    args: Value,
-    request: &mut u64,
-    playback: &mut Playback,
-) -> Result<(), String> {
-    if args[0] == "loadfile" {
-        *request += 1;
-        playback.loading(*request);
-        send(stream, &json!({ "command": args, "request_id": *request }))
-    } else {
-        send(stream, &json!({ "command": args }))
+fn send_order(stream: &mut impl Write, order: Order, request: &mut u64, playback: &mut Playback) -> Result<(), String> {
+    match order {
+        Order::Command(args) => send(stream, &json!({ "command": args })),
+        Order::Load(number, args) => {
+            *request += 1;
+            playback.loading(number, *request);
+            send(stream, &json!({ "command": args, "request_id": *request }))
+        }
     }
 }
 
@@ -317,6 +326,9 @@ fn read_until<R: Read>(
         let reply = message["request_id"].as_u64();
         if reply.is_some() && reply == playback.load_request {
             playback.loaded(message["data"]["playlist_entry_id"].as_i64());
+            if playback.started {
+                events(Event::Started(playback.load));
+            }
             continue;
         }
         if reply == Some(request) {
@@ -335,7 +347,10 @@ fn read_until<R: Read>(
                     _ => {}
                 }
             }
-            Some("start-file") if playback.current(&message) => playback.started = true,
+            Some("start-file") if playback.current(&message) => {
+                playback.started = true;
+                events(Event::Started(playback.load));
+            }
             Some("end-file") => {
                 // The old track's position mustn't land on the next one.
                 position = None;
@@ -411,8 +426,9 @@ mod tests {
     /// Entry 1 playing, as after its load.
     fn playing_first() -> Playback {
         let mut playback = Playback::default();
-        playback.loading(1);
-        read(&[reply(1, 1), start(1), duration(200.0)], 2, &mut playback);
+        playback.loading(7, 1);
+        let events = read(&[reply(1, 1), start(1), duration(200.0)], 2, &mut playback);
+        assert_eq!(events, [Event::Started(7), Event::Duration(200.0)]);
         playback
     }
 
@@ -426,14 +442,14 @@ mod tests {
     #[test]
     fn drops_what_the_track_before_says_after_a_load() {
         let mut playback = playing_first();
-        playback.loading(3);
+        playback.loading(8, 3);
         // Before mpv took the load: the old track's position, length and failure.
         let events = read(
             &[time(80.0), duration(240.0), end(1, "error"), reply(3, 2), end(1, "stop"), start(2)],
             4,
             &mut playback,
         );
-        assert_eq!(events, []);
+        assert_eq!(events, [Event::Started(8)]);
         assert_eq!(
             read(&[duration(180.0), time(0.5)], 5, &mut playback),
             [Event::Duration(180.0), Event::Position(0.5)]
@@ -443,30 +459,33 @@ mod tests {
     #[test]
     fn an_old_tracks_end_after_the_reply_is_dropped() {
         let mut playback = playing_first();
-        playback.loading(3);
+        playback.loading(8, 3);
         assert_eq!(read(&[reply(3, 2), end(1, "error"), time(80.0)], 4, &mut playback), []);
-        assert_eq!(read(&[start(2), end(2, "error")], 5, &mut playback), [Event::Ended { error: true }]);
+        assert_eq!(
+            read(&[start(2), end(2, "error")], 5, &mut playback),
+            [Event::Started(8), Event::Ended { error: true }]
+        );
     }
 
     #[test]
     fn a_replaced_tracks_position_is_not_sent() {
         let mut playback = playing_first();
         // The new load's reply came in an earlier batch; this one ends the old track.
-        playback.loading(3);
+        playback.loading(8, 3);
         read(&[reply(3, 2)], 4, &mut playback);
-        assert_eq!(read(&[end(1, "stop"), start(2)], 5, &mut playback), []);
+        assert_eq!(read(&[time(80.0), end(1, "stop"), start(2)], 5, &mut playback), [Event::Started(8)]);
     }
 
     #[test]
     fn an_mpv_without_entry_ids_is_not_filtered() {
         let mut playback = Playback::default();
-        playback.loading(1);
+        playback.loading(7, 1);
         let events = read(
             &[json!({"request_id": 1, "error": "success"}), time(3.0), json!({"event": "end-file", "reason": "eof"})],
             2,
             &mut playback,
         );
-        assert_eq!(events, [Event::Ended { error: false }]);
+        assert_eq!(events, [Event::Started(7), Event::Ended { error: false }]);
         assert_eq!(read(&[time(4.0)], 3, &mut playback), [Event::Position(4.0)]);
     }
 
@@ -487,7 +506,7 @@ mod tests {
     #[test]
     fn pause_and_volume_always_pass() {
         let mut playback = playing_first();
-        playback.loading(3);
+        playback.loading(8, 3);
         let lines = [
             json!({"event": "property-change", "name": "pause", "data": true}),
             json!({"event": "property-change", "name": "volume", "data": 70.0}),

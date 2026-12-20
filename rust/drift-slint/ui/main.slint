@@ -1,8 +1,8 @@
 // Drift's window, compact: the search row, the error, crash and update
 // lines, the track playing with its cover and, beside it, the progress bar
 // and buttons, then tabs for Up next, moods and genres, the liked songs and,
-// while there are search results, their songs and playlists; the shortcuts
-// over everything.
+// while there are search results, their songs and playlists; the undo bar
+// over those, and the shortcuts over everything.
 // The Rust side copies the engine's snapshot into the properties below and
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
@@ -20,10 +20,14 @@ export struct SongRow {
 }
 
 export struct UpRow {
+    id: string,
     title: string,
     artist: string,
     from-playlist: bool,
     length: string,
+    liked: bool,
+    has-cover: bool,
+    cover: image,
 }
 
 export struct LikedRow {
@@ -107,6 +111,11 @@ export global Tr {
     public pure function arg(text: string, value: string) -> string {
         return self.translate-arg(text, value, self.revision);
     }
+}
+
+// Icons drawn in more than one place, on 16 units.
+global Icons {
+    out property <string> heart: "M 8 14 L 2.6 8.6 A 3.3 3.3 0 0 1 2.6 3.9 A 3.3 3.3 0 0 1 7.3 3.9 L 8 4.6 L 8.7 3.9 A 3.3 3.3 0 0 1 13.4 3.9 A 3.3 3.3 0 0 1 13.4 8.6 Z";
 }
 
 component Label inherits Text {
@@ -554,6 +563,58 @@ component CloseButton inherits Rectangle {
     }
 }
 
+// A 32 px button on a song's row, as high as the row, so a click just off it doesn't play the song.
+component RowButton inherits Rectangle {
+    // SVG path commands on 16 units.
+    in property <string> outline;
+    // Filled, in the heart's colour.
+    in property <bool> liked;
+    in property <string> song;
+    // The list has just moved, and a press now was meant for the song that was here before.
+    in property <bool> settling;
+    out property <bool> hovered: touch.has-hover;
+    // Names the song the press began on: the list may move before the release.
+    callback clicked(string);
+
+    // Empty for a press that does nothing.
+    property <string> pressed-song;
+
+    width: 32px;
+    accessible-role: button;
+
+    Rectangle {
+        width: 32px;
+        height: 32px;
+        border-radius: min(Theme.radius, self.height / 2);
+        background: touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
+
+        Path {
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.outline;
+            fill: root.liked ? Theme.like : transparent;
+            stroke: root.liked ? Theme.like : touch.has-hover ? Theme.text : Theme.text.with-alpha(0.7);
+            stroke-width: 1.5px;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.pressed-song = root.settling ? "" : root.song;
+            }
+        }
+        clicked => {
+            if root.pressed-song != "" {
+                root.clicked(root.pressed-song);
+            }
+        }
+    }
+}
+
 // The track's progress: a drag shows where it will go, the release seeks there.
 component SeekBar inherits Rectangle {
     in property <float> value;
@@ -810,6 +871,8 @@ export component MainWindow inherits Window {
     in property <string> background-error;
     in property <int> background-blur: 24;
     in property <int> background-dim: 60;
+    // What can be taken back, for the bar that offers it.
+    in property <string> undo-text;
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
@@ -831,6 +894,12 @@ export component MainWindow inherits Window {
     callback load-genres;
     callback play-genre(int);
     callback play-queued(int);
+    // A song in Up next, by its id and the row it is on.
+    callback play-next(string, int);
+    callback like-queued(string);
+    callback remove-queued(string, int);
+    // Takes back the last removal from Up next, or the last "never play again".
+    callback undo;
     callback toggle-pause;
     callback next;
     callback previous;
@@ -973,6 +1042,32 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Songs in Up next changed rows, so their buttons wait a moment: the second press of
+    // a double click, or one already on its way, would hit a song it wasn't meant for.
+    public function queue-moved() {
+        settling.running = true;
+        settling.restart();
+    }
+    settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; }
+    }
+
+    // Offers to take back what `undo-text` says, for eight seconds from now.
+    public function show-undo() {
+        undo-time.running = true;
+        undo-time.restart();
+    }
+    public function hide-undo() {
+        undo-time.running = false;
+    }
+    undo-time := Timer {
+        interval: 8s;
+        running: false;
+        triggered => { self.running = false; }
+    }
+
     // Puts the keyboard in the window rather than the search field, as at start.
     public function focus-content() {
         content.focus();
@@ -1034,14 +1129,15 @@ export component MainWindow inherits Window {
                 return reject;
             }
             let key = root.latin(event.text);
-            // Holding N, P, X or H would skip, dislike or like a track every few dozen milliseconds.
-            if event.repeat && (key == "n" || key == "p" || key == "x" || key == "h") { return accept; }
+            // Holding N, P, X, H or Z would skip, dislike, like or bring back a track every few dozen milliseconds.
+            if event.repeat && (key == "n" || key == "p" || key == "x" || key == "h" || key == "z") { return accept; }
             if key == "?" { root.help = !root.help; return accept; }
             if key == "q" { root.quit(); return accept; }
             if key == " " { root.toggle-pause(); return accept; }
             if key == "n" { root.next(); return accept; }
             if key == "p" { root.previous(); return accept; }
             if key == "x" { root.dislike(); return accept; }
+            if key == "z" && undo-time.running { root.undo(); return accept; }
             if key == "h" { root.toggle-like(); return accept; }
             if key == "f" { root.open(root.showing-liked ? Section.up-next : Section.liked); return accept; }
             if key == "m" { root.toggle-mute(); return accept; }
@@ -1271,9 +1367,8 @@ export component MainWindow inherits Window {
                         }
                         IconButton {
                             // A heart, filled once the track is liked.
-                            property <string> heart: "M 8 14 L 2.6 8.6 A 3.3 3.3 0 0 1 2.6 3.9 A 3.3 3.3 0 0 1 7.3 3.9 L 8 4.6 L 8.7 3.9 A 3.3 3.3 0 0 1 13.4 3.9 A 3.3 3.3 0 0 1 13.4 8.6 Z";
-                            icon: root.liked ? self.heart : "";
-                            outline: self.heart;
+                            icon: root.liked ? Icons.heart : "";
+                            outline: Icons.heart;
                             active: root.liked;
                             active-color: Theme.like;
                             enabled: root.has-track;
@@ -1551,33 +1646,154 @@ export component MainWindow inherits Window {
 
                 ListView {
                     visible: root.showing-up-next;
-                    for row[index] in root.upcoming: Rectangle {
-                        height: 36px;
-                        background: up-touch.has-hover ? Theme.hover-soft : transparent;
+                    for row[index] in root.upcoming: up-row := Rectangle {
+                        property <bool> hovered: up-touch.has-hover || first.hovered || heart.hovered || cross.hovered;
+
+                        height: 48px;
+                        border-radius: min(4px, Theme.radius);
+                        background: self.hovered ? Theme.hover-soft : transparent;
                         up-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.play-queued(index); }
                         }
                         HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
                             spacing: 12px;
-                            Label {
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 36px;
+                                    height: 36px;
+                                    background: Theme.card;
+                                    if row.has-cover: Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: row.cover;
+                                        image-fit: ImageFit.cover;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
                                 horizontal-stretch: 1;
-                                text: row.title + "  ·  " + row.artist;
-                                overflow: elide;
+                                alignment: center;
+                                Label {
+                                    text: row.title;
+                                    overflow: elide;
+                                }
+                                // The artist, or what the button under the mouse does: the list would cut a tip off.
+                                Label {
+                                    text: first.hovered ? Tr.tr("Play next")
+                                        : heart.hovered ? (row.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track"))
+                                        : cross.hovered ? Tr.tr("Remove from Up next")
+                                        : row.artist;
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
                             }
-                            if row.from-playlist: Label {
-                                text: root.source != "" ? root.source : Tr.tr("playlist");
-                                color: Theme.accent;
-                                font-size: 12px;
+                            // The buttons are always there, without a width until the mouse is over the row.
+                            HorizontalLayout {
+                                // A long title gives way, not the tag.
+                                horizontal-stretch: 0;
+                                if row.from-playlist && !up-row.hovered: Label {
+                                    max-width: 160px;
+                                    text: root.source != "" ? root.source : Tr.tr("playlist");
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                                first := RowButton {
+                                    visible: up-row.hovered;
+                                    width: self.visible ? 32px : 0px;
+                                    outline: "M 8 14 L 8 2.5 M 3.5 7 L 8 2.5 L 12.5 7";
+                                    song: row.id;
+                                    settling: settling.running;
+                                    accessible-label: Tr.tr("Play next");
+                                    clicked(id) => { root.play-next(id, index); }
+                                }
+                                heart := RowButton {
+                                    visible: up-row.hovered || row.liked;
+                                    width: self.visible ? 32px : 0px;
+                                    outline: Icons.heart;
+                                    liked: row.liked;
+                                    song: row.id;
+                                    settling: settling.running;
+                                    accessible-label: row.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track");
+                                    clicked(id) => { root.like-queued(id); }
+                                }
+                                cross := RowButton {
+                                    visible: up-row.hovered;
+                                    // A liked song keeps its place free, so the heart stays where it is.
+                                    width: self.visible || row.liked ? 32px : 0px;
+                                    outline: "M 3.5 3.5 L 12.5 12.5 M 12.5 3.5 L 3.5 12.5";
+                                    song: row.id;
+                                    settling: settling.running;
+                                    accessible-label: Tr.tr("Remove from Up next");
+                                    clicked(id) => { root.remove-queued(id, index); }
+                                }
                             }
                             Label {
+                                min-width: 40px;
                                 text: row.length;
+                                horizontal-alignment: right;
                                 color: Theme.text-faint;
                             }
                         }
                     }
                 }
             }
+        }
+
+        // What can be taken back, for a few seconds, over the lists so that they don't move.
+        if undo-time.running: Rectangle {
+            x: 24px;
+            y: parent.height - self.height - 12px;
+            width: parent.width - 48px;
+            height: 48px;
+            border-radius: min(Theme.radius, 8px);
+            // A theme's card may be see-through, and the rows mustn't show in the text.
+            background: Theme.background.with-alpha(1);
+
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border;
+            }
+
+            // Clicks on the bar stay on it.
+            TouchArea { }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Label {
+                    horizontal-stretch: 1;
+                    text: root.undo-text;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    // A long title gives way, not the button.
+                    horizontal-stretch: 0;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+                    Button {
+                        flat: true;
+                        highlighted: true;
+                        text: Tr.tr("Undo");
+                        clicked => { root.undo(); }
+                    }
+                    KeyLabel { text: "Z"; }
+                }
+            }
+
+            // The bar comes up under the mouse when the cross on a low row is pressed: the second
+            // press of a double click would undo the first.
+            TouchArea { enabled: settling.running; }
         }
 
         if root.help: Rectangle {
@@ -1620,6 +1836,10 @@ export component MainWindow inherits Window {
                         Row {
                             KeyLabel { text: "X"; }
                             Label { text: Tr.tr("Never play this track again"); }
+                        }
+                        Row {
+                            KeyLabel { text: "Z"; }
+                            Label { text: Tr.tr("Undo a removal or “never play again”"); }
                         }
                         Row {
                             KeyLabel { text: "H"; }

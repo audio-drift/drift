@@ -87,6 +87,21 @@ impl Likes {
         true
     }
 
+    /// Where this song is among the likes.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.tracks.iter().position(|track| track.id == id)
+    }
+
+    /// Puts a like taken back in its place again, or at the end if that is gone. Nothing if it is liked already.
+    pub fn restore(&mut self, index: usize, track: Track) {
+        if self.get(&track.id).is_some() {
+            return;
+        }
+        let tracks = Arc::make_mut(&mut self.tracks);
+        tracks.insert(index.min(tracks.len()), track);
+        self.save();
+    }
+
     /// Names a song that was liked while only its id was known. True if it had no name.
     pub fn name(&mut self, named: &Track) -> bool {
         if self.get(&named.id).is_none_or(|track| !track.title.is_empty()) {
@@ -159,6 +174,29 @@ mod tests {
         assert!(likes.name(&Track::new("b", "B", "Y")));
         assert!(!likes.name(&Track::new("b", "Other", "Z")));
         assert_eq!(**Likes::at(&path).tracks(), [Track::new("b", "B", "Y"), song]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_like_goes_back_to_its_place() {
+        let dir = dir("restore");
+        let path = dir.join("likes.json");
+        let mut likes = Likes::at(&path);
+        let [a, b, c] = ["a", "b", "c"].map(|id| Track::new(id, id, "X"));
+        likes.add(a.clone());
+        likes.add(b.clone());
+        likes.add(c.clone());
+        assert_eq!(likes.position("b"), Some(1));
+        likes.remove("b");
+        assert_eq!(likes.position("b"), None);
+        likes.restore(1, b.clone());
+        likes.restore(0, b.clone()); // it is liked again already
+        assert_eq!(**Likes::at(&path).tracks(), [c.clone(), b.clone(), a.clone()]);
+        // Others went meanwhile, so its place is past the end.
+        likes.remove("a");
+        likes.remove("b");
+        likes.restore(2, a.clone());
+        assert_eq!(**Likes::at(&path).tracks(), [c, a]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

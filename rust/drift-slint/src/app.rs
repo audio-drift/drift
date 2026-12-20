@@ -9,6 +9,7 @@
 //! through Slint's event loop.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use std::time::Duration;
 use drift_core::{Track, is_link, link_id};
 use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
-use drift_radio::engine::{GenreSection as EngineSection, changed};
+use drift_radio::engine::{GenreSection as EngineSection, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
 use drift_radio::report::{self, Report, redact};
 use drift_radio::settings::Shared;
@@ -26,7 +27,7 @@ use drift_radio::theme::{self, Look};
 use drift_radio::themes::{self, Backdrop, Palette, Rgba};
 use drift_radio::updater::{self, Offer, Updater};
 use drift_radio::{Command, CommandSender, Handle, Snapshot};
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{GenreButton, GenreSection, LikedRow, MainWindow, SongRow, Theme, ThemeCard, Tr, UpRow};
 
@@ -38,6 +39,8 @@ const BACKGROUND_IMAGE: &str = "background/image";
 /// Set once the user moves the slider; until then the theme's.
 const BACKGROUND_BLUR: &str = "background/blur";
 const BACKGROUND_DIM: &str = "background/dim";
+/// A longer title is cut to this many letters in the undo bar, so what happened to the song still fits.
+const TITLE_IN_UNDO: usize = 40;
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -163,6 +166,7 @@ impl App {
             }
         };
         self.wire(&window);
+        self.engine.send(Command::RowCovers(true));
         let view = self.engine.snapshot();
         window.set_field_text(view.playlist_url.as_str().into());
         window.set_windows(cfg!(windows));
@@ -196,6 +200,7 @@ impl App {
         slint::Timer::single_shot(Duration::ZERO, || {
             with_app(|app| {
                 drop(app.window.take());
+                app.engine.send(Command::RowCovers(false));
                 app.backdrop.take();
             });
             trim();
@@ -569,6 +574,7 @@ impl App {
         window.on_next(send(|| Command::Next));
         window.on_previous(send(|| Command::Previous));
         window.on_dislike(send(|| Command::Dislike));
+        window.on_undo(send(|| Command::Undo));
         window.on_toggle_like(send(|| Command::ToggleLike));
         window.on_play_likes(send(|| Command::PlayLikes));
         window.on_next_browser(send(|| Command::NextBrowser));
@@ -594,6 +600,14 @@ impl App {
         window.on_play_query(send_text(Command::PlayQuery));
         window.on_unlike(send_text(Command::Unlike));
         window.on_play_liked(send_text(Command::PlayLiked));
+        window.on_like_queued(send_text(Command::LikeQueued));
+
+        let send_row = |make: fn(String, usize) -> Command| {
+            let engine = self.sender();
+            move |id: SharedString, row: i32| engine.send(make(id.into(), index(row)))
+        };
+        window.on_play_next(send_row(Command::PlayNext));
+        window.on_remove_queued(send_row(Command::RemoveQueued));
 
         let engine = self.sender();
         window.on_set_normalize(move |on| engine.send(Command::SetNormalize(on)));
@@ -752,6 +766,63 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
 }
 
+/// Makes `model` hold `rows`, touching only those that differ, so the elements drawn for them stay.
+fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            Some(old) if old == row => {}
+            Some(_) => model.set_row_data(i, row),
+            None => model.push(row),
+        }
+    }
+}
+
+/// Up next's rows. Those `drawn` before lend their pictures, as a picture only equals itself.
+fn up_rows(view: &Snapshot, drawn: &VecModel<UpRow>) -> Vec<UpRow> {
+    let liked: HashSet<&str> = view.likes.iter().map(|t| t.id.as_str()).collect();
+    let covers: HashMap<SharedString, slint::Image> =
+        drawn.iter().filter(|row| row.has_cover).map(|row| (row.id, row.cover)).collect();
+    let row = |t: &Track| {
+        let cover = view.row_covers.get(&t.id).map(|cover| {
+            covers.get(t.id.as_str()).cloned().unwrap_or_else(|| image(&cover.rgba, cover.side, cover.side))
+        });
+        UpRow {
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            artist: t.artist.as_str().into(),
+            from_playlist: t.from_playlist,
+            length: length(t),
+            liked: liked.contains(t.id.as_str()),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
+        }
+    };
+    view.upcoming.iter().map(row).collect()
+}
+
+/// Whether a song in Up next gives its row to another; songs added at the end move none.
+fn moves(drawn: &VecModel<UpRow>, rows: &[UpRow]) -> bool {
+    rows.len() < drawn.row_count() || drawn.iter().zip(rows).any(|(old, new)| old.id != new.id)
+}
+
+/// What the undo bar says was done.
+fn undo_text(tr: &Tr, undo: &Undo) -> SharedString {
+    if undo.title.is_empty() {
+        let text = if undo.disliked { "This track won't play again" } else { "Removed from Up next" };
+        return tr.invoke_tr(text.into());
+    }
+    let mut title: String = undo.title.chars().take(TITLE_IN_UNDO).collect();
+    if title.len() < undo.title.len() {
+        title.truncate(title.trim_end().len());
+        title.push('…');
+    }
+    let text = if undo.disliked { "“%1” won't play again" } else { "“%1” removed from Up next" };
+    tr.invoke_arg(text.into(), title.into())
+}
+
 fn sections(genres: &[EngineSection]) -> ModelRc<GenreSection> {
     model(
         genres
@@ -841,14 +912,28 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
             }
         }
     }
-    if changed(changed::UPCOMING) {
-        let rows = view.upcoming.iter().map(|t| UpRow {
-            title: t.title.as_str().into(),
-            artist: t.artist.as_str().into(),
-            from_playlist: t.from_playlist,
-            length: length(t),
-        });
-        window.set_upcoming(model(rows.collect()));
+    if all {
+        window.set_upcoming(model(Vec::new()));
+    }
+    if changed(changed::UPCOMING | changed::LIKES | changed::ROW_COVERS)
+        && let Some(shown) = window.get_upcoming().as_any().downcast_ref::<VecModel<UpRow>>()
+    {
+        // The rows stay in place as covers and likes come, so the buttons under the mouse do too.
+        let rows = up_rows(view, shown);
+        let moves = moves(shown, &rows);
+        sync(shown, rows);
+        if moves {
+            window.invoke_queue_moved();
+        }
+    }
+    // A window just built doesn't offer what the user did before it.
+    if !all && view.changed(changed::UNDO) {
+        if let Some(undo) = &view.undo {
+            window.set_undo_text(undo_text(&window.global::<Tr>(), undo));
+            window.invoke_show_undo();
+        } else {
+            window.invoke_hide_undo();
+        }
     }
     if changed(changed::GENRES) {
         window.set_genres(sections(&view.genres));
@@ -888,4 +973,298 @@ pub fn observer(discord: Discord, others: Others) -> drift_radio::engine::Observ
         let view = Arc::clone(view);
         post(move |app| app.apply(&view));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use drift_radio::Cover;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent, update_timers_and_animations};
+    use slint::{LogicalPosition, PhysicalSize, PlatformError};
+
+    use super::*;
+
+    /// Windows that are never on a screen, and a clock the test moves.
+    struct OffScreen {
+        window: Rc<MinimalSoftwareWindow>,
+        clock: Rc<Cell<Duration>>,
+    }
+
+    impl Platform for OffScreen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.window.clone())
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            self.clock.get()
+        }
+    }
+
+    /// Songs by their ids, a letter each.
+    fn songs(ids: &str) -> Arc<Vec<Track>> {
+        Arc::new(ids.chars().map(|id| Track::new(id.to_string(), "Song", "Artist")).collect())
+    }
+
+    #[test]
+    fn one_model_follows_the_rows() {
+        let model = VecModel::from(vec![1, 2, 3]);
+        for rows in [vec![1, 4], vec![1, 4, 5], vec![]] {
+            sync(&model, rows.clone());
+            assert_eq!(model.iter().collect::<Vec<_>>(), rows);
+        }
+    }
+
+    #[test]
+    fn rows_that_did_not_change_are_left_alone() {
+        let kept = Rc::new(1);
+        let model = VecModel::from(vec![Rc::clone(&kept), Rc::new(2)]);
+        sync(&model, vec![Rc::new(1), Rc::new(3)]);
+        assert!(model.row_data(0).is_some_and(|row| Rc::ptr_eq(&row, &kept)));
+        assert_eq!(model.row_data(1), Some(Rc::new(3)));
+    }
+
+    #[test]
+    fn a_row_keeps_its_picture_as_others_come() {
+        let cover = |id: &str| (id.to_owned(), Arc::new(Cover { side: 1, rgba: vec![255; 4] }));
+        let mut view = Snapshot {
+            upcoming: songs("ab"),
+            likes: songs("b"),
+            row_covers: Arc::new([cover("a")].into()),
+            ..Snapshot::default()
+        };
+        let drawn = VecModel::from(up_rows(&view, &VecModel::default()));
+        view.row_covers = Arc::new([cover("a"), cover("b")].into());
+        let rows = up_rows(&view, &drawn);
+        assert!(drawn.row_data(0).is_some_and(|row| row.has_cover && row == rows[0]));
+        assert!(drawn.row_data(1).is_some_and(|row| !row.has_cover));
+        assert!(rows[1].has_cover);
+        assert_eq!((rows[0].liked, rows[1].liked), (false, true));
+    }
+
+    // The middles of the buttons on Up next's rows and of the undo bar's, in a Screen's window.
+    const FIRST: f32 = 436.0;
+    const HEART: f32 = 468.0;
+    const CROSS: f32 = 500.0;
+    const UNDO: (f32, f32) = (520.0, 524.0);
+
+    /// The middle of a row in Up next.
+    fn row(row: u8) -> f32 {
+        293.0 + 48.0 * f32::from(row) + 24.0
+    }
+
+    /// The window off screen, 600 px wide, and what its callbacks heard.
+    struct Screen {
+        window: MainWindow,
+        clock: Rc<Cell<Duration>>,
+        heard: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Screen {
+        /// One for each test: Slint keeps a platform per thread.
+        fn new() -> Self {
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            let platform = OffScreen { window: Rc::clone(&adapter), clock: Rc::clone(&clock) };
+            slint::platform::set_platform(Box::new(platform)).expect("the thread's only platform");
+            let window = MainWindow::new().expect("a window off screen");
+            adapter.set_size(PhysicalSize::new(600, 560));
+            window.show().expect("shown off screen");
+            window.invoke_focus_content();
+
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let hears = |what: &'static str| {
+                let heard = Rc::clone(&heard);
+                move |id: SharedString| heard.borrow_mut().push(format!("{what} {id}"))
+            };
+            let (first, heart, cross, play) = (hears("first"), hears("heart"), hears("cross"), hears("play"));
+            window.on_play_next(move |id, _| first(id));
+            window.on_like_queued(heart);
+            window.on_remove_queued(move |id, _| cross(id));
+            window.on_play_queued(move |row| play(row.to_string().into()));
+            let undo = Rc::clone(&heard);
+            window.on_undo(move || undo.borrow_mut().push("undo".to_owned()));
+            window.on_latin(|text| latin(&text));
+            let tr = window.global::<Tr>();
+            tr.on_translate(|text, _| text);
+            tr.on_translate_arg(|text, value, _| arg(&text, &[&value]).into());
+            Self { window, clock, heard }
+        }
+
+        fn click(&self, x: f32, y: f32) -> String {
+            let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+            let window = self.window.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            self.heard.take().join(", ")
+        }
+
+        fn key(&self, text: &str) -> String {
+            let text = SharedString::from(text);
+            self.window.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            self.window.window().dispatch_event(WindowEvent::KeyReleased { text });
+            self.heard.take().join(", ")
+        }
+
+        fn wait(&self, ms: u64) {
+            self.clock.set(self.clock.get() + Duration::from_millis(ms));
+            update_timers_and_animations();
+        }
+
+        fn hear(&self, view: &Snapshot) {
+            copy(&self.window, view, false);
+            update_timers_and_animations();
+        }
+    }
+
+    /// A song was taken out of Up next, or disliked.
+    fn undoable(title: &str, disliked: bool) -> Snapshot {
+        let undo = Some(Undo { title: title.to_owned(), disliked });
+        Snapshot { upcoming: songs("abcdefgh"), undo, changed: changed::UNDO, ..Snapshot::default() }
+    }
+
+    #[test]
+    fn a_press_just_after_the_list_moved_does_nothing() {
+        let screen = Screen::new();
+        let click = |x: f32, y: f32| screen.click(x, y);
+        let wait = |ms: u64| screen.wait(ms);
+        let queue = |ids: &str| {
+            screen.hear(&Snapshot { upcoming: songs(ids), changed: changed::UPCOMING, ..Snapshot::default() });
+        };
+        copy(&screen.window, &Snapshot { upcoming: songs("abcdefgh"), ..Snapshot::default() }, true);
+
+        // A double click on the cross takes out one song, two clicks at a normal pace two.
+        assert_eq!(click(CROSS, row(1)), "cross b");
+        queue("acdefgh");
+        assert_eq!(click(CROSS, row(1)), "");
+        wait(301);
+        assert_eq!(click(CROSS, row(1)), "cross c");
+        queue("adefgh");
+        wait(301);
+
+        // The track ended, and the list moved up just before the press. Moving again starts the wait afresh.
+        queue("defgh");
+        assert_eq!((click(FIRST, row(1)), click(HEART, row(1))), (String::new(), String::new()));
+        assert_eq!(click(200.0, row(1)), "play 1");
+        wait(200);
+        queue("efgh");
+        wait(200);
+        assert_eq!(click(CROSS, row(1)), "");
+        wait(101);
+        assert_eq!(click(FIRST, row(1)), "first f");
+
+        // Songs added at the end move nothing, and neither does a like.
+        queue("efghijklm");
+        assert_eq!(click(HEART, row(1)), "heart f");
+        screen.hear(&Snapshot {
+            upcoming: songs("efghijklm"),
+            likes: songs("f"),
+            changed: changed::LIKES,
+            ..Snapshot::default()
+        });
+        assert_eq!(click(HEART, row(1)), "heart f");
+
+        // With the last song gone from the end, the row above comes under the mouse, its song the same as before.
+        let position = LogicalPosition::new(CROSS, row(1));
+        screen.window.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -2000.0,
+        });
+        wait(1000);
+        assert_eq!(click(CROSS, row(4)), "cross m");
+        queue("efghijkl");
+        assert_eq!(click(CROSS, row(4)), "");
+        wait(301);
+        assert_eq!(click(CROSS, row(4)), "cross l");
+    }
+
+    #[test]
+    fn the_undo_bar_shows_for_eight_seconds() {
+        let screen = Screen::new();
+        let undone = Snapshot { undo: None, ..undoable("", false) };
+
+        // A window just built shows no old one.
+        copy(&screen.window, &undoable("Song", false), true);
+        assert_eq!((screen.key("z"), screen.click(UNDO.0, UNDO.1)), (String::new(), "play 4".to_owned()));
+
+        screen.hear(&undoable("Song", false));
+        screen.wait(7900);
+        assert_eq!((screen.key("z"), screen.click(UNDO.0, UNDO.1)), ("undo".to_owned(), "undo".to_owned()));
+        screen.wait(200);
+        assert_eq!((screen.key("z"), screen.click(UNDO.0, UNDO.1)), (String::new(), "play 4".to_owned()));
+
+        // A newer one has eight seconds of its own, even if it says the same.
+        screen.hear(&undoable("Song", false));
+        screen.wait(5000);
+        screen.hear(&undoable("Song", false));
+        screen.wait(7900);
+        assert_eq!(screen.key("z"), "undo");
+        screen.wait(200);
+        assert_eq!(screen.key("z"), "");
+
+        // Other changes leave it be, and it goes once undone or with another radio.
+        screen.hear(&undoable("Song", false));
+        screen.hear(&Snapshot { changed: changed::POSITION, ..undone.clone() });
+        assert_eq!(screen.key("z"), "undo");
+        screen.hear(&undone);
+        assert_eq!((screen.key("z"), screen.click(UNDO.0, UNDO.1)), (String::new(), "play 4".to_owned()));
+    }
+
+    #[test]
+    fn the_undo_bar_keeps_its_clicks_and_the_list_the_rest() {
+        let screen = Screen::new();
+        copy(&screen.window, &undoable("", false), true);
+        assert_eq!(screen.click(CROSS, row(4)), "cross e");
+
+        // It comes up under the mouse: the second press of a double click on the cross undoes nothing.
+        screen.hear(&Snapshot {
+            upcoming: songs("abcdfgh"),
+            changed: changed::UNDO | changed::UPCOMING,
+            ..undoable(&"A long title ".repeat(20), false)
+        });
+        assert_eq!(screen.click(CROSS, row(4)), "");
+        screen.wait(301);
+        assert_eq!(screen.click(CROSS, row(4)), "undo");
+        assert_eq!(screen.click(100.0, row(4)), "");
+        assert_eq!(screen.click(100.0, row(3)), "play 3");
+        assert_eq!(screen.click(CROSS, row(3)), "cross d");
+
+        // The panels lie over it.
+        screen.window.set_appearance(true);
+        assert_eq!(screen.click(UNDO.0, UNDO.1), "");
+    }
+
+    #[test]
+    fn z_undoes_on_any_layout_but_not_while_typing() {
+        let screen = Screen::new();
+        screen.hear(&undoable("Song", true));
+        assert_eq!((screen.key("Z"), screen.key("я")), ("undo".to_owned(), "undo".to_owned()));
+        screen.window.window().dispatch_event(WindowEvent::KeyPressed { text: "z".into() });
+        screen.window.window().dispatch_event(WindowEvent::KeyPressRepeated { text: "z".into() });
+        screen.window.window().dispatch_event(WindowEvent::KeyReleased { text: "z".into() });
+        assert_eq!(screen.heard.take(), ["undo"]);
+
+        screen.click(100.0, 42.0);
+        assert_eq!(screen.key("z"), "");
+        assert_eq!(screen.window.get_field_text(), "z");
+    }
+
+    #[test]
+    fn the_undo_bar_says_what_it_undoes() {
+        let screen = Screen::new();
+        let says = |title: &str, disliked: bool| {
+            screen.hear(&undoable(title, disliked));
+            screen.window.get_undo_text().to_string()
+        };
+        assert_eq!(says("Paper Boats", true), "“Paper Boats” won't play again");
+        assert_eq!(says("Paper Boats", false), "“Paper Boats” removed from Up next");
+        // Known only by its id.
+        assert_eq!(says("", true), "This track won't play again");
+        assert_eq!(says("", false), "Removed from Up next");
+        // Cut short, so that what happened still fits.
+        let fits = "Ж".repeat(TITLE_IN_UNDO);
+        assert_eq!(says(&fits, false), format!("“{fits}” removed from Up next"));
+        assert_eq!(says(&format!("{fits}Ж"), false), format!("“{fits}…” removed from Up next"));
+    }
 }
