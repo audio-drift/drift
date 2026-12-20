@@ -1,9 +1,9 @@
 // Drift's window, compact: the search row, the error, crash and update
 // lines, the track playing with its cover and, beside it, the progress bar
-// and buttons, then tabs for Up next, moods and genres, the liked songs and,
-// while there are search results, their songs and playlists; the undo bar
-// over those, and the shortcuts over everything. At the end, the mini player,
-// a small window that takes its place.
+// and buttons, then tabs for Home (the liked songs played most, and the moods
+// and genres), Up next, the liked songs and, while there are search results,
+// their songs and playlists; the undo bar over those, and the shortcuts over
+// everything. At the end, the mini player, a small window that takes its place.
 // The Rust side copies the engine's snapshot into the properties below and
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
@@ -11,7 +11,7 @@
 import { ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // What the tabs under the player show.
-export enum Section { up-next, genres, liked, results }
+export enum Section { home, up-next, liked, results }
 
 export struct SongRow {
     title: string,
@@ -27,6 +27,15 @@ export struct UpRow {
     from-playlist: bool,
     length: string,
     liked: bool,
+    has-cover: bool,
+    cover: image,
+}
+
+// A liked song on Home.
+export struct HomeSong {
+    id: string,
+    title: string,
+    artist: string,
     has-cover: bool,
     cover: image,
 }
@@ -679,6 +688,83 @@ component RowButton inherits Rectangle {
     }
 }
 
+// A song's small cover, or a plain square until there is one.
+component SmallCover inherits Rectangle {
+    in property <bool> has-cover;
+    in property <image> cover;
+
+    width: 36px;
+    height: 36px;
+    background: Theme.card;
+
+    if root.has-cover: Image {
+        width: 100%;
+        height: 100%;
+        source: root.cover;
+        image-fit: ImageFit.cover;
+    }
+}
+
+// A liked song on Home, to play endless radio like it.
+component HomeCard inherits Rectangle {
+    in property <HomeSong> song;
+    // The songs have just changed places, and a press now was meant for the one that was here before.
+    in property <bool> settling;
+    // Names the song. Not called if it has left this place since the press.
+    callback clicked(string);
+
+    // Empty for a press that does nothing.
+    property <string> pressed-song;
+
+    height: 48px;
+    border-radius: min(4px, Theme.radius);
+    background: touch.has-hover ? Theme.hover-soft : transparent;
+    accessible-role: button;
+    accessible-label: root.song.artist != "" ? root.song.title + ", " + root.song.artist : root.song.title;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.pressed-song = root.settling ? "" : root.song.id;
+            }
+        }
+        clicked => {
+            if root.pressed-song != "" && root.pressed-song == root.song.id {
+                root.clicked(root.pressed-song);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        // Clear of the scroll bar, for the last of a row.
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            SmallCover {
+                has-cover: root.song.has-cover;
+                cover: root.song.cover;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Label {
+                text: root.song.title;
+                overflow: elide;
+            }
+            Label {
+                text: root.song.artist;
+                font-size: 13px;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 // The track's progress: a drag shows where it will go, the release seeks there.
 component SeekBar inherits Rectangle {
     in property <float> value;
@@ -895,6 +981,8 @@ export component MainWindow inherits Window {
     in property <bool> liked;
     in property <bool> likes-radio;
     in property <[LikedRow]> likes;
+    // Those played most, on Home.
+    in property <[HomeSong]> most-played;
     in property <string> status;
     in property <string> error;
     in property <bool> playing;
@@ -940,8 +1028,8 @@ export component MainWindow inherits Window {
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
-    // The tab under the player: Up next, moods and genres, the liked songs, or the search's results.
-    in-out property <Section> section;
+    // The tab under the player: Home, Up next, the liked songs, or the search's results.
+    in-out property <Section> section: Section.home;
     in-out property <bool> help;
     // The Appearance panel: themes and the background.
     in-out property <bool> appearance;
@@ -955,7 +1043,8 @@ export component MainWindow inherits Window {
     callback play-similar(int);
     callback play-playlist(int);
     callback play-query(string);
-    callback load-genres;
+    // Home has opened, and may lack something.
+    callback open-home;
     callback play-genre(int);
     callback play-queued(int);
     // A song in Up next, by its id and the row it is on.
@@ -1003,10 +1092,14 @@ export component MainWindow inherits Window {
 
     out property <bool> searching: root.results.length > 0 || root.playlists.length > 0;
     property <bool> showing-results: root.searching && root.section == Section.results;
-    property <bool> showing-genres: root.section == Section.genres;
+    property <bool> showing-home: root.section == Section.home;
     property <bool> showing-liked: root.section == Section.liked;
-    property <bool> showing-up-next: !root.showing-results && !root.showing-genres && !root.showing-liked;
+    property <bool> showing-up-next: !root.showing-results && !root.showing-home && !root.showing-liked;
     property <bool> showing-playlists: root.tab == 1;
+    // The tab that shows, and the last one whose content was there for long enough to take presses. They differ as
+    // soon as another opens, so a press that comes before the timer has started is held too.
+    property <int> page: root.showing-home ? 0 : root.showing-up-next ? 1 : root.showing-liked ? 2 : root.showing-playlists ? 4 : 3;
+    property <int> settled-page;
     // What the radio's own songs come from, empty for a playlist.
     property <string> source: root.likes-radio ? Tr.tr("Liked") : root.genre;
     // Single-key shortcuts step aside while typing; the results' list keeps only the arrows and Enter.
@@ -1056,10 +1149,10 @@ export component MainWindow inherits Window {
         root.submit(field.text);
     }
 
-    // Up next, moods and genres or the liked songs; the search's results stay in their tabs.
+    // Home, Up next or the liked songs; the search's results stay in their tabs.
     function open(section: Section) {
-        if section == Section.genres {
-            root.load-genres();
+        if section == Section.home {
+            root.open-home();
         }
         root.section = section;
         content.focus();
@@ -1108,6 +1201,30 @@ export component MainWindow inherits Window {
         }
     }
 
+    // What is under the tabs has just changed, so it takes no presses for a moment: the second of a double
+    // click would hit what came under the mouse, and may start another radio.
+    function hold-content() {
+        root.settled-page = -1;
+        page-settling.running = true;
+        page-settling.restart();
+    }
+    changed page => { root.hold-content(); }
+    page-settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.settled-page = root.page;
+        }
+    }
+
+    // The moods and genres came, and on Home moved what was there.
+    public function genres-changed() {
+        if root.showing-home {
+            root.hold-content();
+        }
+    }
+
     // Songs in Up next changed rows, so their buttons wait a moment: the second press of
     // a double click, or one already on its way, would hit a song it wasn't meant for.
     public function queue-moved() {
@@ -1115,6 +1232,17 @@ export component MainWindow inherits Window {
         settling.restart();
     }
     settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; }
+    }
+
+    // The same for Home's songs, which change places as plays are counted.
+    public function home-moved() {
+        home-settling.running = true;
+        home-settling.restart();
+    }
+    home-settling := Timer {
         interval: 300ms;
         running: false;
         triggered => { self.running = false; }
@@ -1151,7 +1279,7 @@ export component MainWindow inherits Window {
         }
         root.help = key == "?";
         if key == "g" {
-            root.open(Section.genres);
+            root.open(Section.home);
         } else if key == "f" {
             root.open(Section.liked);
         } else if key == "l" {
@@ -1232,7 +1360,7 @@ export component MainWindow inherits Window {
             if key == "m" { root.toggle-mute(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "r" { root.set-repeat(!root.repeat); return accept; }
-            if key == "g" { root.open(root.showing-genres ? Section.up-next : Section.genres); return accept; }
+            if key == "g" { root.open(root.showing-home ? Section.up-next : Section.home); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
             if key == "s" { root.next-browser(); return accept; }
             if key == "b" { root.report-bug(); return accept; }
@@ -1489,18 +1617,18 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Up next, moods and genres, the liked songs, and while there are search results, their two tabs.
+            // Home, Up next, the liked songs, and while there are search results, their two tabs.
             VerticalLayout {
                 HorizontalLayout {
+                    Tab {
+                        text: Tr.tr("Home");
+                        current: root.showing-home;
+                        clicked => { root.open(Section.home); }
+                    }
                     Tab {
                         text: Tr.tr("Up next");
                         current: root.showing-up-next;
                         clicked => { root.open(Section.up-next); }
-                    }
-                    Tab {
-                        text: Tr.tr("Moods and genres");
-                        current: root.showing-genres;
-                        clicked => { root.open(Section.genres); }
                     }
                     Tab {
                         text: Tr.tr("Liked");
@@ -1540,7 +1668,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Search results, moods and genres, the liked songs, or Up next, one at a time in the space left.
+            // Search results, Home, the liked songs, or Up next, one at a time in the space left.
             Rectangle {
                 vertical-stretch: 1;
 
@@ -1627,46 +1755,121 @@ export component MainWindow inherits Window {
                 }
 
                 ScrollView {
-                    visible: root.showing-genres;
+                    visible: root.showing-home;
                     content-width: self.visible-width;
-                    content-height: genre-list.preferred-height;
+                    content-height: home-list.preferred-height;
 
-                    genre-list := VerticalLayout {
+                    home-list := VerticalLayout {
                         width: parent.width;
                         alignment: start;
                         spacing: 8px;
 
-                        if root.loading-genres: Label {
-                            text: Tr.tr("Loading moods and genres…");
-                            color: Theme.text-faint;
+                        if root.most-played.length == 0: Label {
+                            text: Tr.tr("Press H or the heart while a track plays to keep it here");
+                            wrap: word-wrap;
+                            font-size: 13px;
+                            color: Theme.text-muted;
                         }
 
-                        for section in root.genres: VerticalLayout {
-                            spacing: 4px;
-                            padding-bottom: 8px;
-                            Label {
-                                text: section.title;
-                                font-size: 13px;
-                                color: Theme.text-muted;
-                            }
-                            FlexboxLayout {
-                                spacing: 6px;
-                                for genre in section.genres: Button {
-                                    text: genre.title;
-                                    highlighted: genre.title == root.genre;
+                        // Close together, so that the first moods are in view in a window of the usual size.
+                        if root.most-played.length > 0: VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Label {
+                                    horizontal-stretch: 1;
+                                    text: Tr.tr("Your most played");
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                // The liked songs take turns, each followed by a few like it.
+                                Button {
+                                    height: 28px;
+                                    flat: true;
+                                    highlighted: true;
+                                    text: Tr.tr("Play all");
                                     clicked => {
-                                        root.play-genre(genre.index);
+                                        root.play-likes();
+                                        root.open(Section.up-next);
+                                    }
+                                }
+                                Button {
+                                    height: 28px;
+                                    flat: true;
+                                    highlighted: true;
+                                    text: Tr.tr("See all");
+                                    clicked => { root.open(Section.liked); }
+                                }
+                            }
+
+                            // Four to a row, each a quarter of the width, however many there are.
+                            Rectangle {
+                                height: ceil(root.most-played.length / 4) * 56px - 8px;
+                                for song[index] in root.most-played: HomeCard {
+                                    x: mod(index, 4) * (self.width + 8px);
+                                    y: floor(index / 4) * 56px;
+                                    width: (parent.width - 24px) / 4;
+                                    song: song;
+                                    settling: home-settling.running;
+                                    clicked(id) => {
+                                        root.play-liked(id);
                                         root.open(Section.up-next);
                                     }
                                 }
                             }
                         }
 
-                        Label {
-                            text: Tr.tr("Any other genre: search for it and open Playlists.");
-                            wrap: word-wrap;
-                            font-size: 13px;
-                            color: Theme.text-faint;
+                        VerticalLayout {
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Label {
+                                    text: Tr.tr("Moods and genres");
+                                    font-weight: 600;
+                                }
+                                // On this line, so that it moves nothing as it comes and goes.
+                                Label {
+                                    horizontal-stretch: 1;
+                                    text: root.loading-genres ? Tr.tr("Loading moods and genres…") : "";
+                                    horizontal-alignment: right;
+                                    color: Theme.text-faint;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                for section in root.genres: VerticalLayout {
+                                    spacing: 4px;
+                                    padding-bottom: 8px;
+                                    Label {
+                                        text: section.title;
+                                        font-size: 13px;
+                                        color: Theme.text-muted;
+                                    }
+                                    FlexboxLayout {
+                                        spacing: 6px;
+                                        for genre in section.genres: Button {
+                                            text: genre.title;
+                                            highlighted: genre.title == root.genre;
+                                            clicked => {
+                                                root.play-genre(genre.index);
+                                                root.open(Section.up-next);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    text: Tr.tr("Any other genre: search for it and open Playlists.");
+                                    wrap: word-wrap;
+                                    font-size: 13px;
+                                    color: Theme.text-faint;
+                                }
+                            }
                         }
                     }
                 }
@@ -1754,16 +1957,9 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             VerticalLayout {
                                 alignment: center;
-                                Rectangle {
-                                    width: 36px;
-                                    height: 36px;
-                                    background: Theme.card;
-                                    if row.has-cover: Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: row.cover;
-                                        image-fit: ImageFit.cover;
-                                    }
+                                SmallCover {
+                                    has-cover: row.has-cover;
+                                    cover: row.cover;
                                 }
                             }
                             VerticalLayout {
@@ -1834,6 +2030,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+
+                // Takes the presses while the content settles. The wheel goes on to what is under it.
+                TouchArea { enabled: root.settled-page != root.page; }
             }
         }
 
@@ -1969,7 +2168,7 @@ export component MainWindow inherits Window {
                         }
                         Row {
                             KeyLabel { text: "G"; }
-                            Label { text: Tr.tr("Moods and genres"); }
+                            Label { text: Tr.tr("Home: your most played, moods and genres"); }
                         }
                         Row {
                             KeyLabel { text: "Enter"; }
@@ -1977,7 +2176,7 @@ export component MainWindow inherits Window {
                         }
                         Row {
                             KeyLabel { text: "Esc"; }
-                            Label { text: Tr.tr("Close search results"); }
+                            Label { text: Tr.tr("Close search results, go to Up next"); }
                         }
                         Row {
                             KeyLabel { text: "D"; }

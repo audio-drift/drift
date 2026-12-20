@@ -1,6 +1,6 @@
 # Home, an editable queue and a mini player
 
-Status: approved on 2026-12-20. Steps 1 and 3, the queue and the mini player, are built. Home is still to come; the mini player went before it, as the user asked on 2026-12-20.
+Status: approved on 2026-12-20. All three steps are built: the queue, the mini player and Home. The mini player went before Home, as the user asked on 2026-12-20.
 
 ## Why
 

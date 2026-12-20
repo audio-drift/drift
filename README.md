@@ -11,10 +11,10 @@ Or type a song name instead of a link: Drift searches YouTube Music, and the
 song you pick starts an endless radio of similar songs that keeps moving from
 one related mix to the next. A link to a single song starts the same radio from it.
 
-Or press G (Moods and genres) and pick one of YouTube Music's moods or genres,
-such as Chill, Workout or Rock: songs from a few of its curated playlists take
-turns, each followed by a couple of tracks from its radio, so the stream stays
-in the mood. The list joins the catalog for where you are with the US one, and
+Or, on Home (G), pick one of YouTube Music's moods or genres, such as Chill,
+Workout or Rock: songs from a few of its curated playlists take turns, each
+followed by a couple of tracks from its radio, so the stream stays in the mood.
+The list joins the catalog for where you are with the US one, and
 adds genres YouTube Music doesn't list, such as phonk, shoegaze and city pop.
 A search finds playlists as well as songs: under Playlists (← → switch), pick
 one and its songs lead the radio, or play "Radio from all of them" for the
@@ -27,6 +27,12 @@ play "Radio from all of them", where they take turns as a playlist's songs do.
 They stay on your computer, in `likes.json` beside the settings
 (`~/.config/drift`, `%APPDATA%\drift` on Windows,
 `~/Library/Application Support/drift` on macOS).
+
+Drift opens on Home, with up to eight liked songs, those played most first: a
+click starts endless radio like one, and "Play all" is the radio from all of
+them. A liked song counts as played once half of it, or four minutes, has been
+heard, and repeating it (R) adds nothing more. The counts stay on your computer
+with the likes and are sent nowhere.
 
 Up next can be shaped without stopping the music: with the mouse over a song,
 the arrow plays it next, the heart likes it and the cross takes it out this
@@ -51,8 +57,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
 | Ctrl+L | Search or change playlist |
-| G | Moods and genres |
-| Esc | Close search results or moods and genres, leave the field |
+| G | Home: your most played, moods and genres |
+| Esc | Close search results, go to Up next, leave the field |
 | D | Show the track in Discord, on by default |
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | B | Report a bug |
@@ -126,9 +132,10 @@ hl.window_rule({
 ## In the background
 
 Close the window while music plays and Drift keeps playing with its window
-and interface unloaded; launch it again to bring the window back. Q quits.
-Closing the window with nothing playing quits too. The next launch starts
-playing the track Drift quit on, from the same second, and its radio after it.
+and interface unloaded; launch it again to bring the window back, on the tab it
+was closed on. Q quits. Closing the window with nothing playing quits too. The
+next launch starts playing the track Drift quit on, from the same second, and
+its radio after it.
 
 On Linux Drift is an MPRIS player, so the keyboard's media keys, `playerctl`,
 and Omarchy's media bar widget play, pause, and skip without switching to it.

@@ -40,7 +40,8 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, LikedRow, MainWindow, MiniWindow, Mute, Shortcuts, SongRow, Theme, ThemeCard, Tr, UpRow,
+    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, Section, Shortcuts, SongRow, Theme,
+    ThemeCard, Tr, UpRow,
 };
 
 /// The theme's id.
@@ -158,6 +159,8 @@ pub struct App {
     small: Cell<bool>,
     /// Where the mini player is, or was last; [`App::keep_place`] puts it in the settings.
     spot: Cell<Option<(i32, i32)>>,
+    /// The tab the full window showed as it was dropped, and which of the search's two, for the next one.
+    tab: Cell<(Section, i32)>,
     /// How the full window was as it was hidden, until that is put back.
     full_was: Cell<Option<FullWas>>,
     pub engine: Handle,
@@ -179,6 +182,9 @@ pub struct App {
     crash: RefCell<Option<String>>,
     /// A report is being put together, so a second press doesn't open a second tab.
     reporting: Arc<AtomicBool>,
+    /// How often Home opened: the demo's engine does nothing for it that a test could see.
+    #[cfg(test)]
+    homes: Cell<u32>,
 }
 
 impl App {
@@ -188,6 +194,7 @@ impl App {
             mini: RefCell::default(),
             small: Cell::new(false),
             spot: Cell::default(),
+            tab: Cell::new((Section::Home, 0)),
             full_was: Cell::default(),
             engine,
             i18n,
@@ -203,6 +210,8 @@ impl App {
             followers: RefCell::default(),
             crash: RefCell::default(),
             reporting: Arc::default(),
+            #[cfg(test)]
+            homes: Cell::default(),
         }
     }
 
@@ -252,7 +261,11 @@ impl App {
         if self.small.get() {
             self.show_mini();
         } else {
+            let was_there = self.window().is_some();
             self.show_full();
+            if !was_there {
+                self.ask_for_home();
+            }
         }
     }
 
@@ -277,6 +290,9 @@ impl App {
         set_offer(&window, &self.offer.borrow());
         self.paint(&window);
         copy(&window, &view, true);
+        let (section, tab) = tab_to_reopen(self.tab.get(), &view);
+        window.set_section(section);
+        window.set_tab(tab);
         let _ = window.show();
         window.invoke_focus_content();
         *self.window.borrow_mut() = Some(window);
@@ -453,6 +469,24 @@ impl App {
             self.engine.send(Command::RowCovers(true));
             self.refresh_backdrop(true);
         }
+        // G has just opened Home, which asks by itself.
+        if key != "g" {
+            self.ask_for_home();
+        }
+    }
+
+    /// The full window has come up: if that is on Home, Home opens.
+    fn ask_for_home(&self) {
+        if self.window().is_some_and(|window| window.get_section() == Section::Home) {
+            self.open_home();
+        }
+    }
+
+    /// Home shows: what it lacks is fetched.
+    fn open_home(&self) {
+        self.engine.send(Command::OpenHome);
+        #[cfg(test)]
+        self.homes.set(self.homes.get() + 1);
     }
 
     /// Closes the window that shows, as its button does.
@@ -488,6 +522,7 @@ impl App {
             with_app(|app| {
                 // A window that shows keeps itself, so each is hidden first.
                 if let Some(window) = app.window.take() {
+                    app.tab.set((window.get_section(), window.get_tab()));
                     let _ = window.hide();
                 }
                 if let Some(mini) = app.mini.take() {
@@ -903,7 +938,6 @@ impl App {
             move || engine.send(make())
         };
         window.on_clear_results(send(|| Command::ClearResults));
-        window.on_load_genres(send(|| Command::LoadGenres));
         window.on_play_likes(send(|| Command::PlayLikes));
         window.on_next_browser(send(|| Command::NextBrowser));
 
@@ -975,6 +1009,7 @@ impl App {
                 }
             }
         };
+        window.on_open_home(call(App::open_home));
         window.on_choose_image(call(App::choose_image));
         window.on_open_themes_folder(call(App::open_themes_folder));
         window.on_reload_themes(call(App::reload_themes));
@@ -999,6 +1034,20 @@ impl App {
 /// A model row's index; a negative one matches no row.
 fn index(value: i32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The tab a full window built anew opens on: the `last` one's, unless the search that was on it is gone or
+/// another has come that found nothing for it.
+fn tab_to_reopen(last: (Section, i32), view: &Snapshot) -> (Section, i32) {
+    if last.0 != Section::Results {
+        return last;
+    }
+    match (view.results.is_empty(), view.playlists.is_empty()) {
+        (true, true) => (Section::UpNext, 0),
+        (false, true) => (Section::Results, 0),
+        (true, false) => (Section::Results, 1),
+        (false, false) => last,
+    }
 }
 
 /// Notes why a window couldn't be made.
@@ -1212,15 +1261,19 @@ fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
-/// Up next's rows. Those `drawn` before lend their pictures, as a picture only equals itself.
+/// The song's small cover, if there is one: the picture `drawn` for it before, as a picture only equals itself,
+/// or a new one.
+fn small_cover(view: &Snapshot, id: &str, drawn: &HashMap<SharedString, slint::Image>) -> Option<slint::Image> {
+    let cover = view.row_covers.get(id)?;
+    Some(drawn.get(id).cloned().unwrap_or_else(|| image(&cover.rgba, cover.side, cover.side)))
+}
+
+/// Up next's rows. Those `drawn` before lend their pictures.
 fn up_rows(view: &Snapshot, drawn: &VecModel<UpRow>) -> Vec<UpRow> {
     let liked: HashSet<&str> = view.likes.iter().map(|t| t.id.as_str()).collect();
-    let covers: HashMap<SharedString, slint::Image> =
-        drawn.iter().filter(|row| row.has_cover).map(|row| (row.id, row.cover)).collect();
+    let covers = drawn.iter().filter(|row| row.has_cover).map(|row| (row.id, row.cover)).collect();
     let row = |t: &Track| {
-        let cover = view.row_covers.get(&t.id).map(|cover| {
-            covers.get(t.id.as_str()).cloned().unwrap_or_else(|| image(&cover.rgba, cover.side, cover.side))
-        });
+        let cover = small_cover(view, &t.id, &covers);
         UpRow {
             id: t.id.as_str().into(),
             title: t.title.as_str().into(),
@@ -1235,9 +1288,25 @@ fn up_rows(view: &Snapshot, drawn: &VecModel<UpRow>) -> Vec<UpRow> {
     view.upcoming.iter().map(row).collect()
 }
 
-/// Whether a song in Up next gives its row to another; songs added at the end move none.
-fn moves(drawn: &VecModel<UpRow>, rows: &[UpRow]) -> bool {
-    rows.len() < drawn.row_count() || drawn.iter().zip(rows).any(|(old, new)| old.id != new.id)
+/// Home's songs, in the same way.
+fn home_songs(view: &Snapshot, drawn: &VecModel<HomeSong>) -> Vec<HomeSong> {
+    let covers = drawn.iter().filter(|song| song.has_cover).map(|song| (song.id, song.cover)).collect();
+    let song = |t: &Track| {
+        let cover = small_cover(view, &t.id, &covers);
+        HomeSong {
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            artist: t.artist.as_str().into(),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
+        }
+    };
+    view.most_played.iter().map(song).collect()
+}
+
+/// Whether a song gives its row, or its place on Home, to another; songs added at the end move none.
+fn moves<T: Clone + 'static>(drawn: &VecModel<T>, rows: &[T], id: fn(&T) -> &SharedString) -> bool {
+    rows.len() < drawn.row_count() || drawn.iter().zip(rows).any(|(old, new)| id(&old) != id(new))
 }
 
 /// Whether a status says what Drift waits for, so that it goes by itself: only those end in dots, in any language.
@@ -1372,10 +1441,23 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     {
         // The rows stay in place as covers and likes come, so the buttons under the mouse do too.
         let rows = up_rows(view, shown);
-        let moves = moves(shown, &rows);
+        let moves = moves(shown, &rows, |row| &row.id);
         sync(shown, rows);
         if moves {
             window.invoke_queue_moved();
+        }
+    }
+    if all {
+        window.set_most_played(model(Vec::new()));
+    }
+    if changed(changed::MOST_PLAYED | changed::ROW_COVERS)
+        && let Some(shown) = window.get_most_played().as_any().downcast_ref::<VecModel<HomeSong>>()
+    {
+        let songs = home_songs(view, shown);
+        let moves = moves(shown, &songs, |song| &song.id);
+        sync(shown, songs);
+        if moves {
+            window.invoke_home_moved();
         }
     }
     // A window just built doesn't offer what the user did before it.
@@ -1385,6 +1467,9 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::GENRES) {
         window.set_genres(sections(&view.genres));
         window.set_loading_genres(view.loading_genres);
+        if !all {
+            window.invoke_genres_changed();
+        }
     }
     if changed(changed::RESULTS) {
         window.set_query(view.query.as_str().into());
@@ -1437,15 +1522,17 @@ pub fn observer(discord: Discord, others: Others) -> drift_radio::engine::Observ
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
+
     use drift_radio::Cover;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{
         EventLoopProxy, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, update_timers_and_animations,
     };
+    use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, LogicalRect, WindowInner};
     use slint::{EventLoopError, LogicalPosition, PhysicalSize, PlatformError};
 
     use super::*;
-    use crate::{Section, Shortcuts};
 
     type Event = Box<dyn FnOnce() + Send>;
 
@@ -1559,6 +1646,252 @@ mod tests {
         assert_eq!((rows[0].liked, rows[1].liked), (false, true));
     }
 
+    /// Liked songs on Home, a letter each.
+    fn home(ids: &str) -> Snapshot {
+        let song = |id: char| Track::new(id.to_string(), format!("Song {id}"), "Artist");
+        let most_played = Arc::new(ids.chars().map(song).collect());
+        Snapshot { most_played, changed: changed::MOST_PLAYED, ..Snapshot::default() }
+    }
+
+    #[test]
+    fn home_plays_the_song_pressed() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.on_play_liked(tells(&screen.heard, "liked"));
+        let back_home = || screen.show(Section::Home);
+        back_home();
+        copy(window, &home("abcdefgh"), true);
+        assert_eq!((screen.click_on("Song b, Artist").as_str(), window.get_section()), ("liked b", Section::UpNext));
+
+        // A play was counted just before the press. Moving again starts the wait afresh.
+        back_home();
+        screen.hear(&home("bacdefgh"));
+        assert_eq!((screen.click_on("Song a, Artist").as_str(), window.get_section()), ("", Section::Home));
+        screen.wait(200);
+        screen.hear(&home("bcadefgh"));
+        screen.wait(200);
+        assert_eq!(screen.click_on("Song c, Artist"), "");
+        screen.wait(101);
+        assert_eq!((screen.click_on("Song c, Artist").as_str(), window.get_section()), ("liked c", Section::UpNext));
+
+        // Covers move nothing, and neither does a song that comes at the end.
+        back_home();
+        screen.hear(&home("bca"));
+        screen.wait(301);
+        screen.hear(&Snapshot { changed: changed::ROW_COVERS, ..home("bca") });
+        screen.hear(&home("bcad"));
+        assert_eq!(screen.click_on("Song b, Artist"), "liked b");
+
+        // Counted while the button was down, whether it goes up at once or later.
+        for held in [0, 1000] {
+            back_home();
+            screen.hear(&home("abcd"));
+            screen.wait(301);
+            let (x, y) = screen.spot("Song a, Artist");
+            screen.press(x, y);
+            screen.hear(&home("bacd"));
+            screen.wait(held);
+            assert_eq!((screen.release(x, y).as_str(), window.get_section()), ("", Section::Home), "{held} ms");
+        }
+    }
+
+    /// The moods and genres, "Chill" alone, and whether more are on their way.
+    fn chill(loading_genres: bool) -> Snapshot {
+        let moods = EngineSection { title: "Moods & moments".to_owned(), genres: vec![("Chill".to_owned(), 0)] };
+        Snapshot { genres: Arc::new(vec![moods]), loading_genres, changed: changed::GENRES, ..Snapshot::default() }
+    }
+
+    #[test]
+    fn the_second_press_of_a_double_click_does_nothing_on_the_tab_that_opened() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.on_play_likes(says(&screen.heard, "likes"));
+        window.on_play_liked(tells(&screen.heard, "liked"));
+        window.on_play_genre(tells(&screen.heard, "genre"));
+        window.on_play_similar(tells(&screen.heard, "similar"));
+        window.on_play_playlist(tells(&screen.heard, "playlist"));
+        let view = Snapshot {
+            upcoming: songs(&"abcdefgh".repeat(4)),
+            likes: songs("abcdefgh"),
+            results: songs("abcdefgh"),
+            playlists: Arc::new(vec![drift_core::Playlist::default(); 8]),
+            genres: chill(false).genres,
+            ..home("abcdefgh")
+        };
+        copy(window, &view, true);
+
+        // "See all" lies over Liked's "Radio from all of them".
+        screen.show(Section::Home);
+        let (x, y) = screen.spot("See all");
+        assert_eq!((screen.click(x, y), screen.click(x, y)), (String::new(), String::new()));
+        assert_eq!(window.get_section(), Section::Liked);
+        screen.settle();
+        assert_eq!(screen.click(x, y), "likes");
+
+        // What starts playing from Home gives way to Up next's rows.
+        for (name, heard) in [("Song a, Artist", "liked a"), ("Play all", "likes"), ("Chill", "genre 0")] {
+            screen.show(Section::Home);
+            let (x, y) = screen.spot(name);
+            assert_eq!((screen.click(x, y).as_str(), screen.click(x, y).as_str()), (heard, ""), "{name}");
+            assert_eq!(window.get_section(), Section::UpNext);
+            // Nor does a press that began in that time, however long it is held.
+            screen.press(x, y);
+            screen.settle();
+            assert_eq!(screen.release(x, y), "", "{name}");
+            // A row or one of its buttons is there.
+            assert_ne!(screen.click(x, y), "", "{name}");
+        }
+
+        // Every change starts the wait afresh, by a key or the app too, and so does one of the results' tabs.
+        screen.key("f");
+        screen.wait(200);
+        screen.key("f");
+        screen.wait(200);
+        assert_eq!(screen.click(200.0, row(1)), "");
+        screen.wait(101);
+        assert_eq!(screen.click(200.0, row(1)), "play 1");
+        window.set_tab(0);
+        screen.show(Section::Results);
+        window.set_tab(1);
+        assert_eq!(screen.click(200.0, row(1)), "");
+        screen.settle();
+        assert!(screen.click(200.0, row(1)).starts_with("playlist "));
+
+        // The tabs, the player and the wheel aren't held up.
+        for (name, section) in [("Home", Section::Home), ("Liked", Section::Liked), ("Up next", Section::UpNext)] {
+            screen.click_on(name);
+            assert_eq!(window.get_section(), section);
+        }
+        assert_eq!(screen.click(MINI_PLAYER.0, MINI_PLAYER.1), "shrink");
+        let position = LogicalPosition::new(200.0, row(1));
+        let wheel = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -480.0 };
+        window.window().dispatch_event(wheel);
+        assert_eq!(screen.click(200.0, row(1)), "");
+        screen.wait(1000);
+        assert_eq!(screen.click(200.0, row(1)), "play 11");
+    }
+
+    #[test]
+    fn a_press_just_after_the_moods_came_does_nothing() {
+        let screen = Screen::new();
+        screen.window.on_play_genre(tells(&screen.heard, "genre"));
+        copy(&screen.window, &Snapshot { upcoming: songs("abcdefgh"), ..home("abc") }, true);
+        screen.show(Section::Home);
+        screen.hear(&chill(false));
+        assert_eq!(screen.click_on("Chill"), "");
+        screen.wait(301);
+        assert_eq!(screen.click_on("Chill"), "genre 0");
+
+        // Up next has nothing to do with them.
+        screen.settle();
+        screen.hear(&chill(true));
+        assert_eq!(screen.click(200.0, row(1)), "play 1");
+    }
+
+    #[test]
+    fn home_shows_what_there_is() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.on_play_likes(says(&screen.heard, "likes"));
+        for (language, [songs, play_all, see_all, moods, hint, loads]) in [
+            (
+                "en",
+                [
+                    "Your most played",
+                    "Play all",
+                    "See all",
+                    "Moods and genres",
+                    "Press H or the heart while a track plays to keep it here",
+                    "Loading moods and genres…",
+                ],
+            ),
+            (
+                "ru",
+                [
+                    "Чаще всего играют",
+                    "Включить все",
+                    "Показать все",
+                    "Настроения и жанры",
+                    "Нажмите H или сердечко, пока играет трек, и он останется здесь",
+                    "Загружаю настроения и жанры…",
+                ],
+            ),
+        ] {
+            translated(&window.global::<Tr>(), language);
+            for (width, height) in [(720, 560), (600, 440)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                for ids in ["", "abc", "abcdefgh"] {
+                    let case = format!("{} songs at {width}x{height}, {language}", ids.len());
+                    copy(window, &Snapshot { genres: chill(false).genres, ..home(ids) }, true);
+                    screen.show(Section::Home);
+                    let seen = screen.read();
+                    let says = |text: &str| seen.iter().any(|(name, _)| name == text);
+                    assert_eq!([says(songs), says(play_all), says(see_all)], [!ids.is_empty(); 3], "{case}");
+                    assert_eq!(says(hint), ids.is_empty(), "{case}");
+
+                    // In order, each a quarter of the width, none over another or over the window's edge.
+                    let names = ids.chars().map(|id| format!("Song {id}, Artist"));
+                    let places: Vec<_> =
+                        names.map(|name| screen.find(&name).unwrap_or_else(|| panic!("{name}: {case}"))).collect();
+                    for (i, place) in places.iter().enumerate() {
+                        let quarter = (width as f32 - 48.0 - 24.0) / 4.0;
+                        let left = 24.0 + (quarter + 8.0) * (i % 4) as f32;
+                        assert!((place.min_x() - left).abs() < 1.0, "{place:?}: {case}");
+                        assert!((place.width() - quarter).abs() < 1.0, "{place:?}: {case}");
+                        assert_eq!(place.min_y(), places[0].min_y() + 56.0 * (i / 4) as f32, "{case}");
+                    }
+                    // The first moods are in view without scrolling.
+                    if height == 560 {
+                        assert!(says(moods), "{case}");
+                        let mood = screen.find("Chill").expect("a mood");
+                        assert!(mood.max_y() <= 560.0 - 24.0, "{mood:?}: {case}");
+                        // More of them on their way move nothing, and it says so.
+                        assert!(!says(loads), "{case}");
+                        screen.hear(&chill(true));
+                        assert!(screen.find(loads).is_some(), "{case}");
+                        assert_eq!(screen.find("Chill"), Some(mood), "{case}");
+                        screen.settle();
+                    }
+
+                    if !ids.is_empty() {
+                        assert_eq!(screen.click_on(play_all), "likes", "{case}");
+                        assert_eq!(window.get_section(), Section::UpNext);
+                        screen.show(Section::Home);
+                        assert_eq!(screen.click_on(see_all), "");
+                        assert_eq!(window.get_section(), Section::Liked);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn home_songs_keep_their_pictures() {
+        let screen = Screen::new();
+        let cover = |id: &str| (id.to_owned(), Arc::new(Cover { side: 1, rgba: vec![255; 4] }));
+        let with = |ids: &str, covers: &[&str], changed: u32| Snapshot {
+            row_covers: Arc::new(covers.iter().map(|id| cover(id)).collect()),
+            changed,
+            ..home(ids)
+        };
+        let rows = || screen.window.get_most_played().iter().collect::<Vec<_>>();
+        copy(&screen.window, &with("abc", &["a", "b"], 0), true);
+        let before = rows();
+        assert_eq!(before.iter().map(|row| row.has_cover).collect::<Vec<_>>(), [true, true, false]);
+
+        screen.hear(&with("bac", &["a", "b"], changed::MOST_PLAYED));
+        let after = rows();
+        assert_eq!((&after[0], &after[1]), (&before[1], &before[0]));
+
+        screen.hear(&with("bac", &["a", "b", "c"], changed::ROW_COVERS));
+        let last = rows();
+        assert_eq!(last[..2], after[..2]);
+        assert_eq!((last[2].id.as_str(), last[2].has_cover), ("c", true));
+        // One that goes takes its picture along.
+        screen.hear(&with("bac", &["a"], changed::ROW_COVERS));
+        assert_eq!(rows().iter().map(|row| row.has_cover).collect::<Vec<_>>(), [false, true, false]);
+    }
+
     // The middles of the buttons on Up next's rows and of the undo bar's, in a Screen's window.
     const FIRST: f32 = 436.0;
     const HEART: f32 = 468.0;
@@ -1586,6 +1919,15 @@ mod tests {
         move |value| heard.borrow_mut().push(format!("{what} {value}"))
     }
 
+    /// Text in this language.
+    fn translated(tr: &Tr, language: &str) {
+        let i18n = I18n::new(language);
+        let texts = i18n.clone();
+        tr.on_translate(move |text, _| texts.tr(&text).into());
+        tr.on_translate_arg(move |text, value, _| arg(&i18n.tr(&text), &[&value]).into());
+        tr.set_revision(tr.get_revision() + 1);
+    }
+
     /// Text as it is in the source.
     fn untranslated(tr: &Tr) {
         tr.on_translate(|text, _| text);
@@ -1600,11 +1942,12 @@ mod tests {
     }
 
     impl Screen<MainWindow> {
-        /// The full window, 600 px wide.
+        /// The full window, 600 px wide, on Up next.
         fn new() -> Self {
             let clock = OffScreen::start();
             let window = MainWindow::new().expect("a window off screen");
             window.window().set_size(PhysicalSize::new(600, 560));
+            window.set_section(Section::UpNext);
             window.show().expect("shown off screen");
             window.invoke_focus_content();
 
@@ -1619,7 +1962,20 @@ mod tests {
             window.on_shrink(says(&heard, "shrink"));
             window.on_latin(|text| latin(&text));
             untranslated(&window.global::<Tr>());
-            Self { window, clock, heard }
+            let screen = Self { window, clock, heard };
+            screen.settle();
+            screen
+        }
+
+        /// Opens a tab as the app does, and waits until it takes presses.
+        fn show(&self, section: Section) {
+            self.window.set_section(section);
+            self.settle();
+        }
+
+        fn settle(&self) {
+            update_timers_and_animations();
+            self.wait(301);
         }
 
         fn hear(&self, view: &Snapshot) {
@@ -1668,11 +2024,53 @@ mod tests {
 
     impl<W: ComponentHandle> Screen<W> {
         fn click(&self, x: f32, y: f32) -> String {
-            let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+            self.press(x, y);
+            self.release(x, y)
+        }
+
+        /// What a screen reader would find in sight: each thing's name and where it is.
+        fn read(&self) -> Vec<(String, LogicalRect)> {
+            let mut found = Vec::new();
+            let root = ItemRc::new_root(WindowInner::from_pub(self.window.window()).component());
+            root.visit_descendants(|item| {
+                if item.is_accessible() && item.is_visible() {
+                    let name = item.accessible_string_property(AccessibleStringProperty::Label).unwrap_or_default();
+                    let place = item.geometry();
+                    let corner = item.map_to_window(place.origin);
+                    found.push((name.into(), LogicalRect::new(corner, place.size)));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            found
+        }
+
+        /// Where the button or text of this name is, if it is in sight.
+        fn find(&self, name: &str) -> Option<LogicalRect> {
+            self.read().into_iter().find(|(label, _)| label == name).map(|(_, place)| place)
+        }
+
+        /// The middle of it.
+        fn spot(&self, name: &str) -> (f32, f32) {
+            let middle = self.find(name).unwrap_or_else(|| panic!("no {name}")).center();
+            (middle.x, middle.y)
+        }
+
+        fn click_on(&self, name: &str) -> String {
+            let (x, y) = self.spot(name);
+            self.click(x, y)
+        }
+
+        fn press(&self, x: f32, y: f32) {
+            let position = LogicalPosition::new(x, y);
             let window = self.window.window();
             window.dispatch_event(WindowEvent::PointerMoved { position });
-            window.dispatch_event(WindowEvent::PointerPressed { position, button });
-            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        }
+
+        fn release(&self, x: f32, y: f32) -> String {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            self.window.window().dispatch_event(WindowEvent::PointerReleased { position, button });
             self.heard.take().join(", ")
         }
 
@@ -2098,7 +2496,7 @@ mod tests {
         for (key, asked_for) in [
             ("t", (true, false, Section::UpNext)),
             ("?", (false, true, Section::UpNext)),
-            ("g", (false, false, Section::Genres)),
+            ("g", (false, false, Section::Home)),
             ("f", (false, false, Section::Liked)),
         ] {
             window.invoke_open_from_mini(key.into());
@@ -2131,13 +2529,13 @@ mod tests {
         let screen = Screen::new();
         let window = &screen.window;
         let heard = Rc::clone(&screen.heard);
-        window.on_load_genres(says(&heard, "genres"));
+        window.on_open_home(says(&heard, "home"));
         let opened = || (window.get_appearance(), window.get_help(), window.get_section());
         for (key, asked_for) in [
             ("", (false, false, Section::UpNext)),
             ("t", (true, false, Section::UpNext)),
             ("?", (false, true, Section::UpNext)),
-            ("g", (false, false, Section::Genres)),
+            ("g", (false, false, Section::Home)),
             ("f", (false, false, Section::Liked)),
             ("", (false, false, Section::Liked)),
         ] {
@@ -2145,8 +2543,8 @@ mod tests {
                 window.invoke_open_from_mini(key.into());
                 assert_eq!(opened(), asked_for, "{key}");
             }
-            // The key went down in the mini player, and is still held.
-            screen.repeat(key);
+            // The key went down in the mini player, and is still held. Home is told each time it opens.
+            assert_eq!(screen.repeat(key), if key == "g" { "home, home" } else { "" });
             assert_eq!(opened(), asked_for, "{key} held");
         }
         // So with Esc, which here would go to Up next.
@@ -2270,6 +2668,144 @@ mod tests {
     fn without_monitors_the_mini_player_goes_where_it_was() {
         assert_eq!(place(Some((5000, 5000)), &[]), Some((5000, 5000)));
         assert_eq!(place(None, &[]), None);
+    }
+
+    #[test]
+    fn drift_opens_on_home() {
+        OffScreen::start();
+        let app = demo();
+        app.show();
+        let full = app.window().expect("the full window");
+        assert_eq!((full.get_section(), app.homes.get()), (Section::Home, 1));
+        assert_eq!(full.get_most_played().row_count(), app.engine.snapshot().most_played.len());
+
+        let key = |text: SharedString| {
+            full.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            full.window().dispatch_event(WindowEvent::KeyReleased { text });
+            (full.get_section(), app.homes.get())
+        };
+        assert_eq!(key("g".into()), (Section::UpNext, 1));
+        assert_eq!(key("g".into()), (Section::Home, 2));
+        assert_eq!(key(Key::Escape.into()), (Section::UpNext, 2));
+        // Showing the window that is there asks for nothing.
+        key("g".into());
+        app.show();
+        assert_eq!((full.get_section(), app.homes.get()), (Section::Home, 3));
+        drop(uninstall());
+    }
+
+    #[test]
+    fn home_is_opened_again_by_coming_back_from_the_mini_player() {
+        let clock = OffScreen::start();
+        let app = demo();
+        app.show();
+        let back = |key: &str| {
+            app.shrink();
+            app.expand(key);
+            (app.window().expect("the full window").get_section(), app.homes.get())
+        };
+        assert_eq!(app.homes.get(), 1);
+        assert_eq!(back(""), (Section::Home, 2));
+        // Once too where G opens it, and under a panel.
+        assert_eq!(back("g"), (Section::Home, 3));
+        assert_eq!(back("t"), (Section::Home, 4));
+        assert_eq!(back("f"), (Section::Liked, 4));
+        assert_eq!(back(""), (Section::Liked, 4));
+        assert_eq!(back("g"), (Section::Home, 5));
+
+        // On macOS a closed window is only minimized.
+        if !cfg!(target_os = "macos") {
+            // Built anew, on Home or on its way to it.
+            for (section, key) in [(Section::Home, ""), (Section::Home, "g"), (Section::Liked, "g")] {
+                app.window().expect("the full window").set_section(section);
+                let homes = app.homes.get();
+                app.shrink();
+                app.close();
+                clock.set(clock.get() + Duration::from_millis(1));
+                update_timers_and_animations();
+                app.show();
+                assert_eq!((windows(&app), app.homes.get()), ((None, Some(true), true), homes));
+                app.expand(key);
+                let full = app.window().expect("a new full window");
+                assert_eq!((full.get_section(), app.homes.get()), (Section::Home, homes + 1), "{section:?}, {key:?}");
+            }
+        }
+        drop(uninstall());
+    }
+
+    #[test]
+    fn the_shortcuts_say_where_esc_goes() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.set_help(true);
+        for (language, esc) in
+            [("en", "Close search results, go to Up next"), ("ru", "Закрыть результаты поиска, перейти в «Далее»")]
+        {
+            translated(&window.global::<Tr>(), language);
+            screen.settle();
+            // In the narrowest window there is, high enough for every shortcut.
+            window.window().set_size(PhysicalSize::new(600, 1000));
+            let text = screen.find(esc).expect("what Esc does");
+            assert!(text.min_x() > 16.0 && text.max_x() < 600.0 - 16.0 - 24.0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_reopened_window_shows_the_tab_it_was_closed_on() {
+        // On macOS a closed window is only minimized.
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let clock = OffScreen::start();
+        let app = demo();
+        let close = || {
+            app.close();
+            clock.set(clock.get() + Duration::from_millis(1));
+            update_timers_and_animations();
+            assert_eq!(windows(&app).0, None);
+        };
+        let reopen = || {
+            app.show();
+            let full = app.window().expect("the full window");
+            (full.get_section(), full.get_tab(), app.homes.get())
+        };
+        let closed_on = |section: Section, tab: i32| {
+            let full = app.window().expect("the full window");
+            full.set_section(section);
+            full.set_tab(tab);
+            close();
+        };
+        assert_eq!(reopen(), (Section::Home, 0, 1));
+        closed_on(Section::Liked, 0);
+        assert_eq!(reopen(), (Section::Liked, 0, 1));
+        closed_on(Section::Home, 0);
+        assert_eq!(reopen(), (Section::Home, 0, 2));
+        closed_on(Section::Results, 1);
+        assert_eq!(reopen(), (Section::Results, 1, 2));
+
+        // Closed as the mini player, it comes back to its tab once that is expanded.
+        app.shrink();
+        close();
+        app.show();
+        app.expand("");
+        assert_eq!(reopen(), (Section::Results, 1, 2));
+
+        // Another radio took the results away.
+        close();
+        app.engine.send(Command::ClearResults);
+        engine_has(&app, |view| view.results.is_empty() && view.playlists.is_empty());
+        assert_eq!(reopen().0, Section::UpNext);
+        drop(uninstall());
+
+        // A newer search may have found only songs, or only playlists.
+        let found = |songs: usize, playlists: usize| Snapshot {
+            results: Arc::new(vec![Track::default(); songs]),
+            playlists: Arc::new(vec![drift_core::Playlist::default(); playlists]),
+            ..Snapshot::default()
+        };
+        for (tab, view, shown) in [(0, found(0, 1), 1), (1, found(1, 0), 0), (0, found(1, 1), 0), (1, found(1, 1), 1)] {
+            assert_eq!(tab_to_reopen((Section::Results, tab), &view), (Section::Results, shown));
+        }
     }
 
     #[test]
@@ -2404,7 +2940,7 @@ mod tests {
             engine_has(&app, |view| !view.row_covers.is_empty());
             let full = app.window().expect("a new full window");
             space(full.window());
-            assert_eq!(full.get_section(), Section::UpNext);
+            assert_eq!(full.get_section(), Section::Liked);
             assert!(full.get_undoing() && full.get_undo_text().ends_with("removed from Up next"));
 
             // The window that shows is closed, as --hide-after does.

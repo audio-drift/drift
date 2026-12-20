@@ -150,6 +150,13 @@ impl Backend<FakeIo> {
         self.handle(Message::Mpv(mpv::Event::Position(seconds)));
     }
 
+    /// The file that has started plays from one second to another.
+    fn hears(&mut self, from: i64, to: i64) {
+        for second in from..=to {
+            self.handle(Message::Mpv(mpv::Event::Position(second as f64)));
+        }
+    }
+
     /// The last links run finds all it still looks for, and ends.
     fn finds_the_rest(&mut self) {
         let run = self.resolving.as_ref().expect("a run");
@@ -700,7 +707,7 @@ fn likes_come_and_go_with_the_track() {
     backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
     backend.take_changes();
     backend.command(Command::ToggleLike);
-    assert_eq!(backend.take_changes(), changed::LIKES);
+    assert_eq!(backend.take_changes(), changed::LIKES | changed::MOST_PLAYED);
     assert!(backend.view().liked);
     assert_eq!(backend.view().likes[0].duration, 200.0);
     backend.command(Command::Next);
@@ -727,6 +734,7 @@ fn a_track_liked_by_its_link_alone_gets_its_name() {
     assert!(backend.view().likes[0].title.is_empty());
     backend.add_radio(&track("a", "", ""), &[track("a", "A", "X"), track("b", "B", "X")]);
     assert_eq!(*backend.view().likes, [track("a", "A", "X")]);
+    assert_eq!(*backend.view().most_played, [track("a", "A", "X")]);
 }
 
 fn likes(songs: &[&str]) -> Likes {
@@ -735,6 +743,219 @@ fn likes(songs: &[&str]) -> Likes {
         likes.add(track(id, &format!("Song {id}"), "X"));
     }
     likes
+}
+
+/// "a" as the first of a radio, from its stream, with "b" after it and these songs liked. The track comes with a
+/// length of `own` seconds, and mpv gives it `length`.
+fn plays_with_likes(songs: &[&str], own: f64, length: Option<f64>) -> Backend<FakeIo> {
+    let a = Track { duration: own, ..track("a", "Song a", "X") };
+    let mut backend = seeded(&settings(), &[a, track("b", "Song b", "X")]);
+    backend.set_likes(likes(songs));
+    backend.command(Command::TogglePause);
+    backend.found("a", false);
+    backend.starts();
+    if let Some(length) = length {
+        backend.handle(Message::Mpv(mpv::Event::Duration(length)));
+    }
+    backend
+}
+
+/// "a", liked and 200 seconds long.
+fn plays_a_liked_song() -> Backend<FakeIo> {
+    plays_with_likes(&["a"], 200.0, None)
+}
+
+#[test]
+fn a_play_counts_at_half_the_song() {
+    // By mpv's length, or by the track's own until mpv gives one.
+    for (own, length) in [(0.0, Some(200.0)), (30.0, Some(200.0)), (200.0, None)] {
+        let mut backend = plays_with_likes(&["a"], own, length);
+        backend.hears(0, 99);
+        assert_eq!(backend.likes.plays("a"), 0);
+        backend.hears(100, 100);
+        assert_eq!(backend.likes.plays("a"), 1);
+        backend.hears(101, 200);
+        assert_eq!(backend.likes.plays("a"), 1);
+    }
+}
+
+#[test]
+fn a_play_counts_after_four_minutes_of_a_long_song() {
+    for length in [Some(3600.0), None] {
+        let mut backend = plays_with_likes(&["a"], 0.0, length);
+        backend.hears(0, 239);
+        assert_eq!(backend.likes.plays("a"), 0);
+        backend.hears(240, 240);
+        assert_eq!(backend.likes.plays("a"), 1);
+    }
+}
+
+#[test]
+fn what_was_skipped_over_is_not_heard() {
+    // However short the way, the time jumped over isn't heard, and the time before it still is.
+    for (seek, to) in [(Command::SeekTo(150), 150), (Command::SeekTo(52), 52), (Command::Seek(2), 52)] {
+        let mut backend = plays_a_liked_song();
+        backend.hears(0, 50);
+        backend.command(seek);
+        backend.hears(to, to + 49);
+        assert_eq!(backend.likes.plays("a"), 0);
+        backend.hears(to + 50, to + 50);
+        assert_eq!(backend.likes.plays("a"), 1);
+    }
+    // Nor is a jump Drift didn't ask for, while a step of two seconds is.
+    let mut backend = plays_a_liked_song();
+    backend.hears(0, 48);
+    backend.hears(50, 50);
+    backend.hears(53, 102);
+    assert_eq!(backend.likes.plays("a"), 0);
+    backend.hears(103, 103);
+    assert_eq!(backend.likes.plays("a"), 1);
+    // What was heard before a relaunch adds nothing either.
+    for (position, to, plays) in [(150, 199, 0), (2, 101, 0), (2, 102, 1)] {
+        let settings = settings();
+        settings.lock().set("last/track", vec!["a".to_owned(), "Song a".to_owned(), "X".to_owned()]);
+        settings.lock().set("last/position", position);
+        let mut backend = fresh(&settings);
+        backend.set_likes(likes(&["a"]));
+        backend.command(Command::Resume);
+        backend.found("a", false);
+        backend.starts();
+        backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
+        backend.hears(0, 0);
+        assert_eq!(backend.io().commands.last(), Some(&json!(["seek", position, "absolute"])));
+        backend.hears(position, to);
+        assert_eq!(backend.likes.plays("a"), plays);
+    }
+}
+
+#[test]
+fn a_song_on_repeat_counts_once() {
+    let mut backend = plays_a_liked_song();
+    backend.command(Command::SetRepeat(true));
+    backend.hears(0, 200);
+    backend.hears(0, 200);
+    assert_eq!(backend.likes.plays("a"), 1);
+    backend.command(Command::Next);
+    backend.command(Command::Previous);
+    backend.starts();
+    backend.hears(0, 99);
+    assert_eq!(backend.likes.plays("a"), 1);
+    backend.hears(100, 100);
+    assert_eq!(backend.likes.plays("a"), 2);
+}
+
+#[test]
+fn a_link_gone_bad_does_not_start_the_play_anew() {
+    let mut backend = plays_a_liked_song();
+    backend.hears(0, 60);
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!(backend.io().loads.last().unwrap(), &tools::watch_url("a"));
+    backend.starts();
+    backend.hears(0, 0);
+    backend.hears(60, 99);
+    assert_eq!(backend.likes.plays("a"), 0);
+    backend.hears(100, 100);
+    assert_eq!(backend.likes.plays("a"), 1);
+}
+
+#[test]
+fn only_liked_songs_are_counted() {
+    let mut backend = plays_with_likes(&["x"], 0.0, Some(200.0));
+    backend.hears(0, 200);
+    assert_eq!(["a", "x"].map(|id| backend.likes.plays(id)), [0, 0]);
+
+    // Liked late, the play it is liked in is one of its plays.
+    let mut backend = plays_with_likes(&[], 0.0, Some(200.0));
+    backend.hears(0, 150);
+    backend.command(Command::ToggleLike);
+    assert_eq!(backend.likes.plays("a"), 0);
+    backend.hears(151, 151);
+    assert_eq!(backend.likes.plays("a"), 1);
+    backend.command(Command::ToggleLike);
+    backend.hears(152, 160);
+    backend.command(Command::ToggleLike);
+    backend.hears(161, 200);
+    assert_eq!(backend.likes.plays("a"), 1);
+}
+
+#[test]
+fn undoing_a_dislike_brings_the_count_back() {
+    let mut backend = plays_with_likes(&["x", "a", "y"], 200.0, None);
+    for (id, plays) in [("x", 5), ("a", 2), ("y", 1)] {
+        (0..plays).for_each(|_| assert!(backend.likes.played(id)));
+    }
+    backend.hears(0, 120);
+    assert_eq!(backend.likes.plays("a"), 3);
+    backend.command(Command::Dislike);
+    assert_eq!(ids(&backend.view().most_played), ["x", "y"]);
+    backend.command(Command::Undo);
+    assert_eq!(ids(&backend.view().most_played), ["x", "a", "y"]);
+    backend.starts();
+    backend.hears(0, 0);
+    backend.hears(120, 200);
+    backend.hears(0, 200);
+    assert_eq!(backend.likes.plays("a"), 3);
+
+    // A play not counted yet goes on from the time heard before.
+    let mut backend = plays_a_liked_song();
+    backend.hears(0, 60);
+    backend.command(Command::Dislike);
+    backend.command(Command::Undo);
+    backend.starts();
+    backend.hears(0, 0);
+    backend.hears(60, 99);
+    assert_eq!(backend.likes.plays("a"), 0);
+    backend.hears(100, 100);
+    assert_eq!(backend.likes.plays("a"), 1);
+}
+
+#[test]
+fn a_play_that_outlasts_its_dislike_counts_once() {
+    // With nothing to go on to the song plays on, is liked again and counted, and ends before the undo.
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayId("a".into()));
+    backend.command(Command::ToggleLike);
+    backend.found("a", false);
+    backend.starts();
+    backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
+    backend.hears(0, 50);
+    backend.command(Command::Dislike);
+    backend.command(Command::ToggleLike);
+    backend.hears(51, 200);
+    assert_eq!(backend.likes.plays("a"), 1);
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    backend.command(Command::Undo);
+    backend.starts();
+    backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
+    backend.hears(0, 0);
+    backend.hears(50, 200);
+    assert_eq!(backend.likes.plays("a"), 1);
+}
+
+#[test]
+fn home_gets_the_most_played_songs() {
+    let mut backend = plays_with_likes(&["a", "1", "2", "3", "4", "5", "6", "7", "8", "9"], 200.0, None);
+    // With no counts they are the newest likes.
+    assert_eq!(ids(&backend.view().most_played), ["9", "8", "7", "6", "5", "4", "3", "2"]);
+    backend.hears(0, 99);
+    backend.take_changes();
+    backend.hears(100, 100);
+    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), changed::MOST_PLAYED);
+    let first = backend.view();
+    assert_eq!(ids(&first.most_played), ["a", "9", "8", "7", "6", "5", "4", "3"]);
+    // Another play leaves it first, so there is nothing to draw anew.
+    backend.command(Command::Next);
+    backend.command(Command::Previous);
+    backend.starts();
+    backend.hears(0, 99);
+    backend.take_changes();
+    backend.hears(100, 100);
+    assert_eq!(backend.likes.plays("a"), 2);
+    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), 0);
+    assert!(Arc::ptr_eq(&first.most_played, &backend.view().most_played));
+    // A like that goes makes room for the next one.
+    backend.command(Command::Unlike("9".into()));
+    assert_eq!(ids(&backend.view().most_played), ["a", "8", "7", "6", "5", "4", "3", "2"]);
 }
 
 #[test]
@@ -1301,17 +1522,94 @@ fn more_genres_follow_the_catalog() {
     backend.fail_last();
     assert!(backend.error().contains("Phonk Hits"));
     assert_eq!(backend.io().posts.len(), 3);
+}
 
-    backend.command(Command::LoadGenres);
-    assert!(backend.view().loading_genres);
-    // Neither region's catalog loads: said once, and Drift's own stay.
-    backend.fail_last();
-    assert_eq!(backend.io().posts[4].1.region, "US");
-    backend.fail_last();
-    assert!(!backend.view().loading_genres);
-    assert_eq!(backend.io().posts.len(), 5);
-    assert!(backend.error().contains("moods and genres"));
-    assert_eq!(backend.view().genres.len(), 1);
+#[test]
+fn moods_that_fail_say_nothing() {
+    let mut backend = fresh(&settings());
+    for posts in [2, 4] {
+        backend.command(Command::OpenHome);
+        backend.command(Command::OpenHome); // they are on their way already
+        assert!(backend.view().loading_genres);
+        // Neither region's catalog loads: only the log says so, and Drift's own stay.
+        backend.fail_last();
+        assert_eq!(backend.io().posts.last().unwrap().1.region, "US");
+        backend.command(Command::OpenHome);
+        backend.fail_last();
+        let view = backend.view();
+        assert!(!view.loading_genres && view.error.is_empty() && view.status.is_empty());
+        assert_eq!((view.genres.len(), view.genres[0].title.as_str()), (1, "More genres"));
+        assert_eq!(backend.io().posts.len(), posts); // the next time Home opens asks again
+    }
+    // A catalog with nothing in it is no news either.
+    backend.command(Command::OpenHome);
+    for _ in 0..2 {
+        let token = backend.io().posts.last().unwrap().0;
+        backend.handle(Message::Reply(token, Ok(b"{}".to_vec())));
+    }
+    assert!(!backend.view().loading_genres && backend.error().is_empty());
+    let log = crate::log::captured();
+    assert!(log.iter().any(|line| line.starts_with("[moods]") && line.contains("Connection refused")));
+    assert!(log.iter().any(|line| line.starts_with("[moods]") && line.contains("returned none")));
+}
+
+#[test]
+fn half_a_catalog_is_asked_for_again() {
+    let mut backend = fresh(&settings());
+    // What a region answers: this one mood, none for "", or nothing for a network that isn't there.
+    let answer = |backend: &mut Backend<FakeIo>, mood: Option<&str>| {
+        let token = backend.io().posts.last().unwrap().0;
+        let reply = mood.map(|title| {
+            let item = json!({"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": title}]},
+                "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "p"}}}});
+            let header = json!({"gridHeaderRenderer": {"title": {"runs": [{"text": "Moods"}]}}});
+            let items = if title.is_empty() { vec![] } else { vec![item] };
+            json!({"contents": [{"gridRenderer": {"header": header, "items": items}}]}).to_string().into_bytes()
+        });
+        backend.handle(Message::Reply(token, reply.ok_or_else(|| "Connection refused".to_owned())));
+    };
+    let moods = |backend: &mut Backend<FakeIo>| {
+        let sections = backend.view().genres;
+        let moods = sections.iter().filter(|section| section.title == "Moods");
+        moods.flat_map(|section| &section.genres).map(|(title, _)| title.clone()).collect::<Vec<_>>()
+    };
+    backend.command(Command::OpenHome);
+    answer(&mut backend, Some("Chill"));
+    answer(&mut backend, None);
+    assert_eq!(moods(&mut backend), ["Chill"]);
+
+    // What is there stays while it loads again, and if that brings nothing, not even an error, or a half again.
+    let mut posts = 2;
+    for (local, other) in [(None, None), (Some(""), Some("")), (None, Some("Focus"))] {
+        backend.command(Command::OpenHome);
+        backend.command(Command::OpenHome);
+        posts += 1;
+        assert!(backend.view().loading_genres);
+        assert_eq!((backend.io().posts.len(), moods(&mut backend)), (posts, vec!["Chill".to_owned()]));
+        answer(&mut backend, local);
+        assert_eq!(moods(&mut backend), ["Chill"]);
+        answer(&mut backend, other);
+        posts += 1;
+        assert_eq!(moods(&mut backend), ["Chill"]);
+        assert!(!backend.view().loading_genres && backend.error().is_empty());
+    }
+
+    // Whole, it isn't asked for any more.
+    backend.command(Command::OpenHome);
+    answer(&mut backend, Some("Chill"));
+    answer(&mut backend, Some("Focus"));
+    assert_eq!(moods(&mut backend), ["Chill", "Focus"]);
+    backend.command(Command::OpenHome);
+    assert_eq!(backend.io().posts.len(), posts + 2);
+
+    // It is loaded anew in another language, where the first region to fail counts as well.
+    backend.command(Command::SetLanguage("ru".into()));
+    assert!(moods(&mut backend).is_empty());
+    answer(&mut backend, None);
+    answer(&mut backend, Some("Focus"));
+    assert_eq!((backend.io().posts.len(), moods(&mut backend)), (posts + 4, vec!["Focus".to_owned()]));
+    backend.command(Command::OpenHome);
+    assert_eq!(backend.io().posts.len(), posts + 5);
 }
 
 #[test]
@@ -1480,6 +1778,37 @@ fn a_queue_cover_that_fails_is_not_asked_for_again_while_the_window_is_open() {
 }
 
 #[test]
+fn home_covers_come_and_go_with_the_window() {
+    let cover = || Some(Arc::new(Cover { side: 180, rgba: vec![0; 180 * 180 * 4] }));
+    let asked = |backend: &mut Backend<FakeIo>, id: &str| backend.io().covers.iter().filter(|c| *c == id).count();
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.set_likes(likes(&["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "m2"])); // h0 is one too many
+    assert_eq!(asked(&mut backend, "h7"), 0);
+    backend.command(Command::RowCovers(true));
+    assert_eq!(["h0", "h1", "h7", "m2"].map(|id| asked(&mut backend, id)), [0, 1, 1, 1]);
+    backend.handle(Message::Cover("h7".into(), cover()));
+    assert_eq!(backend.view().row_covers["h7"].side, 96);
+    assert!(!backend.covers.contains_key("h7")); // only a track about to play is kept whole
+
+    // One that failed waits until Home opens again.
+    backend.handle(Message::Cover("h6".into(), None));
+    backend.command(Command::RemoveQueued("m4".into(), 3));
+    assert_eq!(asked(&mut backend, "h6"), 1);
+    backend.command(Command::OpenHome);
+    assert_eq!(["h5", "h6", "h7"].map(|id| asked(&mut backend, id)), [1, 2, 1]);
+
+    // A song that leaves Home takes its cover with it, and the one that comes gets its own.
+    backend.command(Command::Unlike("h7".into()));
+    assert!(!backend.view().row_covers.contains_key("h7"));
+    assert_eq!(asked(&mut backend, "h0"), 1);
+    backend.handle(Message::Cover("h6".into(), cover()));
+    assert!(backend.view().row_covers.contains_key("h6"));
+    backend.command(Command::RowCovers(false));
+    assert!(backend.view().row_covers.is_empty());
+}
+
+#[test]
 fn queue_covers_go_with_their_radio() {
     let cover = || Some(Arc::new(Cover { side: 2, rgba: vec![0; 16] }));
     let mut backend = seeded(&settings(), &mix(5));
@@ -1528,10 +1857,21 @@ fn the_demos_cover_is_every_queued_songs() {
         backend.demo(given.then(|| Arc::new(Cover { side: 180, rgba: vec![0; 180 * 180 * 4] })));
         backend.command(Command::RowCovers(true));
         let view = backend.view();
-        assert_eq!(view.row_covers.len(), if given { view.upcoming.len() } else { 0 });
+        let songs: HashSet<&str> = ids(&view.upcoming).into_iter().chain(ids(&view.most_played)).collect();
+        assert_eq!(view.row_covers.len(), if given { songs.len() } else { 0 });
         assert!(view.row_covers.values().all(|cover| cover.side == 96));
         assert!(backend.io().covers.is_empty());
     }
+}
+
+#[test]
+fn the_demo_has_songs_for_home() {
+    let mut backend = fresh(&settings());
+    backend.demo(None);
+    let view = backend.view();
+    assert!(view.likes.len() > HOME_SONGS);
+    assert_eq!(view.most_played.len(), HOME_SONGS);
+    assert_ne!(view.most_played[..], view.likes[..HOME_SONGS]);
 }
 
 #[test]
