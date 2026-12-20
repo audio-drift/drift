@@ -2739,7 +2739,7 @@ mod tests {
         let window = &screen.window;
         window.set_help(true);
         for (language, esc) in
-            [("en", "Close search results, go to Up next"), ("ru", "Закрыть результаты поиска, перейти в «Далее»")]
+            [("en", "Close search results, go to Up next"), ("ru", "Закрыть поиск, перейти в «Далее»")]
         {
             translated(&window.global::<Tr>(), language);
             screen.settle();
