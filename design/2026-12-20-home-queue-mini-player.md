@@ -1,6 +1,6 @@
 # Home, an editable queue and a mini player
 
-Status: approved on 2026-12-20. Step 1, the queue, is built. The mini player comes next, before Home, as the user asked on 2026-12-20.
+Status: approved on 2026-12-20. Steps 1 and 3, the queue and the mini player, are built. Home is still to come; the mini player went before it, as the user asked on 2026-12-20.
 
 ## Why
 
@@ -113,7 +113,7 @@ Moods and genres
 - **Shape:** 360×100, not resizable, no title bar, dragged by any part that isn't a control, above other windows. It uses the theme's colours, without the background picture.
 - **Place:** it remembers its position between runs. If that spot is off every screen, it opens at the bottom right of the main one.
 - **Keys:** the playback keys work (Space, N, P, H, X, Z, M, R, L, arrows). Those that open something (T, ?, G, F, Ctrl+L) go back to the full window first. Q quits.
-- **Messages** take the artist's line: undo, then an error, then the status. A click on an error goes to the full window. Update and crash notices wait for the full window.
+- **Messages** take the artist's line: undo, then an error, then the status, which gives way to the artist after 8 seconds unless Drift is still waiting or loading. Undo names no song there, as there is no room for a title. A click on an error goes to the full window. Update and crash notices wait for the full window.
 - **Closing and launching:** closing it works as closing the full window does, and reopening brings back the mini player. Drift always launches in the full window.
 
 **Limit on Omarchy:** Wayland lets no app keep itself above others or place itself. The mini player opens there, fills whatever tile it is given, and has its own window title ("Drift mini") so a Hyprland rule can float and pin it. The README gets that rule. It has to be tried on Omarchy; this was written on Windows.

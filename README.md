@@ -57,6 +57,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | B | Report a bug |
 | T | Appearance: themes and the background |
+| I | Mini player and back |
 | ? | Show shortcuts |
 | Q | Quit |
 
@@ -97,6 +98,30 @@ from the dark theme, or the light one with `color-scheme: light`:
 
 On Linux a theme changes in the window as soon as its file is saved; on Windows
 and macOS when Appearance opens, or with Reload.
+
+## Mini player
+
+Press I (or the button beside Appearance) and a small window takes the place of
+Drift's: the track with its cover, the heart, pause, next and the progress bar.
+I, Esc or its last button brings the full window back as it was. The playback
+keys work in both. Drag the mini player by anything that isn't a button or the
+bar. It stays above other windows and remembers its place, and Drift always
+launches in the full window.
+
+On Omarchy, Wayland lets no app keep itself above others or choose its place, so
+Hyprland has to do both. This rule is for versions with the Lua config, and
+hasn't been tried yet:
+
+```lua
+hl.window_rule({
+    name = "drift-mini",
+    match = { title = "^Drift mini$" },
+    float = true,
+    pin = true,
+    size = { 360, 100 },
+    move = { "monitor_w - 384", "monitor_h - 124" },
+})
+```
 
 ## In the background
 

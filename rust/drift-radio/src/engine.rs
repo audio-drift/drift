@@ -157,7 +157,7 @@ pub enum Command {
     RemoveQueued(String, usize),
     /// Takes back the last removal from Up next, or the last dislike ([`Snapshot::undo`]).
     Undo,
-    /// Whether the window is there to show the queued songs' covers ([`Snapshot::row_covers`]).
+    /// Whether the full window shows, and so the queued songs' covers ([`Snapshot::row_covers`]).
     RowCovers(bool),
     /// Jump by this many seconds.
     Seek(i64),
@@ -292,7 +292,7 @@ pub struct Snapshot {
     pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
-    /// Small covers of the songs in Up next, by video id, while the window is open.
+    /// Small covers of the songs in Up next, by video id, while the full window shows.
     pub row_covers: Arc<HashMap<String, Arc<Cover>>>,
     /// "Opus 256 kbps": the current track's stream, empty if mpv found it itself.
     pub quality: String,
@@ -590,7 +590,7 @@ pub struct Backend<I: Io> {
     covers: HashMap<String, Arc<Cover>>,
     /// Covers being fetched.
     cover_requests: HashSet<String>,
-    /// The window is there to show covers in Up next.
+    /// The full window shows, and so covers in Up next.
     rows_shown: bool,
     /// Small covers of the queued songs, while it is.
     row_covers: HashMap<String, Arc<Cover>>,
