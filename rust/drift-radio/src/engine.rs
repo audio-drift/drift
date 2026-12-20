@@ -66,6 +66,12 @@ const YTDLP_RECHECK: Duration = Duration::from_secs(60 * 60);
 const MAX_FAILURES: u32 = 3;
 /// Tracks P can walk back through.
 const HISTORY: usize = 20;
+/// Liked songs Home shows.
+pub const HOME_SONGS: usize = 8;
+/// Seconds of a song that make a play, or half of it if that is less.
+const PLAY_HEARD: f64 = 240.0;
+/// mpv's positions come several times a second. A step of more seconds than this is no listening but a jump.
+const HEARD_STEP: f64 = 2.0;
 /// Upcoming tracks whose covers are fetched ahead.
 const PREFETCH: usize = 3;
 /// Upcoming tracks one yt-dlp finds the stream links of.
@@ -115,8 +121,8 @@ pub enum Command {
     ClearResults,
     /// Endless radio of songs like this search result.
     PlaySimilar(usize),
-    /// Fetches the moods and genres, once.
-    LoadGenres,
+    /// Home shows, so what it lacks is fetched: the moods and genres, and covers that failed before.
+    OpenHome,
     /// Any genre at all, as a search for its playlists.
     PlayQuery(String),
     /// Radio from one playlist the search found.
@@ -149,6 +155,16 @@ pub enum Command {
     PlayLiked(String),
     /// Plays this track from Up next and rebuilds Up next from its radio.
     PlayQueued(usize),
+    /// Moves this song in Up next to the top, by its id and the row it was drawn on.
+    PlayNext(String, usize),
+    /// Likes this song in Up next, or takes its like back, by its id.
+    LikeQueued(String),
+    /// Takes this song out of Up next, by its id and the row it was drawn on.
+    RemoveQueued(String, usize),
+    /// Takes back the last removal from Up next, or the last dislike ([`Snapshot::undo`]).
+    Undo,
+    /// Whether the full window shows, and so the small covers ([`Snapshot::row_covers`]).
+    RowCovers(bool),
     /// Jump by this many seconds.
     Seek(i64),
     /// Jump to this second.
@@ -217,6 +233,21 @@ pub mod changed {
     pub const REPEAT: u32 = 1 << 16;
     /// The liked songs.
     pub const LIKES: u32 = 1 << 17;
+    /// What can be undone.
+    pub const UNDO: u32 = 1 << 18;
+    /// The small covers.
+    pub const ROW_COVERS: u32 = 1 << 19;
+    /// The liked songs played most.
+    pub const MOST_PLAYED: u32 = 1 << 20;
+}
+
+/// What [`Command::Undo`] would take back, for the window to say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Undo {
+    /// The song's title, empty while only its id is known.
+    pub title: String,
+    /// It was disliked; if not, it was taken out of Up next.
+    pub disliked: bool,
 }
 
 /// What the window shows: a copy, swapped whole on each change. The lists
@@ -257,9 +288,11 @@ pub struct Snapshot {
     pub genre: String,
     /// The liked songs, the newest like first.
     pub likes: Arc<Vec<Track>>,
-    /// The current track is one of them.
+    /// Up to [`HOME_SONGS`] of them, those played most first, of equals the newer like.
+    pub most_played: Arc<Vec<Track>>,
+    /// The current track is a liked one.
     pub liked: bool,
-    /// The radio plays from them.
+    /// The radio plays from the liked songs.
     pub likes_radio: bool,
     /// The playlist link last started.
     pub playlist_url: String,
@@ -269,10 +302,15 @@ pub struct Snapshot {
     pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
+    /// Small covers of the songs in Up next and of [`most_played`](Self::most_played), by video id,
+    /// while the full window shows.
+    pub row_covers: Arc<HashMap<String, Arc<Cover>>>,
     /// "Opus 256 kbps": the current track's stream, empty if mpv found it itself.
     pub quality: String,
     /// The browser whose YouTube sign-in yt-dlp uses ("Firefox"), empty for none.
     pub cookies: String,
+    /// The last removal or dislike, while it can be undone.
+    pub undo: Option<Undo>,
     /// What changed since the snapshot before: [`changed`] bits.
     pub changed: u32,
 }
@@ -359,8 +397,9 @@ pub trait Io {
     fn kill_resolve(&mut self);
     /// Sends mpv a command; it waits while mpv isn't running.
     fn mpv_command(&mut self, args: Value);
-    /// Loads `url` in mpv, starting it if needed, to play at once or to wait `paused`.
-    fn mpv_load(&mut self, url: &str, paused: bool);
+    /// Loads `url` in mpv, starting it if needed, to play at once or to wait `paused`. Its start
+    /// comes as [`mpv::Event::Started`] with this `number`.
+    fn mpv_load(&mut self, number: u64, url: &str, paused: bool);
     /// Sends [`Message::Refill`] after `delay`.
     fn refill_after(&mut self, delay: Duration);
     /// Fetches a cover; it comes as [`Message::Cover`].
@@ -423,6 +462,50 @@ struct Kept {
     waiting: bool,
 }
 
+/// How much of the current track was heard since it started.
+#[derive(Clone, Copy, Default)]
+struct Play {
+    /// Seconds played, without those skipped over.
+    heard: f64,
+    /// The second it was at last; none after a seek, as the next one doesn't follow on from it.
+    at: Option<f64>,
+    /// It is among the song's plays already.
+    counted: bool,
+}
+
+/// What [`Command::Undo`] takes back, with what it needs for that.
+enum Undoable {
+    /// A song taken out of Up next.
+    Removed {
+        track: Track,
+        /// The row it was on.
+        row: usize,
+        /// The songs that followed it, by id.
+        after: Vec<String>,
+        /// The song that leads a song's radio on in its place, by id, if it was to lead.
+        lead: Option<String>,
+    },
+    /// A disliked song.
+    Disliked {
+        track: Track,
+        /// The second it was at.
+        position: i64,
+        /// What was heard of it.
+        play: Play,
+        /// Its like, and its place among them.
+        like: Option<(usize, Track)>,
+    },
+}
+
+impl Undoable {
+    /// The song it brings back.
+    fn track(&self) -> &Track {
+        match self {
+            Self::Removed { track, .. } | Self::Disliked { track, .. } => track,
+        }
+    }
+}
+
 /// The radio itself, as `Backend`.
 pub struct Backend<I: Io> {
     io: I,
@@ -442,12 +525,16 @@ pub struct Backend<I: Io> {
     catalog_regions: Vec<String>,
     catalog_region: String,
     catalog: Vec<Genre>,
+    /// A region's moods couldn't be loaded, so `genres` may be only a part.
+    catalog_failed: bool,
     query: String,
     language: String,
     genre: Genre,
     genre_playlists: Vec<String>,
     genre_seeds: Vec<Track>,
     likes: Likes,
+    /// Those Home shows, as [`Likes::most_played`] last gave them.
+    most_played: Arc<Vec<Track>>,
     /// The liked songs lead the radio.
     likes_radio: bool,
     results: Vec<Track>,
@@ -487,11 +574,20 @@ pub struct Backend<I: Io> {
     chain: bool,
     radio: RadioQueue<SplitMix64>,
     current: Track,
+    play: Play,
     history: Vec<Track>,
+    /// The last removal or dislike, until another radio starts.
+    undo: Option<Undoable>,
     waiting: bool,
     /// As mpv says, or as asked while the track has yet to be loaded.
     paused: bool,
     loaded_stream: bool,
+    /// The number of the last load in mpv.
+    loads: u64,
+    /// That load's file has yet to start, so a position that comes is the one's before it.
+    starting: bool,
+    /// The current track has ended or failed, or mpv went away with it.
+    ended: bool,
     resuming: bool,
     normalize: bool,
     /// mpv's `loop-file` is on, the `repeat` setting.
@@ -523,6 +619,13 @@ pub struct Backend<I: Io> {
     covers: HashMap<String, Arc<Cover>>,
     /// Covers being fetched.
     cover_requests: HashSet<String>,
+    /// The full window shows, and so covers in Up next and on Home.
+    rows_shown: bool,
+    /// Small covers of the songs there, while it is.
+    row_covers: HashMap<String, Arc<Cover>>,
+    /// Songs there whose covers couldn't be fetched, not asked for again while it is, but for Home's
+    /// when that opens.
+    failed_covers: HashSet<String>,
     demo: bool,
 
     changed: u32,
@@ -562,12 +665,14 @@ impl<I: Io> Backend<I> {
             catalog_regions: Vec::new(),
             catalog_region: String::new(),
             catalog: Vec::new(),
+            catalog_failed: false,
             query: String::new(),
             language: String::new(),
             genre: Genre::default(),
             genre_playlists: Vec::new(),
             genre_seeds: Vec::new(),
             likes: Likes::in_memory(),
+            most_played: Arc::default(),
             likes_radio: false,
             results: Vec::new(),
             playlists: Vec::new(),
@@ -593,10 +698,15 @@ impl<I: Io> Backend<I> {
             chain: false,
             radio,
             current: Track::default(),
+            play: Play::default(),
             history: Vec::new(),
+            undo: None,
             waiting: false,
             paused: false,
             loaded_stream: false,
+            loads: 0,
+            starting: false,
+            ended: false,
             resuming: false,
             normalize,
             repeat,
@@ -616,6 +726,9 @@ impl<I: Io> Backend<I> {
             cover: None,
             covers: HashMap::new(),
             cover_requests: HashSet::new(),
+            rows_shown: false,
+            row_covers: HashMap::new(),
+            failed_covers: HashSet::new(),
             demo: false,
             changed: 0,
         };
@@ -635,7 +748,23 @@ impl<I: Io> Backend<I> {
     /// The liked songs, as their file left them; without this they are empty and never saved.
     pub fn set_likes(&mut self, likes: Likes) {
         self.likes = likes;
+        self.likes_changed();
+    }
+
+    /// The liked songs, their order or a name changed.
+    fn likes_changed(&mut self) {
         self.emit(changed::LIKES);
+        self.rank_likes();
+    }
+
+    /// Looks whether Home's songs or their order changed.
+    fn rank_likes(&mut self) {
+        let most_played = self.likes.most_played(HOME_SONGS);
+        if most_played != *self.most_played {
+            self.most_played = Arc::new(most_played);
+            self.emit(changed::MOST_PLAYED);
+            self.update_row_covers();
+        }
     }
 
     /// The effects, for tests.
@@ -672,16 +801,7 @@ impl<I: Io> Backend<I> {
                 if self.load_failures > 0 { self.reload() } else { self.refill() }
             }
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
-            Message::Cover(id, cover) => {
-                self.cover_requests.remove(&id);
-                if let Some(cover) = &cover {
-                    self.covers.insert(id.clone(), Arc::clone(cover));
-                }
-                if id == self.current.id {
-                    self.cover = cover.map(|c| (id, c));
-                    self.emit(changed::COVER);
-                }
-            }
+            Message::Cover(id, cover) => self.cover_fetched(id, cover),
             Message::Tick => {
                 self.position = (self.position + 1) % self.duration.max(1);
                 self.emit(changed::POSITION);
@@ -703,6 +823,11 @@ impl<I: Io> Backend<I> {
                 | Command::SetRepeat(_)
                 | Command::ToggleLike
                 | Command::Unlike(_)
+                | Command::PlayNext(..)
+                | Command::LikeQueued(_)
+                | Command::RemoveQueued(..)
+                | Command::Undo
+                | Command::RowCovers(_)
         );
         if self.demo && !local {
             return;
@@ -711,7 +836,7 @@ impl<I: Io> Backend<I> {
             Command::Submit(text) => self.submit(&text),
             Command::ClearResults => self.clear_results(),
             Command::PlaySimilar(index) => self.play_similar(index),
-            Command::LoadGenres => self.load_genres(),
+            Command::OpenHome => self.open_home(),
             Command::PlayQuery(query) => self.play_query(&query),
             Command::PlayPlaylist(index) => self.play_playlist(index),
             Command::PlayGenre(index) => self.play_genre(index),
@@ -729,6 +854,11 @@ impl<I: Io> Backend<I> {
             Command::PlayLikes => self.play_likes(),
             Command::PlayLiked(id) => self.play_liked(&id),
             Command::PlayQueued(index) => self.play_queued(index),
+            Command::PlayNext(id, row) => self.move_to_top(&id, row),
+            Command::LikeQueued(id) => self.like_queued(&id),
+            Command::RemoveQueued(id, row) => self.remove_queued(&id, row),
+            Command::Undo => self.undo(),
+            Command::RowCovers(on) => self.show_row_covers(on),
             Command::Seek(seconds) => self.seek(seconds),
             Command::SeekTo(seconds) => self.seek_to(seconds),
             Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
@@ -739,9 +869,10 @@ impl<I: Io> Backend<I> {
             Command::SetLanguage(language) => self.set_language(&language),
             Command::PlayUrl(url) => {
                 self.current = Track::new(FILE, url.clone(), "");
+                self.awaiting_stream = false;
                 self.loaded_stream = true;
                 self.paused = false;
-                self.io.mpv_load(&url, false);
+                self.load(&url);
                 self.emit(changed::CURRENT | changed::PLAYING);
             }
         }
@@ -776,7 +907,14 @@ impl<I: Io> Backend<I> {
             self.current.artist.clone_from(&self.radio.current().artist);
             self.emit(changed::CURRENT);
             if self.likes.name(&self.current) {
-                self.emit(changed::LIKES);
+                self.likes_changed();
+            }
+            // Disliked before its name came, with nothing to go on to: undo plays it by its name. No UNDO,
+            // which would offer it anew.
+            if let Some(Undoable::Disliked { track, .. }) = &mut self.undo
+                && track.id == self.current.id
+            {
+                track.clone_from(&self.current);
             }
         }
         self.queue_changed();
@@ -831,14 +969,24 @@ impl<I: Io> Backend<I> {
             loading_genres: self.genres_request.is_some(),
             genre: self.genre.title.clone(),
             likes: Arc::clone(self.likes.tracks()),
+            most_played: Arc::clone(&self.most_played),
             liked: self.likes.get(&self.current.id).is_some(),
             likes_radio: self.likes_radio,
             playlist_url: self.playlist_url.clone(),
             has_previous: !self.history.is_empty(),
             chain: self.chain,
             cover: self.cover.clone(),
+            row_covers: if share(changed::ROW_COVERS) {
+                Arc::clone(&previous.row_covers)
+            } else {
+                Arc::new(self.row_covers.clone())
+            },
             quality: self.quality.clone(),
             cookies: if self.signed_in() { tools::browser_name(&self.cookies).to_owned() } else { String::new() },
+            undo: self.undo.as_ref().map(|undo| Undo {
+                title: undo.track().title.clone(),
+                disliked: matches!(undo, Undoable::Disliked { .. }),
+            }),
             changed,
         }
     }
@@ -929,8 +1077,10 @@ impl<I: Io> Backend<I> {
         self.load_failures = 0;
         self.waiting = false;
         self.resuming = false;
+        self.set_undo(None);
         self.set_error("", false);
         self.emit(changed::UPCOMING);
+        self.update_row_covers();
     }
 
     /// Sets the radio aside for a playlist or genre about to load. One still loading has no songs to keep.
@@ -1091,10 +1241,20 @@ impl<I: Io> Backend<I> {
         }
     }
 
+    /// Asks for what Home couldn't get before. Its songs stay for days, so their covers get another try,
+    /// while the queue's go by.
+    fn open_home(&mut self) {
+        self.load_genres();
+        self.failed_covers.retain(|id| self.most_played.iter().all(|track| track.id != *id));
+        self.update_row_covers();
+    }
+
     fn load_genres(&mut self) {
-        if !self.genres.is_empty() || self.genres_request.is_some() {
+        let whole = !self.genres.is_empty() && !self.catalog_failed;
+        if whole || self.genres_request.is_some() {
             return;
         }
+        self.catalog_failed = false;
         self.catalog_regions = std::iter::once(String::new()).chain(REGIONS.iter().map(|r| (*r).to_owned())).collect();
         self.catalog.clear();
         self.fetch_catalog();
@@ -1118,21 +1278,30 @@ impl<I: Io> Backend<I> {
 
     fn catalog_loaded(&mut self, result: Result<Vec<u8>, String>) {
         self.genres_request = None;
-        if let Ok(json) = &result {
-            drift_core::merge_genres(&mut self.catalog, &simd::parse_genres(json), &self.catalog_region);
+        match &result {
+            Ok(json) => {
+                drift_core::merge_genres(&mut self.catalog, &simd::parse_genres(json), &self.catalog_region);
+            }
+            Err(_) => self.catalog_failed = true,
         }
         if !self.catalog_regions.is_empty() {
             self.fetch_catalog();
             return;
         }
         if self.catalog.is_empty() {
-            let error = match &result {
-                Err(e) => arg(&self.tr("Couldn't load moods and genres: %1"), &[e]),
-                Ok(_) => self.tr("YouTube Music returned no moods or genres."),
+            // Home has Drift's own genres without it, and asks again the next time it opens.
+            let why = match &result {
+                Err(e) => format!("couldn't load them: {e}"),
+                Ok(_) => "YouTube Music returned none".to_owned(),
             };
-            self.set_error(&error, false);
+            crate::log::note("moods", &why);
+            self.catalog_failed = true;
         }
-        self.genres = std::mem::take(&mut self.catalog);
+        // The part there was stays until the whole comes: another part may lack what is in it.
+        let catalog = std::mem::take(&mut self.catalog);
+        if self.genres.is_empty() || !self.catalog_failed {
+            self.genres = catalog;
+        }
         self.emit(changed::GENRES);
     }
 
@@ -1332,7 +1501,7 @@ impl<I: Io> Backend<I> {
     }
 
     fn play_song(&mut self, song: Track) {
-        // Picking a song by hand takes back its dislike; nothing else undoes X.
+        // Picking a song by hand takes back its dislike, as undo does.
         if self.radio.undislike(&song.id) {
             self.save_dislikes();
         }
@@ -1375,6 +1544,15 @@ impl<I: Io> Backend<I> {
 
     fn toggle_like(&mut self) {
         let mut track = self.current.clone();
+        // A track from a link or the last run came without its length; mpv knows it by now.
+        if track.duration <= 0.0 {
+            track.duration = self.duration as f64;
+        }
+        self.toggle_like_of(track);
+    }
+
+    /// Likes a track, playing or not, or takes its like back.
+    fn toggle_like_of(&mut self, mut track: Track) {
         if track.id.is_empty() || track.id == FILE {
             return;
         }
@@ -1383,10 +1561,6 @@ impl<I: Io> Backend<I> {
             return;
         }
         track.from_playlist = false;
-        // A track from a link or the last run came without its length; mpv knows it by now.
-        if track.duration <= 0.0 {
-            track.duration = self.duration as f64;
-        }
         if self.radio.undislike(&track.id) {
             self.save_dislikes();
         }
@@ -1401,7 +1575,7 @@ impl<I: Io> Backend<I> {
                 self.radio.remove_seed(&unliked.id);
             }
         }
-        self.emit(changed::LIKES);
+        self.likes_changed();
     }
 
     fn unlike(&mut self, id: &str) {
@@ -1409,7 +1583,7 @@ impl<I: Io> Backend<I> {
             if self.likes_radio {
                 self.radio.remove_seed(id);
             }
-            self.emit(changed::LIKES);
+            self.likes_changed();
         }
     }
 
@@ -1586,23 +1760,87 @@ impl<I: Io> Backend<I> {
     }
 
     fn fetch_cover(&mut self, id: &str) {
-        if !id.is_empty() && !self.cover_requests.contains(id) {
+        if !id.is_empty() && !self.demo && !self.cover_requests.contains(id) {
             self.cover_requests.insert(id.to_owned());
             self.io.fetch_cover(id);
         }
     }
 
+    /// The tracks whose covers are kept whole: the current one, and those a skip or P reaches next.
+    fn whole_covers(&self) -> HashSet<String> {
+        let next = self.radio.queue().iter().take(PREFETCH);
+        let before = self.history.iter().rev().take(2);
+        next.chain(before).chain([&self.current]).map(|t| t.id.clone()).collect()
+    }
+
     /// Fetches the covers of the next tracks, and lets go of those no skip or P reaches now.
     fn prefetch_covers(&mut self) {
-        if self.demo {
-            return;
-        }
+        let keep = self.whole_covers();
+        self.covers.retain(|id, _| keep.contains(id));
         let next: Vec<String> = self.radio.queue().iter().take(PREFETCH).map(|t| t.id.clone()).collect();
-        let (current, history) = (&self.current.id, &self.history);
-        self.covers
-            .retain(|id, _| id == current || next.contains(id) || history.iter().rev().take(2).any(|t| t.id == *id));
         for id in next {
             if !self.covers.contains_key(&id) {
+                self.fetch_cover(&id);
+            }
+        }
+        self.update_row_covers();
+    }
+
+    /// A cover came, or couldn't be fetched.
+    fn cover_fetched(&mut self, id: String, cover: Option<Arc<Cover>>) {
+        self.cover_requests.remove(&id);
+        if self.rows_shown && !self.row_covers.contains_key(&id) && self.row_songs().any(|track| track.id == id) {
+            if let Some(cover) = &cover {
+                self.add_row_cover(id.clone(), cover);
+            } else {
+                self.failed_covers.insert(id.clone());
+            }
+        }
+        if let Some(cover) = &cover
+            && self.whole_covers().contains(&id)
+        {
+            self.covers.insert(id.clone(), Arc::clone(cover));
+        }
+        if id == self.current.id {
+            self.cover = cover.map(|c| (id, c));
+            self.emit(changed::COVER);
+        }
+    }
+
+    fn show_row_covers(&mut self, on: bool) {
+        self.rows_shown = on;
+        self.update_row_covers();
+    }
+
+    fn add_row_cover(&mut self, id: String, whole: &Cover) {
+        self.row_covers.insert(id, Arc::new(crate::net::shrink(whole)));
+        self.emit(changed::ROW_COVERS);
+    }
+
+    /// The songs the full window shows with a small cover: Up next's and Home's.
+    fn row_songs(&self) -> impl Iterator<Item = &Track> {
+        self.radio.queue().iter().chain(self.most_played.iter())
+    }
+
+    /// Finds or fetches the small covers Up next and Home lack, and lets go of those they don't show now.
+    fn update_row_covers(&mut self) {
+        let shown = if self.rows_shown { usize::MAX } else { 0 };
+        let rows: Vec<String> = self.row_songs().take(shown).map(|t| t.id.clone()).collect();
+        let before = self.row_covers.len();
+        self.row_covers.retain(|id, _| rows.contains(id));
+        self.failed_covers.retain(|id| rows.contains(id));
+        if self.row_covers.len() != before {
+            self.emit(changed::ROW_COVERS);
+        }
+        for id in rows {
+            if self.row_covers.contains_key(&id) || self.failed_covers.contains(&id) {
+                continue;
+            }
+            // The demo's one cover is every song's.
+            let whole = if self.demo { self.cover.as_ref().map(|(_, cover)| cover) } else { self.covers.get(&id) };
+            if let Some(whole) = whole.cloned() {
+                self.add_row_cover(id, &whole);
+            } else {
                 self.fetch_cover(&id);
             }
         }
@@ -1630,6 +1868,7 @@ impl<I: Io> Backend<I> {
         }
         self.current = next;
         self.radio.set_current(self.current.clone());
+        self.play = Play::default();
         self.resume_at = 0;
         {
             let c = &self.current;
@@ -1681,7 +1920,7 @@ impl<I: Io> Backend<I> {
             self.loaded_stream = !stream.url.is_empty();
             let url = if self.loaded_stream { stream.url.clone() } else { tools::watch_url(&self.current.id) };
             let quality = stream.quality.clone();
-            self.io.mpv_load(&url, self.paused);
+            self.load(&url);
             self.set_quality(quality);
             return;
         }
@@ -1690,6 +1929,7 @@ impl<I: Io> Backend<I> {
         self.set_quality(String::new());
         self.awaiting_stream = true;
         self.loaded_stream = false;
+        self.ended = false;
         self.io.mpv_command(json!(["stop"]));
         self.io.mpv_command(json!(["set_property", "pause", self.paused]));
         // The track playing comes first: the resolve for a later one is ended, and this one's starts at once
@@ -1698,6 +1938,14 @@ impl<I: Io> Backend<I> {
         if self.resolving.as_ref().is_some_and(|run| !run.worth_waiting(&self.current.id, now)) {
             self.end_run();
         }
+    }
+
+    /// Has mpv load the current track from `url`.
+    fn load(&mut self, url: &str) {
+        self.loads += 1;
+        self.starting = true;
+        self.ended = false;
+        self.io.mpv_load(self.loads, url, self.paused);
     }
 
     /// Kills the yt-dlp looking for links.
@@ -2146,11 +2394,16 @@ impl<I: Io> Backend<I> {
         if !self.awaiting_stream && !self.current.id.is_empty() && !self.loaded_stream && self.position == 0 {
             return;
         }
-        // Only links a skip or P can still reach are worth keeping.
+        // Only links a skip, P or undo can still reach are worth keeping.
         let now = self.io.now();
         let (current, queue, history) = (&self.current, self.radio.queue(), &self.history);
-        let reachable =
-            |id: &str| id == current.id || queue.iter().any(|t| t.id == id) || history.iter().any(|t| t.id == id);
+        let undone = self.undo.as_ref().map(|undo| &undo.track().id);
+        let reachable = |id: &str| {
+            id == current.id
+                || undone.is_some_and(|undone| undone == id)
+                || queue.iter().any(|t| t.id == id)
+                || history.iter().any(|t| t.id == id)
+        };
         self.streams.retain(|id, stream| stream.expiry > now && reachable(id));
         self.missed_links.retain(|id| reachable(id));
         self.missed_direct.retain(|id| reachable(id));
@@ -2196,6 +2449,7 @@ impl<I: Io> Backend<I> {
 
     fn track_ended(&mut self, failed: bool) {
         if !failed {
+            self.ended = true;
             self.play_next();
             return;
         }
@@ -2208,7 +2462,7 @@ impl<I: Io> Backend<I> {
             let url = tools::watch_url(&self.current.id);
             // From where it stopped, or where it was to start.
             self.resume_at = self.position.max(self.resume_at);
-            self.io.mpv_load(&url, self.paused);
+            self.load(&url);
             self.set_quality(String::new());
             return;
         }
@@ -2217,6 +2471,7 @@ impl<I: Io> Backend<I> {
 
     /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
     fn skip_failed(&mut self) {
+        self.ended = true;
         self.play_failures += 1;
         if self.play_failures >= MAX_FAILURES {
             // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
@@ -2240,11 +2495,17 @@ impl<I: Io> Backend<I> {
 
     fn mpv_event(&mut self, event: mpv::Event) {
         match event {
+            mpv::Event::Started(number) => self.starting &= number != self.loads,
+            // Sent before mpv got the last load, or the "stop" of a track whose link is looked for:
+            // taken as this track's, it would use up `resume_at` while there is nothing to seek in.
+            mpv::Event::Position(_) if self.starting || self.awaiting_stream => {}
             mpv::Event::Position(value) => {
                 let position = value as i64;
                 if self.resume_at > 0 {
                     let at = std::mem::take(&mut self.resume_at);
                     self.seek_to(at);
+                } else {
+                    self.hear(value);
                 }
                 if position > 0 {
                     self.play_failures = 0;
@@ -2293,11 +2554,32 @@ impl<I: Io> Backend<I> {
                     Failure::Stopped => self.tr("mpv stopped unexpectedly. Press N to try the next track."),
                 };
                 self.set_error(&message, false);
+                // A track whose link is looked for has yet to be loaded.
+                self.ended = !self.awaiting_stream;
                 // The next track starts another mpv; with none installed there is nothing to set up.
                 if !matches!(failure, Failure::NotInstalled) {
                     self.set_up_mpv();
                 }
             }
+        }
+    }
+
+    /// The current track has got to this second: what it played since the last one is heard, and once
+    /// that makes a play of a liked song, it is counted.
+    fn hear(&mut self, at: f64) {
+        if let Some(before) = self.play.at.replace(at) {
+            let step = at - before;
+            if step > 0.0 && step <= HEARD_STEP {
+                self.play.heard += step;
+            }
+        }
+        // The length is the track's own until mpv gives one, and 0 if neither is known.
+        let enough = if self.duration > 0 { PLAY_HEARD.min(self.duration as f64 / 2.0) } else { PLAY_HEARD };
+        // Looked at to the end, as a song liked late counts for the play it was liked in.
+        if !self.play.counted && self.play.heard >= enough && self.likes.played(&self.current.id) {
+            self.play.counted = true;
+            // Not LIKES: that would draw the Liked list anew under the mouse.
+            self.rank_likes();
         }
     }
 
@@ -2364,10 +2646,83 @@ impl<I: Io> Backend<I> {
             return;
         }
         let id = self.current.id.clone();
+        // With nothing to go on to it is still the current one, and a second X has nothing to add.
+        let again = self.radio.is_disliked(&id)
+            && matches!(&self.undo, Some(Undoable::Disliked { track, .. }) if track.id == id);
+        if id != FILE && !again {
+            let like = self.likes.position(&id).zip(self.likes.get(&id).cloned());
+            let position = self.position.max(self.resume_at);
+            let (track, play) = (self.current.clone(), self.play);
+            self.set_undo(Some(Undoable::Disliked { track, position, play, like }));
+        }
         self.unlike(&id);
         self.radio.dislike(id);
         self.save_dislikes();
         self.next();
+    }
+
+    fn set_undo(&mut self, undo: Option<Undoable>) {
+        if self.undo.is_some() || undo.is_some() {
+            self.undo = undo;
+            self.emit(changed::UNDO);
+        }
+    }
+
+    /// Takes back the last removal from Up next or the last dislike.
+    fn undo(&mut self) {
+        let Some(undo) = self.undo.take() else { return };
+        self.emit(changed::UNDO);
+        match undo {
+            Undoable::Removed { track, row, after, lead } => self.put_back(track, row, &after, lead),
+            Undoable::Disliked { track, position, play, like } => self.forgive(track, position, play, like),
+        }
+    }
+
+    /// Puts a removed song back before those that followed it, or at the end if they have all gone.
+    fn put_back(&mut self, track: Track, row: usize, after: &[String], lead: Option<String>) {
+        // It leads a song's radio again, unless a mix that came since has moved that on.
+        if lead.is_some_and(|lead| self.chain && self.radio.chain_seed().id == lead) {
+            self.radio.set_chain_seed(track.clone());
+        }
+        let index = after.iter().find_map(|id| self.queued_at(id, row)).unwrap_or(usize::MAX);
+        self.radio.insert_at(index, track);
+        self.queue_changed();
+    }
+
+    /// Takes back a dislike, and the song plays on from where it was. The one playing comes after it.
+    /// With nothing to go on to the song may never have stopped, and is left alone.
+    fn forgive(&mut self, track: Track, position: i64, mut play: Play, like: Option<(usize, Track)>) {
+        if self.radio.undislike(&track.id) {
+            self.save_dislikes();
+        }
+        if let Some((index, liked)) = like {
+            self.likes.restore(index, liked);
+            // Liked by its id alone, it may have got its name since.
+            self.likes.name(&track);
+            if self.likes_radio {
+                self.follow_likes();
+            }
+            self.likes_changed();
+        }
+        if self.current.id == track.id && !self.ended {
+            self.waiting = false;
+            // A playlist still loading goes on saying so.
+            if self.status == self.tr("Finding the next track…") {
+                self.set_status("");
+            }
+            return;
+        }
+        let current = std::mem::take(&mut self.current);
+        if current.id == track.id {
+            // It played on to its end after the dislike, and may have been counted there.
+            play = self.play;
+        } else if !current.id.is_empty() {
+            self.radio.push_front(current);
+        }
+        self.radio.push_front(track);
+        self.play_next();
+        self.play = play;
+        self.resume_at = position;
     }
 
     fn fetch_mix(&mut self, seed: &Track) {
@@ -2380,6 +2735,7 @@ impl<I: Io> Backend<I> {
 
     fn play_queued(&mut self, index: usize) {
         let Some(track) = self.radio.take_at(index) else { return };
+        self.set_undo(None);
         // The tracks it replaces were never heard, so other mixes may bring them back.
         self.radio.drop_unheard();
         self.radio.push_back(track.clone());
@@ -2391,8 +2747,53 @@ impl<I: Io> Backend<I> {
         self.next();
     }
 
+    /// Where the song with this id is in Up next. The queue may have moved since the window drew it,
+    /// and may hold a song twice: the one nearest to the row `near` is meant.
+    fn queued_at(&self, id: &str, near: usize) -> Option<usize> {
+        let queue = self.radio.queue().iter().enumerate();
+        queue.filter(|(_, track)| track.id == id).map(|(index, _)| index).min_by_key(|index| index.abs_diff(near))
+    }
+
+    /// Puts a song in Up next at its top. A song's radio goes on from where it would have.
+    fn move_to_top(&mut self, id: &str, row: usize) {
+        let Some(track) = self.queued_at(id, row).and_then(|index| self.radio.take_at(index)) else { return };
+        self.radio.push_front(track);
+        self.queue_changed();
+    }
+
+    fn like_queued(&mut self, id: &str) {
+        let track = self.queued_at(id, 0).and_then(|index| self.radio.queue().get(index)).cloned();
+        if let Some(track) = track {
+            self.toggle_like_of(track);
+        }
+    }
+
+    /// Takes a song out of Up next, and keeps mixes from bringing it straight back.
+    fn remove_queued(&mut self, id: &str, row: usize) {
+        let Some(row) = self.queued_at(id, row) else { return };
+        let Some(track) = self.radio.take_at(row) else { return };
+        let after = self.radio.queue().iter().skip(row).map(|track| track.id.clone()).collect();
+        let mut lead = None;
+        // Previous may have queued it from the radio before, which this one hasn't seen.
+        self.radio.mark_seen(&track);
+        // A song's radio goes on from one still wanted, not from this one's mix, unless there is no other.
+        let last = self.radio.queue().back().unwrap_or(&self.current);
+        if self.chain && self.radio.chain_seed().id == track.id && !last.id.is_empty() {
+            let seed = last.clone();
+            lead = Some(seed.id.clone());
+            self.radio.set_chain_seed(seed);
+            if self.mix_seed.id == track.id {
+                self.mix_request = None;
+            }
+        }
+        self.set_undo(Some(Undoable::Removed { track, row, after, lead }));
+        self.queue_changed();
+        self.refill();
+    }
+
     fn seek(&mut self, seconds: i64) {
         if !self.current.id.is_empty() {
+            self.play.at = None;
             self.io.mpv_command(json!(["seek", seconds, "relative"]));
         }
     }
@@ -2402,6 +2803,7 @@ impl<I: Io> Backend<I> {
         if self.awaiting_stream {
             self.resume_at = seconds;
         } else if !self.current.id.is_empty() {
+            self.play.at = None;
             self.io.mpv_command(json!(["seek", seconds, "absolute"]));
         }
     }
@@ -2494,9 +2896,15 @@ impl<I: Io> Backend<I> {
             })
             .collect();
         self.query = "demo".into();
-        for i in [12, 8, 5, 2, 0] {
-            self.likes.add(Track { from_playlist: false, ..track(i) });
+        // The newest like last, each with its plays, so that Home's order isn't the Liked tab's.
+        for (i, plays) in [(12, 4), (9, 0), (7, 11), (6, 0), (4, 2), (3, 7), (8, 0), (5, 9), (2, 1), (0, 3)] {
+            let song = Track { from_playlist: false, ..track(i) };
+            self.likes.add(song.clone());
+            for _ in 0..plays {
+                self.likes.played(&song.id);
+            }
         }
+        self.rank_likes();
         let genre = |section: &str, title: &str| Genre {
             title: title.into(),
             section: section.into(),
@@ -2696,7 +3104,7 @@ impl Io for RealIo {
         }
     }
 
-    fn mpv_load(&mut self, url: &str, paused: bool) {
+    fn mpv_load(&mut self, number: u64, url: &str, paused: bool) {
         if self.mpv.as_ref().is_none_or(|mpv| !mpv.alive()) {
             self.mpv = None;
             let send = self.send.clone();
@@ -2716,7 +3124,7 @@ impl Io for RealIo {
             }
         }
         if let Some(mpv) = &self.mpv {
-            mpv.load(url, paused);
+            mpv.load(number, url, paused);
         }
     }
 

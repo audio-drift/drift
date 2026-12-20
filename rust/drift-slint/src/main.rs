@@ -156,7 +156,8 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
         app::observer(discord.clone(), Arc::clone(&others)),
         EngineOptions { demo: options.demo },
     );
-    // Moods and genres are named in the window's language.
+    // Moods and genres are named in the window's language. Home asks for them as it shows, so the engine is told
+    // before that, or they would be fetched twice.
     engine.send(Command::SetLanguage(i18n.language()));
     let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone(), settings));
     app::install(Rc::clone(&app));
@@ -228,16 +229,13 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     let close = slint::Timer::default();
     if let Some(after) = options.hide_after {
         close.start(slint::TimerMode::SingleShot, after, || {
-            app::with_app(|app| {
-                if let Some(window) = app.window() {
-                    window.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
-                }
-            });
+            app::with_app(|app| app.close());
         });
     }
 
     slint::run_event_loop_until_quit()?;
     discord.stop();
+    app.keep_place();
     // The window first, then the engine, which saves where the track is and ends mpv.
     drop(app);
     drop(app::uninstall());

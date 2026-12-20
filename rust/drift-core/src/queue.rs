@@ -251,6 +251,21 @@ impl<R: RandomSource> RadioQueue<R> {
         self.queue.push_back(track);
     }
 
+    /// Puts a track back into the queue at `index`, or at the end if that is past it.
+    ///
+    /// ```
+    /// use drift_core::{Mode, RadioQueue, SplitMix64, Track};
+    /// let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(1));
+    /// for (index, id) in [(0, "a"), (0, "b"), (1, "c"), (9, "d")] {
+    ///     radio.insert_at(index, Track::new(id, "", ""));
+    /// }
+    /// let ids: Vec<&str> = radio.queue().iter().map(|t| t.id.as_str()).collect();
+    /// assert_eq!(ids, ["b", "c", "a", "d"]);
+    /// ```
+    pub fn insert_at(&mut self, index: usize, track: Track) {
+        self.queue.insert(index.min(self.queue.len()), track);
+    }
+
     /// Notes a song as heard, so no mix queues it again.
     pub fn mark_seen(&mut self, track: &Track) {
         self.seen.insert(song_key(track));
