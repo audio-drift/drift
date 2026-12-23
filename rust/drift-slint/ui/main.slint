@@ -1,9 +1,9 @@
 // Drift's window, compact: the search row, the error, crash and update
 // lines, the track playing with its cover and, beside it, the progress bar
 // and buttons, then tabs for Home (the liked songs played most, and the moods
-// and genres), Up next, the liked songs and, while there are search results,
-// their songs and playlists; the undo bar over those, and the shortcuts over
-// everything. At the end, the mini player, a small window that takes its place.
+// and genres), Up next, the liked songs, an artist's card while one is open
+// and, while there are search results, their songs, playlists and artists; the
+// undo bar over those, and the shortcuts over everything. At the end, the mini player, a small window that takes its place.
 // The Rust side copies the engine's snapshot into the properties below and
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
@@ -11,11 +11,11 @@
 import { ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // What the tabs under the player show.
-export enum Section { home, up-next, liked, results }
+export enum Section { home, up-next, liked, artist, results }
 
 export struct SongRow {
     title: string,
-    // A song's artist, or a playlist's author and views.
+    // A song's artist, a playlist's author and views, or how many listen to an artist.
     details: string,
     length: string,
 }
@@ -31,19 +31,27 @@ export struct UpRow {
     cover: image,
 }
 
-// A liked song on Home.
+// A liked song on Home, or a release or an artist on an artist's card.
 export struct HomeSong {
     id: string,
     title: string,
+    // Or a release's year, or how many listen to the artist.
     artist: string,
     has-cover: bool,
     cover: image,
+}
+
+// One of a song's artists, and what stands before the name: ", " or " & ".
+export struct Singer {
+    before: string,
+    name: string,
 }
 
 export struct LikedRow {
     id: string,
     title: string,
     artist: string,
+    singers: [Singer],
     length: string,
 }
 
@@ -144,7 +152,8 @@ export global Shortcuts {
     // dozen milliseconds, and the others open something, so their repeats would close it again, or reach the
     // window that has just taken this one's place and swap straight back.
     public pure function once(key: string) -> bool {
-        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || self.opens(key);
+        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "a"
+            || self.opens(key);
     }
 
     // A swap has brought this window up.
@@ -364,13 +373,16 @@ component Button inherits Rectangle {
 component Tab inherits Rectangle {
     in property <string> text;
     in property <bool> current;
+    // The most it takes, for a name of any length.
+    in property <length> widest: 400px;
     callback clicked;
 
-    preferred-width: label.preferred-width + 28px;
+    preferred-width: min(label.preferred-width + 28px, root.widest);
     height: 40px;
     background: touch.has-hover ? Theme.hover-soft : transparent;
 
     label := Text {
+        width: min(self.preferred-width, root.width - 8px);
         text: root.text;
         font-weight: 500;
         color: root.current ? Theme.accent : Theme.text-muted;
@@ -705,7 +717,70 @@ component SmallCover inherits Rectangle {
     }
 }
 
-// A liked song on Home, to play endless radio like it.
+// A song's artists, each name of which opens that artist's card. Only the names take presses, not the rest of the line.
+// Without room for all of them each gives some, so that every one can still be pressed.
+component ArtistLinks inherits Rectangle {
+    in property <[Singer]> singers;
+    in property <length> font-size: 15px;
+    out property <bool> hovered: root.over >= 0;
+    // Names the artist.
+    callback clicked(string);
+
+    // The name under the mouse.
+    property <int> over: -1;
+
+    height: root.singers.length > 0 ? line.preferred-height : 0px;
+    min-width: 0px;
+    preferred-width: line.preferred-width;
+    clip: true;
+
+    line := HorizontalLayout {
+        x: 0;
+        width: min(self.preferred-width, root.width);
+
+        for singer[index] in root.singers: HorizontalLayout {
+            if singer.before != "": Label {
+                min-width: self.preferred-width;
+                text: singer.before;
+                font-size: root.font-size;
+                color: Theme.text-muted;
+            }
+            link := Rectangle {
+                accessible-role: button;
+                accessible-label: Tr.arg("Open the artist %1", singer.name);
+                min-width: min(label.preferred-width, 24px);
+                preferred-width: label.preferred-width;
+                height: label.preferred-height;
+
+                label := Label {
+                    width: 100%;
+                    text: singer.name;
+                    font-size: root.font-size;
+                    color: touch.has-hover ? Theme.text : Theme.text-muted;
+                    overflow: elide;
+                }
+                if touch.has-hover: Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.text;
+                }
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.clicked(singer.name); }
+                    changed has-hover => {
+                        if self.has-hover {
+                            root.over = index;
+                        } else if root.over == index {
+                            root.over = -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A liked song on Home, to play endless radio like it, or a release or an artist on an artist's card.
 component HomeCard inherits Rectangle {
     in property <HomeSong> song;
     // The songs have just changed places, and a press now was meant for the one that was here before.
@@ -973,7 +1048,9 @@ component KeyLabel inherits Label {
 export component MainWindow inherits Window {
     // The engine's snapshot.
     in property <bool> has-track;
+    in property <string> track-id;
     in property <string> track-title;
+    in property <[Singer]> singers;
     in property <string> artist;
     in property <bool> from-playlist;
     in property <string> genre;
@@ -1000,6 +1077,18 @@ export component MainWindow inherits Window {
     in property <string> query;
     in property <[SongRow]> results;
     in property <[SongRow]> playlists;
+    in property <[SongRow]> artists;
+    // The artist's card: only the name while it loads.
+    in property <bool> card-open;
+    in property <bool> card-loading;
+    in property <string> card-name;
+    in property <string> card-details;
+    in property <bool> card-has-photo;
+    in property <image> card-photo;
+    in property <bool> card-plays;
+    in property <[LikedRow]> card-songs;
+    in property <[HomeSong]> card-releases;
+    in property <[HomeSong]> card-similar;
     in property <[UpRow]> upcoming;
     in property <[GenreSection]> genres;
     in property <bool> loading-genres;
@@ -1028,12 +1117,12 @@ export component MainWindow inherits Window {
 
     // What's typed in the search field; the playlist link at first.
     in-out property <string> field-text <=> field.text;
-    // The tab under the player: Home, Up next, the liked songs, or the search's results.
+    // The tab under the player: Home, Up next, the liked songs, an artist's card, or the search's results.
     in-out property <Section> section: Section.home;
     in-out property <bool> help;
     // The Appearance panel: themes and the background.
     in-out property <bool> appearance;
-    // The search's tab: 0 songs, 1 playlists.
+    // The search's tab: 0 songs, 1 playlists, 2 artists.
     in-out property <int> tab;
     // The result the keyboard is on.
     in-out property <int> picked;
@@ -1043,6 +1132,15 @@ export component MainWindow inherits Window {
     callback play-similar(int);
     callback play-playlist(int);
     callback play-query(string);
+    // One of a song's artists, by the song's id and the artist's name; an artist by the page's id and the name; one the search
+    // found.
+    callback open-artist-of(string, string);
+    callback open-artist(string, string);
+    callback open-found-artist(int);
+    callback close-artist;
+    callback play-artist;
+    callback play-artist-song(string);
+    callback play-release(string);
     // Home has opened, and may lack something.
     callback open-home;
     callback play-genre(int);
@@ -1090,15 +1188,19 @@ export component MainWindow inherits Window {
     // A key's letter on the Latin layout, so shortcuts work on the Cyrillic one too.
     pure callback latin(string) -> string;
 
-    out property <bool> searching: root.results.length > 0 || root.playlists.length > 0;
+    out property <bool> searching: root.results.length > 0 || root.playlists.length > 0 || root.artists.length > 0;
     property <bool> showing-results: root.searching && root.section == Section.results;
     property <bool> showing-home: root.section == Section.home;
     property <bool> showing-liked: root.section == Section.liked;
-    property <bool> showing-up-next: !root.showing-results && !root.showing-home && !root.showing-liked;
+    property <bool> showing-artist: root.section == Section.artist;
+    property <bool> showing-up-next: !root.showing-results && !root.showing-home && !root.showing-liked && !root.showing-artist;
     property <bool> showing-playlists: root.tab == 1;
+    property <bool> showing-artists: root.tab == 2;
+    // Where the artist's card was opened from, and closing it goes back to.
+    property <Section> artist-from: Section.up-next;
     // The tab that shows, and the last one whose content was there for long enough to take presses. They differ as
     // soon as another opens, so a press that comes before the timer has started is held too.
-    property <int> page: root.showing-home ? 0 : root.showing-up-next ? 1 : root.showing-liked ? 2 : root.showing-playlists ? 4 : 3;
+    property <int> page: root.showing-home ? 0 : root.showing-up-next ? 1 : root.showing-liked ? 2 : root.showing-artist ? 6 : 3 + root.tab;
     property <int> settled-page;
     // What the radio's own songs come from, empty for a playlist.
     property <string> source: root.likes-radio ? Tr.tr("Liked") : root.genre;
@@ -1149,13 +1251,52 @@ export component MainWindow inherits Window {
         root.submit(field.text);
     }
 
-    // Home, Up next or the liked songs; the search's results stay in their tabs.
+    // Home, Up next, the liked songs or the artist's card; the search's results stay in their tabs.
     function open(section: Section) {
         if section == Section.home {
             root.open-home();
         }
         root.section = section;
         content.focus();
+    }
+
+    // The card of an artist just asked for.
+    function show-artist() {
+        if !root.showing-artist {
+            root.artist-from = root.showing-results ? Section.results : root.showing-up-next ? Section.up-next : root.section;
+        }
+        root.open(Section.artist);
+    }
+
+    // Goes back from the artist's card.
+    function leave-artist() {
+        if root.artist-from != Section.results {
+            root.open(root.artist-from);
+        } else if root.searching {
+            root.section = Section.results;
+            results-scope.focus();
+        } else {
+            root.open(Section.up-next);
+        }
+    }
+
+    function shut-artist() {
+        root.close-artist();
+        if root.showing-artist {
+            root.leave-artist();
+        }
+    }
+
+    // The card changed: another artist, or all of the one that was loading. It may be gone, if it couldn't be loaded.
+    public function artist-changed() {
+        if !root.showing-artist {
+            return;
+        }
+        if root.card-open {
+            root.hold-content();
+        } else {
+            root.leave-artist();
+        }
     }
 
     function open-results(tab: int) {
@@ -1168,8 +1309,13 @@ export component MainWindow inherits Window {
         root.open(Section.up-next);
     }
 
-    // What was picked starts playing, and Up next shows what follows it.
+    // What was picked starts playing, and Up next shows what follows it. An artist's card opens instead.
     function play-result(index: int) {
+        if root.showing-artists {
+            root.open-found-artist(index);
+            root.show-artist();
+            return;
+        }
         if root.showing-playlists {
             root.play-playlist(index);
         } else {
@@ -1183,7 +1329,7 @@ export component MainWindow inherits Window {
         results-list.ensure-row-visible(index, ScrollBehavior.instant);
     }
 
-    // Called once the search's songs or playlists are in; the second mustn't move the pick.
+    // Called once the search's songs, playlists or artists are in; the later ones mustn't move the pick.
     public function results-arrived() {
         if !root.searching {
             if root.section == Section.results {
@@ -1192,8 +1338,8 @@ export component MainWindow inherits Window {
             return;
         }
         root.section = Section.results;
-        if !root.showing-playlists && root.results.length == 0 {
-            root.tab = 1;
+        if root.tab == 0 && root.results.length == 0 {
+            root.tab = root.playlists.length > 0 ? 1 : 2;
         }
         if !results-scope.has-focus {
             root.pick(0);
@@ -1327,6 +1473,8 @@ export component MainWindow inherits Window {
                     content.focus();
                 } else if field.has-focus {
                     content.focus();
+                } else if root.showing-artist {
+                    root.shut-artist();
                 } else if root.searching {
                     root.close-results();
                 } else {
@@ -1357,6 +1505,15 @@ export component MainWindow inherits Window {
             if key == "z" && root.undoing { root.undo(); return accept; }
             if key == "h" { root.toggle-like(); return accept; }
             if key == "f" { root.open(root.showing-liked ? Section.up-next : Section.liked); return accept; }
+            if key == "a" {
+                if root.showing-artist {
+                    root.open(Section.up-next);
+                } else if root.singers.length > 0 {
+                    root.open-artist-of(root.track-id, root.singers[0].name);
+                    root.show-artist();
+                }
+                return accept;
+            }
             if key == "m" { root.toggle-mute(); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "r" { root.set-repeat(!root.repeat); return accept; }
@@ -1523,11 +1680,13 @@ export component MainWindow inherits Window {
                     }
                     if root.artist != "" || root.quality != "": HorizontalLayout {
                         spacing: 12px;
-                        Label {
+                        ArtistLinks {
                             horizontal-stretch: 1;
-                            text: root.artist;
-                            color: Theme.text-muted;
-                            overflow: elide;
+                            singers: root.singers;
+                            clicked(name) => {
+                                root.open-artist-of(root.track-id, name);
+                                root.show-artist();
+                            }
                         }
                         // The stream's codec and bitrate.
                         if root.quality != "": Label {
@@ -1617,7 +1776,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Home, Up next, the liked songs, and while there are search results, their two tabs.
+            // Home, Up next, the liked songs, an open artist's card, and while there are search results, their tabs.
             VerticalLayout {
                 HorizontalLayout {
                     Tab {
@@ -1635,6 +1794,24 @@ export component MainWindow inherits Window {
                         current: root.showing-liked;
                         clicked => { root.open(Section.liked); }
                     }
+                    if root.card-open: Tab {
+                        // Beside the search's tabs there is little room, and the other tabs' names stay whole.
+                        widest: root.searching ? 84px : 160px;
+                        text: root.card-name;
+                        current: root.showing-artist;
+                        clicked => {
+                            if !root.showing-artist {
+                                root.show-artist();
+                            }
+                        }
+                    }
+                    if root.card-open: VerticalLayout {
+                        alignment: center;
+                        CloseButton {
+                            accessible-label: Tr.tr("Close the artist");
+                            clicked => { root.shut-artist(); }
+                        }
+                    }
                     if root.searching: Rectangle {
                         width: 17px;
                         Rectangle {
@@ -1645,13 +1822,18 @@ export component MainWindow inherits Window {
                     }
                     if root.searching: Tab {
                         text: Tr.tr("Songs");
-                        current: root.showing-results && !root.showing-playlists;
+                        current: root.showing-results && root.tab == 0;
                         clicked => { root.open-results(0); }
                     }
                     if root.searching: Tab {
                         text: Tr.tr("Playlists");
                         current: root.showing-results && root.showing-playlists;
                         clicked => { root.open-results(1); }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Artists");
+                        current: root.showing-results && root.showing-artists;
+                        clicked => { root.open-results(2); }
                     }
                     if root.searching: VerticalLayout {
                         alignment: center;
@@ -1668,7 +1850,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Search results, Home, the liked songs, or Up next, one at a time in the space left.
+            // Search results, Home, the liked songs, an artist's card, or Up next, one at a time in the space left.
             Rectangle {
                 vertical-stretch: 1;
 
@@ -1683,6 +1865,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             text: root.showing-playlists
                                 ? Tr.tr("Pick a playlist: its songs take turns, each followed by a couple like it")
+                                : root.showing-artists ? Tr.tr("Pick an artist to see their songs and albums")
                                 : Tr.tr("Pick a song to play endless radio like it");
                             font-size: 13px;
                             color: Theme.text-muted;
@@ -1703,9 +1886,13 @@ export component MainWindow inherits Window {
                     results-scope := FocusScope {
                         vertical-stretch: 1;
                         key-pressed(event) => {
-                            let count = root.showing-playlists ? root.playlists.length : root.results.length;
+                            let count = root.showing-playlists ? root.playlists.length
+                                : root.showing-artists ? root.artists.length : root.results.length;
                             if event.text == Key.Return {
-                                root.play-result(root.picked);
+                                // The pick may come from a longer list, and the songs may have found nothing.
+                                if root.picked < count {
+                                    root.play-result(root.picked);
+                                }
                                 return accept;
                             }
                             if event.text == Key.UpArrow {
@@ -1720,13 +1907,13 @@ export component MainWindow inherits Window {
                                 root.pick(min(root.picked + 1, count - 1));
                                 return accept;
                             }
-                            if event.text == Key.LeftArrow { root.tab = 0; return accept; }
-                            if event.text == Key.RightArrow { root.tab = 1; return accept; }
+                            if event.text == Key.LeftArrow { root.tab = max(0, root.tab - 1); return accept; }
+                            if event.text == Key.RightArrow { root.tab = min(2, root.tab + 1); return accept; }
                             reject
                         }
 
                         results-list := ListView {
-                            for row[index] in root.showing-playlists ? root.playlists : root.results: Rectangle {
+                            for row[index] in root.showing-playlists ? root.playlists : root.showing-artists ? root.artists : root.results: Rectangle {
                                 height: 40px;
                                 border-radius: min(4px, Theme.radius);
                                 background: results-scope.has-focus && index == root.picked ? Theme.card
@@ -1905,9 +2092,9 @@ export component MainWindow inherits Window {
                     ListView {
                         vertical-stretch: 1;
                         for row in root.likes: Rectangle {
-                            height: 40px;
+                            height: 48px;
                             border-radius: min(4px, Theme.radius);
-                            background: liked-touch.has-hover || remove.hovered ? Theme.hover-soft : transparent;
+                            background: liked-touch.has-hover || liked-artist.hovered || remove.hovered ? Theme.hover-soft : transparent;
                             liked-touch := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
@@ -1919,10 +2106,21 @@ export component MainWindow inherits Window {
                                 padding-left: 8px;
                                 padding-right: 8px;
                                 spacing: 12px;
-                                Label {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    text: row.artist != "" ? row.title + "  ·  " + row.artist : row.title;
-                                    overflow: elide;
+                                    alignment: center;
+                                    Label {
+                                        text: row.title;
+                                        overflow: elide;
+                                    }
+                                    liked-artist := ArtistLinks {
+                                        singers: row.singers;
+                                        font-size: 13px;
+                                        clicked(name) => {
+                                            root.open-artist-of(row.id, name);
+                                            root.show-artist();
+                                        }
+                                    }
                                 }
                                 Label {
                                     text: row.length;
@@ -1930,9 +2128,144 @@ export component MainWindow inherits Window {
                                 }
                                 remove := CloseButton {
                                     // The row's height, so a click just off the cross doesn't play the song.
-                                    height: 40px;
+                                    height: 48px;
                                     accessible-label: Tr.arg("Remove %1 from Liked", row.title);
                                     clicked => { root.unlike(row.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // An artist's card.
+                if root.showing-artist && root.card-open: ScrollView {
+                    content-width: self.visible-width;
+                    content-height: card.preferred-height;
+                    // Another artist's card is read from the top.
+                    property <bool> loading: root.card-loading;
+                    changed loading => { self.content-y = 0; }
+
+                    card := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Rectangle {
+                                width: 88px;
+                                height: 88px;
+                                border-radius: min(Theme.radius * 4, 44px);
+                                background: Theme.card;
+                                clip: true;
+                                if root.card-has-photo: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.card-photo;
+                                    image-fit: ImageFit.cover;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Label {
+                                    text: root.card-name;
+                                    font-size: 20px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Label {
+                                    text: root.card-loading ? Tr.tr("Loading…") : root.card-details;
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                            // Mostly the artist's own songs take turns, each followed by a couple like it.
+                            if root.card-plays: VerticalLayout {
+                                alignment: center;
+                                padding-right: 10px;
+                                Button {
+                                    primary: true;
+                                    text: Tr.tr("Play");
+                                    accessible-label: Tr.arg("Play %1", root.card-name);
+                                    clicked => {
+                                        root.play-artist();
+                                        root.open(Section.up-next);
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.card-songs.length > 0: VerticalLayout {
+                            spacing: 2px;
+                            Label {
+                                text: Tr.tr("Top songs");
+                                font-weight: 600;
+                            }
+                            for song in root.card-songs: Rectangle {
+                                height: 36px;
+                                border-radius: min(4px, Theme.radius);
+                                background: song-touch.has-hover ? Theme.hover-soft : transparent;
+                                accessible-role: button;
+                                accessible-label: Tr.arg("Play radio like %1", song.title);
+                                song-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.play-artist-song(song.id);
+                                        root.open(Section.up-next);
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 10px;
+                                    Label {
+                                        text: song.artist != "" ? song.title + "  ·  " + song.artist : song.title;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.card-releases.length > 0: VerticalLayout {
+                            spacing: 2px;
+                            Label {
+                                text: Tr.tr("Albums and singles");
+                                font-weight: 600;
+                            }
+                            Rectangle {
+                                height: ceil(root.card-releases.length / 4) * 56px - 8px;
+                                for release[index] in root.card-releases: HomeCard {
+                                    x: mod(index, 4) * (self.width + 8px);
+                                    y: floor(index / 4) * 56px;
+                                    width: (parent.width - 24px) / 4;
+                                    song: release;
+                                    clicked(id) => {
+                                        root.play-release(id);
+                                        root.open(Section.up-next);
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.card-similar.length > 0: VerticalLayout {
+                            spacing: 2px;
+                            Label {
+                                text: Tr.tr("Similar artists");
+                                font-weight: 600;
+                            }
+                            Rectangle {
+                                height: ceil(root.card-similar.length / 4) * 56px - 8px;
+                                for other[index] in root.card-similar: HomeCard {
+                                    x: mod(index, 4) * (self.width + 8px);
+                                    y: floor(index / 4) * 56px;
+                                    width: (parent.width - 24px) / 4;
+                                    song: other;
+                                    clicked(id) => {
+                                        root.open-artist(id, other.title);
+                                        root.show-artist();
+                                    }
                                 }
                             }
                         }
@@ -2139,6 +2472,10 @@ export component MainWindow inherits Window {
                         Row {
                             KeyLabel { text: "F"; }
                             Label { text: Tr.tr("Liked songs and their radio"); }
+                        }
+                        Row {
+                            KeyLabel { text: "A"; }
+                            Label { text: Tr.tr("This track's artist"); }
                         }
                         Row {
                             KeyLabel { text: "← →"; }

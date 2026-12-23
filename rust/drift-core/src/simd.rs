@@ -10,7 +10,7 @@
 //! ```
 
 use crate::document::with_simd;
-use crate::model::{Genre, Playlist, Track};
+use crate::model::{Artist, Genre, Playlist, Tile, Track};
 use crate::parse;
 
 /// [`crate::parse_entries`] on simd-json.
@@ -41,4 +41,19 @@ pub fn parse_playlists(json: &[u8]) -> Vec<Playlist> {
 /// [`crate::parse_genre_playlists`] on simd-json.
 pub fn parse_genre_playlists(json: &[u8]) -> Vec<String> {
     parse_playlists(json).into_iter().map(|p| p.id).collect()
+}
+
+/// [`crate::parse_artist`] on simd-json.
+pub fn parse_artist(json: &[u8]) -> Option<Artist> {
+    with_simd(json, |root| parse::artist_from(root)).flatten()
+}
+
+/// [`crate::parse_artists`] on simd-json.
+pub fn parse_artists(json: &[u8]) -> Vec<Tile> {
+    with_simd(json, |root| parse::artists_from(root)).unwrap_or_default()
+}
+
+/// [`crate::parse_track_artists`] on simd-json.
+pub fn parse_track_artists(json: &[u8]) -> Vec<(String, String)> {
+    with_simd(json, |root| parse::track_artists_from(root)).unwrap_or_default()
 }

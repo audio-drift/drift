@@ -15,7 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use drift_core::{
-    Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Track, is_link, simd, song_key, video_link_id,
+    Artist, Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tile, Track, is_link, simd, song_key,
+    video_link_id,
 };
 use serde_json::{Value, json};
 
@@ -32,11 +33,12 @@ const LOW_WATER: usize = 5;
 const GENRE_PLAYLISTS: usize = 3;
 /// YouTube Music lists the moods and genres popular where the user is; these countries' are added.
 const REGIONS: &[&str] = &["US"];
-/// YouTube Music's search filters: its own playlists, users' playlists, both, and songs.
+/// YouTube Music's search filters: its own playlists, users' playlists, both, songs, and artists.
 const FEATURED_PLAYLISTS: &str = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
 const COMMUNITY_PLAYLISTS: &str = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
 const ALL_PLAYLISTS: &str = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
 const SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+const ARTISTS: &str = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D";
 /// Genres YouTube Music's catalog doesn't have, played from a search for their playlists.
 pub const MORE_GENRES: &[(&str, &str)] = &[
     ("Phonk", "phonk"),
@@ -88,6 +90,8 @@ const MORE_LINKS: u32 = 2;
 const DIRECT_MISSES: u32 = 3;
 /// How long the links all come from yt-dlp, as they did before direct links, once direct rests.
 const DIRECT_REST: Duration = Duration::from_secs(60 * 60);
+/// Pixels a side of an artist's photo.
+const PHOTO: u32 = 240;
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -101,6 +105,16 @@ fn loop_file(repeat: bool) -> &'static str {
 /// The genre has a name and something to load its playlists from: a catalog page, a search or one playlist.
 fn playable(genre: &Genre) -> bool {
     !genre.title.is_empty() && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty())
+}
+
+/// The page of the artist with this name, empty if there is none: the one named so, or whose name it is a part of, as
+/// "Simon" is of "Simon & Garfunkel", or the first with a page, as a playlist calls an artist by the channel's name.
+fn page_of(artists: &[(String, String)], name: &str) -> String {
+    let lower = name.to_lowercase();
+    let named = artists.iter().find(|(artist, _)| artist.to_lowercase() == lower);
+    let part = || artists.iter().find(|(artist, _)| artist.to_lowercase().contains(&lower));
+    let first = || artists.iter().find(|(_, page)| !page.is_empty());
+    named.or_else(part).or_else(first).map(|(_, page)| page.clone()).unwrap_or_default()
 }
 
 /// A cover, square, as RGBA bytes (not premultiplied), row by row.
@@ -127,6 +141,21 @@ pub enum Command {
     PlayQuery(String),
     /// Radio from one playlist the search found.
     PlayPlaylist(usize),
+    /// Opens the card of the artist of this name of the song with this video id. The name may be a part of the
+    /// artist's own, as the window only has all of the song's artists in one text.
+    OpenArtistOf(String, String),
+    /// Opens the card of the artist with this page and name.
+    OpenArtist(String, String),
+    /// Opens the card of an artist the search found.
+    OpenFoundArtist(usize),
+    /// Closes the artist's card.
+    CloseArtist,
+    /// Radio from the songs of the artist on the card.
+    PlayArtist,
+    /// Endless radio of songs like this top song on the card, by its id.
+    PlayArtistSong(String),
+    /// Radio from this release on the card, by its id.
+    PlayRelease(String),
     /// Endless radio of a mood or genre, by its index in [`Snapshot::genres`].
     PlayGenre(usize),
     /// The radio of a track known only by its id, as a `drift://` link gives it.
@@ -209,7 +238,7 @@ pub mod changed {
     pub const VOLUME: u32 = 1 << 4;
     /// Up next.
     pub const UPCOMING: u32 = 1 << 5;
-    /// Search results, songs and playlists.
+    /// Search results: songs, playlists and artists.
     pub const RESULTS: u32 = 1 << 6;
     /// The status line.
     pub const STATUS: u32 = 1 << 7;
@@ -239,6 +268,10 @@ pub mod changed {
     pub const ROW_COVERS: u32 = 1 << 19;
     /// The liked songs played most.
     pub const MOST_PLAYED: u32 = 1 << 20;
+    /// The artist's card, or its loading.
+    pub const ARTIST: u32 = 1 << 21;
+    /// The pictures on it.
+    pub const PICTURES: u32 = 1 << 22;
 }
 
 /// What [`Command::Undo`] would take back, for the window to say.
@@ -278,6 +311,14 @@ pub struct Snapshot {
     pub results: Arc<Vec<Track>>,
     /// Playlists the search found.
     pub playlists: Arc<Vec<Playlist>>,
+    /// Artists the search found.
+    pub artists: Arc<Vec<Tile>>,
+    /// The artist whose card is open; only the name while it loads.
+    pub artist: Option<Arc<Artist>>,
+    /// The card is loading.
+    pub loading_artist: bool,
+    /// The pictures on it by their addresses, while the full window shows.
+    pub pictures: Arc<HashMap<String, Arc<Cover>>>,
     /// The search the results are for.
     pub query: String,
     /// The catalog's sections, then Drift's own.
@@ -346,6 +387,8 @@ pub enum Message {
     Refill,
     /// A cover arrived.
     Cover(String, Option<Arc<Cover>>),
+    /// A picture on an artist's card arrived, by its address.
+    Picture(String, Option<Arc<Cover>>),
     /// The demo's clock.
     Tick,
     /// The update of Drift's own yt-dlp ended.
@@ -404,6 +447,8 @@ pub trait Io {
     fn refill_after(&mut self, delay: Duration);
     /// Fetches a cover; it comes as [`Message::Cover`].
     fn fetch_cover(&mut self, id: &str);
+    /// Fetches a picture of this many pixels a side; it comes as [`Message::Picture`].
+    fn fetch_picture(&mut self, url: &str, side: u32);
     /// Now.
     fn now(&self) -> Instant {
         Instant::now()
@@ -448,6 +493,15 @@ enum GenreStage {
     Page { community: bool },
     /// One of its playlists' songs.
     Playlist,
+}
+
+/// What the request in flight for an artist's card is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArtistStage {
+    /// The song, which links to its artist's page.
+    Song,
+    /// That page.
+    Page,
 }
 
 /// The radio a new playlist or genre takes over from, until that has loaded.
@@ -518,6 +572,8 @@ pub struct Backend<I: Io> {
     mix_request: Option<u64>,
     search_request: Option<u64>,
     playlist_search_request: Option<u64>,
+    artist_search_request: Option<u64>,
+    artist_request: Option<(u64, ArtistStage)>,
     genres_request: Option<u64>,
     genre_request: Option<(u64, GenreStage)>,
 
@@ -539,6 +595,14 @@ pub struct Backend<I: Io> {
     likes_radio: bool,
     results: Vec<Track>,
     playlists: Vec<Playlist>,
+    artists: Vec<Tile>,
+
+    /// The artist whose card is open; only the name while it loads.
+    artist: Option<Arc<Artist>>,
+    /// The pictures on it, by address, while the full window shows.
+    pictures: HashMap<String, Arc<Cover>>,
+    /// Those asked for. One that couldn't be fetched stays here, so it isn't asked for again on this card.
+    asked_pictures: HashSet<String>,
 
     /// The yt-dlp looking for stream links.
     resolving: Option<Run>,
@@ -659,6 +723,8 @@ impl<I: Io> Backend<I> {
             mix_request: None,
             search_request: None,
             playlist_search_request: None,
+            artist_search_request: None,
+            artist_request: None,
             genres_request: None,
             genre_request: None,
             genres: Vec::new(),
@@ -676,6 +742,10 @@ impl<I: Io> Backend<I> {
             likes_radio: false,
             results: Vec::new(),
             playlists: Vec::new(),
+            artists: Vec::new(),
+            artist: None,
+            pictures: HashMap::new(),
+            asked_pictures: HashSet::new(),
             resolving: None,
             missed_links: HashSet::new(),
             direct: true,
@@ -802,6 +872,7 @@ impl<I: Io> Backend<I> {
             }
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
             Message::Cover(id, cover) => self.cover_fetched(id, cover),
+            Message::Picture(url, picture) => self.picture_fetched(url, picture),
             Message::Tick => {
                 self.position = (self.position + 1) % self.duration.max(1);
                 self.emit(changed::POSITION);
@@ -828,6 +899,10 @@ impl<I: Io> Backend<I> {
                 | Command::RemoveQueued(..)
                 | Command::Undo
                 | Command::RowCovers(_)
+                | Command::OpenArtistOf(..)
+                | Command::OpenArtist(..)
+                | Command::OpenFoundArtist(_)
+                | Command::CloseArtist
         );
         if self.demo && !local {
             return;
@@ -839,6 +914,17 @@ impl<I: Io> Backend<I> {
             Command::OpenHome => self.open_home(),
             Command::PlayQuery(query) => self.play_query(&query),
             Command::PlayPlaylist(index) => self.play_playlist(index),
+            Command::OpenArtistOf(id, name) => self.open_artist_of(&id, &name),
+            Command::OpenArtist(id, name) => self.open_artist(&id, &name),
+            Command::OpenFoundArtist(index) => {
+                if let Some(artist) = self.artists.get(index).cloned() {
+                    self.open_artist(&artist.id, &artist.title);
+                }
+            }
+            Command::CloseArtist => self.close_artist(),
+            Command::PlayArtist => self.play_artist(),
+            Command::PlayArtistSong(id) => self.play_artist_song(&id),
+            Command::PlayRelease(id) => self.play_release(&id),
             Command::PlayGenre(index) => self.play_genre(index),
             Command::PlayId(id) => self.play_id(&id),
             Command::Resume => self.resume(),
@@ -963,6 +1049,18 @@ impl<I: Io> Backend<I> {
                 Arc::clone(&previous.playlists)
             } else {
                 Arc::new(self.playlists.clone())
+            },
+            artists: if share(changed::RESULTS) {
+                Arc::clone(&previous.artists)
+            } else {
+                Arc::new(self.artists.clone())
+            },
+            artist: self.artist.clone(),
+            loading_artist: self.artist_request.is_some(),
+            pictures: if share(changed::PICTURES) {
+                Arc::clone(&previous.pictures)
+            } else {
+                Arc::new(self.pictures.clone())
             },
             query: self.query.clone(),
             genres: if share(changed::GENRES) { Arc::clone(&previous.genres) } else { Arc::new(self.genre_sections()) },
@@ -1200,25 +1298,42 @@ impl<I: Io> Backend<I> {
         }
         self.search_request = None;
         self.playlist_search_request = None;
+        self.artist_search_request = None;
         self.set_error("", false);
         self.set_status(&self.tr("Searching…"));
         self.query = query.to_owned();
         self.results.clear();
         self.playlists.clear();
+        self.artists.clear();
         let token = self.token();
         self.search_request = Some(token);
         self.io.post(token, Request::new("search", json!({"query": query, "params": SONGS})));
         let token = self.token();
         self.playlist_search_request = Some(token);
         self.io.post(token, Request::new("search", json!({"query": query, "params": ALL_PLAYLISTS})));
+        let token = self.token();
+        self.artist_search_request = Some(token);
+        // The names of artists depend on the language: "Кино" is "Kino" in English.
+        let request = Request {
+            language: self.names_language(),
+            ..Request::new("search", json!({"query": query, "params": ARTISTS}))
+        };
+        self.io.post(token, request);
     }
 
-    /// Said once both searches are in.
+    /// The language YouTube Music's names are asked for in.
+    fn names_language(&self) -> String {
+        if self.language.is_empty() { "en".to_owned() } else { self.language.clone() }
+    }
+
+    /// Said once all the searches are in.
     fn nothing_found(&mut self) {
         if self.search_request.is_none()
             && self.playlist_search_request.is_none()
+            && self.artist_search_request.is_none()
             && self.results.is_empty()
             && self.playlists.is_empty()
+            && self.artists.is_empty()
         {
             self.set_status(&self.tr("Nothing found."));
         }
@@ -1230,8 +1345,10 @@ impl<I: Io> Backend<I> {
             self.set_status("");
         }
         self.playlist_search_request = None;
+        self.artist_search_request = None;
         self.results.clear();
         self.playlists.clear();
+        self.artists.clear();
         self.emit(changed::RESULTS);
     }
 
@@ -1263,7 +1380,7 @@ impl<I: Io> Backend<I> {
 
     fn fetch_catalog(&mut self) {
         let region = self.catalog_regions.remove(0);
-        let language = if self.language.is_empty() { "en".to_owned() } else { self.language.clone() };
+        let language = self.names_language();
         let token = self.token();
         self.genres_request = Some(token);
         let request = Request {
@@ -1326,6 +1443,145 @@ impl<I: Io> Backend<I> {
     fn play_playlist(&mut self, index: usize) {
         if let Some(playlist) = self.playlists.get(index).cloned() {
             self.start_genre(Genre { title: playlist.title, playlist: playlist.id, ..Genre::default() });
+        }
+    }
+
+    /// Opens an artist's card with only the name on it, in place of the one open.
+    fn show_artist(&mut self, name: &str) {
+        self.set_error("", false);
+        self.artist_request = None;
+        self.artist = Some(Arc::new(Artist { name: name.to_owned(), ..Artist::default() }));
+        self.emit(changed::ARTIST);
+        self.update_pictures();
+    }
+
+    /// A song only has its artist's name; YouTube Music's answer about it links to the page.
+    fn open_artist_of(&mut self, id: &str, name: &str) {
+        if id.is_empty() || id == FILE || name.is_empty() {
+            return;
+        }
+        self.show_artist(name);
+        if self.demo {
+            self.demo_artist(name);
+            return;
+        }
+        let token = self.token();
+        self.artist_request = Some((token, ArtistStage::Song));
+        self.io.post(token, Request::new("next", json!({"videoId": id, "isAudioOnly": true})));
+    }
+
+    fn open_artist(&mut self, id: &str, name: &str) {
+        self.show_artist(name);
+        if self.demo {
+            self.demo_artist(name);
+        } else {
+            self.request_artist(id);
+        }
+    }
+
+    fn request_artist(&mut self, id: &str) {
+        let token = self.token();
+        self.artist_request = Some((token, ArtistStage::Page));
+        let language = self.names_language();
+        self.io.post(token, Request { language, ..Request::new("browse", json!({"browseId": id})) });
+    }
+
+    fn artist_answered(&mut self, stage: ArtistStage, result: Result<Vec<u8>, String>) {
+        let name = self.artist.as_ref().map(|artist| artist.name.clone()).unwrap_or_default();
+        let error = match (stage, result) {
+            (_, Err(e)) => arg(&self.tr("Couldn't load %1: %2"), &[&name, &e]),
+            (ArtistStage::Song, Ok(json)) => {
+                let id = page_of(&simd::parse_track_artists(&json), &name);
+                if !id.is_empty() {
+                    self.request_artist(&id);
+                    return;
+                }
+                arg(&self.tr("YouTube Music has no page for %1."), &[&name])
+            }
+            (ArtistStage::Page, Ok(json)) => {
+                if let Some(artist) = simd::parse_artist(&json) {
+                    self.artist = Some(Arc::new(artist));
+                    self.emit(changed::ARTIST);
+                    self.update_pictures();
+                    return;
+                }
+                arg(&self.tr("YouTube Music has no page for %1."), &[&name])
+            }
+        };
+        self.close_artist();
+        // It has nothing to do with the radio, so the next track to play takes it away.
+        self.set_error(&error, true);
+    }
+
+    fn close_artist(&mut self) {
+        self.artist_request = None;
+        if self.artist.take().is_some() {
+            self.emit(changed::ARTIST);
+            self.update_pictures();
+        }
+    }
+
+    fn play_artist(&mut self) {
+        if let Some(artist) = self.artist.clone() {
+            // Without a playlist there is nothing to play, and `start_genre` does nothing.
+            let (title, playlist) = (artist.name.clone(), artist.playlist.clone());
+            self.start_genre(Genre { title, playlist, ..Genre::default() });
+        }
+    }
+
+    fn play_artist_song(&mut self, id: &str) {
+        let song = self.artist.as_ref().and_then(|artist| artist.songs.iter().find(|song| song.id == id));
+        if let Some(song) = song.cloned() {
+            self.play_song(song);
+        }
+    }
+
+    fn play_release(&mut self, id: &str) {
+        let release = self.artist.as_ref().and_then(|artist| artist.releases.iter().find(|release| release.id == id));
+        if let Some(Tile { id: playlist, title, .. }) = release.cloned() {
+            self.start_genre(Genre { title, playlist, ..Genre::default() });
+        }
+    }
+
+    /// Fetches the pictures the artist's card lacks, and lets go of those it doesn't show now.
+    fn update_pictures(&mut self) {
+        let mut wanted: Vec<(String, u32)> = Vec::new();
+        if self.rows_shown
+            && let Some(artist) = &self.artist
+        {
+            let tiles = artist.releases.iter().chain(&artist.similar);
+            wanted.push((artist.photo.clone(), PHOTO));
+            wanted.extend(tiles.map(|tile| (tile.picture.clone(), crate::net::ROW_COVER)));
+            wanted.retain(|(url, _)| !url.is_empty());
+        }
+        let shows = |url: &String| wanted.iter().any(|(shown, _)| shown == url);
+        let before = self.pictures.len();
+        self.pictures.retain(|url, _| shows(url));
+        self.asked_pictures.retain(shows);
+        if self.pictures.len() != before {
+            self.emit(changed::PICTURES);
+        }
+        for (url, side) in wanted {
+            if !self.asked_pictures.insert(url.clone()) {
+                continue;
+            }
+            if self.demo {
+                // The demo's one cover is every picture.
+                let cover = self.cover.as_ref().map(|(_, cover)| Arc::clone(cover));
+                self.picture_fetched(url, cover);
+            } else {
+                self.io.fetch_picture(&url, side);
+            }
+        }
+    }
+
+    /// A picture came, or couldn't be fetched. One the card doesn't show any more is dropped.
+    fn picture_fetched(&mut self, url: String, picture: Option<Arc<Cover>>) {
+        if let Some(picture) = picture
+            && self.asked_pictures.contains(&url)
+        {
+            self.pictures.insert(url, picture);
+            self.emit(changed::PICTURES);
         }
     }
 
@@ -1676,6 +1932,7 @@ impl<I: Io> Backend<I> {
                 Err(e) => {
                     let error = arg(&self.tr("Couldn't search YouTube Music: %1"), &[&e]);
                     self.set_error(&error, false);
+                    self.emit(changed::RESULTS);
                 }
                 Ok(json) => {
                     self.results = simd::parse_search(&json);
@@ -1691,6 +1948,21 @@ impl<I: Io> Backend<I> {
             }
             self.nothing_found();
             self.emit(changed::RESULTS);
+        } else if self.artist_search_request == Some(token) {
+            self.artist_search_request = None;
+            // An extra too. The window opens the first list to come, which is to be the songs'.
+            if let Ok(json) = result {
+                self.artists = simd::parse_artists(&json);
+            }
+            self.nothing_found();
+            if self.search_request.is_none() {
+                self.emit(changed::RESULTS);
+            }
+        } else if let Some((pending, stage)) = self.artist_request
+            && pending == token
+        {
+            self.artist_request = None;
+            self.artist_answered(stage, result);
         } else if self.genres_request == Some(token) {
             self.catalog_loaded(result);
         } else if let Some((pending, stage)) = self.genre_request
@@ -1810,6 +2082,7 @@ impl<I: Io> Backend<I> {
     fn show_row_covers(&mut self, on: bool) {
         self.rows_shown = on;
         self.update_row_covers();
+        self.update_pictures();
     }
 
     fn add_row_cover(&mut self, id: String, whole: &Cover) {
@@ -2858,6 +3131,29 @@ impl<I: Io> Backend<I> {
         }
     }
 
+    /// A made-up card.
+    fn demo_artist(&mut self, name: &str) {
+        let releases = [
+            ("First light", "2024"),
+            ("A rather long name for an album (Expanded Edition)", "2021"),
+            ("Ночь", "2019"),
+            ("Demo tapes", "2016"),
+            ("Tomorrow", "Single • 2026"),
+        ];
+        let songs = ["Waka Waka", "Группа крови", "夜に駆ける", "Dynamite", "Plastic Love"];
+        self.artist = Some(Arc::new(Artist {
+            name: name.to_owned(),
+            details: "20.1M monthly audience".into(),
+            photo: "photo".into(),
+            playlist: "demo".into(),
+            songs: songs.iter().map(|title| Track::new(format!("demo {title}"), *title, name)).collect(),
+            releases: releases.iter().map(|(title, details)| demo_tile("release", title, details)).collect(),
+            similar: self.artists.iter().filter(|artist| artist.title != name).take(6).cloned().collect(),
+        }));
+        self.emit(changed::ARTIST);
+        self.update_pictures();
+    }
+
     /// Made-up tracks in several scripts and a clock, with no mpv and no network, for measuring the window.
     pub fn demo(&mut self, cover: Option<Arc<Cover>>) {
         self.demo = true;
@@ -2895,6 +3191,7 @@ impl<I: Io> Backend<I> {
                 details: format!("Drift • {}K views", 10 + i * 7),
             })
             .collect();
+        self.artists = titles.iter().map(|(_, artist)| demo_tile("artist", artist, "1.2M monthly audience")).collect();
         self.query = "demo".into();
         // The newest like last, each with its plays, so that Home's order isn't the Liked tab's.
         for (i, plays) in [(12, 4), (9, 0), (7, 11), (6, 0), (4, 2), (3, 7), (8, 0), (5, 9), (2, 1), (0, 3)] {
@@ -2941,6 +3238,12 @@ impl<I: Io> Backend<I> {
         self.history.push(track(40));
         self.emit(u32::MAX);
     }
+}
+
+/// A made-up release or artist.
+fn demo_tile(kind: &str, title: &str, details: &str) -> Tile {
+    let id = format!("{kind} {title}");
+    Tile { picture: id.clone(), id, title: title.into(), details: details.into() }
 }
 
 /// Observers of every new snapshot, called on the engine's thread.
@@ -3140,6 +3443,14 @@ impl Io for RealIo {
         self.post_back(move || {
             let cover = crate::net::cover(&id);
             Message::Cover(id, cover)
+        });
+    }
+
+    fn fetch_picture(&mut self, url: &str, side: u32) {
+        let url = url.to_owned();
+        self.post_back(move || {
+            let picture = crate::net::picture(&url, side);
+            Message::Picture(url, picture)
         });
     }
 }

@@ -20,6 +20,8 @@ struct FakeIo {
     /// How far a test moved the clock on.
     elapsed: Duration,
     covers: Vec<String>,
+    /// The pictures of artists' cards.
+    pictures: Vec<(String, u32)>,
     loads: Vec<String>,
     /// The last load was to wait paused.
     loaded_paused: bool,
@@ -84,6 +86,9 @@ impl Io for FakeIo {
     }
     fn fetch_cover(&mut self, id: &str) {
         self.covers.push(id.to_owned());
+    }
+    fn fetch_picture(&mut self, url: &str, side: u32) {
+        self.pictures.push((url.to_owned(), side));
     }
     fn now(&self) -> Instant {
         Instant::now() + self.elapsed
@@ -1645,13 +1650,22 @@ fn resumes_a_genre_stream() {
 }
 
 #[test]
-fn search_lists_songs_and_playlists() {
+fn search_lists_songs_playlists_and_artists() {
     let mut backend = fresh(&settings());
+    backend.command(Command::SetLanguage("ru".into()));
     backend.command(Command::Submit(" waka waka ".into()));
     assert_eq!(backend.status(), "Searching…");
-    assert_eq!(backend.io().posts.len(), 2);
-    assert_eq!(backend.io().posts[0].1.body["query"], "waka waka");
-    let (songs, playlists) = (backend.io().posts[0].0, backend.io().posts[1].0);
+    assert_eq!(backend.io().posts.len(), 3);
+    for (_, request) in &backend.io().posts {
+        assert_eq!(request.body["query"], "waka waka");
+    }
+    // Artists are named as the user knows them.
+    assert_eq!(backend.io().posts[2].1.language, "ru");
+    let [songs, playlists, artists] = [0, 1, 2].map(|i| backend.io().posts[i].0);
+    // Artists that come first wait for the songs, as the window opens the first list there is.
+    backend.take_changes();
+    backend.handle(Message::Reply(artists, Ok(b"{}".to_vec())));
+    assert_eq!(backend.take_changes() & changed::RESULTS, 0);
     backend.handle(Message::Reply(songs, Ok(b"{}".to_vec())));
     assert!(backend.status().is_empty());
     backend.handle(Message::Reply(playlists, Ok(b"{}".to_vec())));
@@ -2658,7 +2672,7 @@ fn a_stream_that_goes_bad_goes_on_from_where_it_was() {
 fn a_search_left_behind_does_not_bring_its_results() {
     let mut backend = playing();
     backend.command(Command::Submit("foo".into()));
-    let songs = backend.io().posts.len() - 2;
+    let songs = backend.io().posts.len() - 3;
     let token = backend.io().posts[songs].0;
     backend.command(Command::PlayQuery("phonk".into()));
     backend.take_changes();
@@ -2669,4 +2683,185 @@ fn a_search_left_behind_does_not_bring_its_results() {
     backend.command(Command::Submit("foo".into()));
     backend.command(Command::ClearResults);
     assert!(backend.status().is_empty());
+}
+
+/// The song's answer, linking to its artist's page; "" for a song whose artist has none.
+fn song_of(page: &str) -> Vec<u8> {
+    let kind = if page.is_empty() { "USER_CHANNEL" } else { "ARTIST" };
+    let config = json!({"browseEndpointContextMusicConfig": {"pageType": format!("MUSIC_PAGE_TYPE_{kind}")}});
+    let link = json!({"browseEndpoint": {"browseId": page, "browseEndpointContextSupportedConfigs": config}});
+    let byline = json!({"runs": [{"text": "Кино", "navigationEndpoint": link}]});
+    json!({"a": {"playlistPanelVideoRenderer": {"longBylineText": byline}}}).to_string().into_bytes()
+}
+
+/// An artist's page with a photo, the top song "t", the release "OLAKr" and the similar artist "UCb".
+fn artist_page(name: &str) -> Vec<u8> {
+    let text = |text: &str| json!({"runs": [{"text": text}]});
+    let thumbnail = |url: &str| json!({"thumbnails": [{"url": url}]});
+    let column = |s: &str| json!({"musicResponsiveListItemFlexColumnRenderer": {"text": text(s)}});
+    let card = |title: &str, page: &str, playlist: &str| {
+        json!({"musicTwoRowItemRenderer": {
+            "title": text(title),
+            "navigationEndpoint": {"browseEndpoint": {"browseId": page}},
+            "thumbnailRenderer": thumbnail(&format!("https://p/{title}")),
+            "thumbnailOverlay": {"watchPlaylistEndpoint": {"playlistId": playlist}},
+        }})
+    };
+    let song = json!({"playlistItemData": {"videoId": "t"}, "flexColumns": [column("Top"), column(name)]});
+    json!({
+        "header": {"musicImmersiveHeaderRenderer": {
+            "title": text(name),
+            "thumbnail": thumbnail("https://p/photo"),
+            "playButton": {"watchEndpoint": {"playlistId": "RDAOx"}},
+        }},
+        "contents": [
+            {"musicShelfRenderer": {"contents": [{"musicResponsiveListItemRenderer": song}]}},
+            {"musicCarouselShelfRenderer": {"contents": [card("Album", "MPREb_r", "OLAKr")]}},
+            {"musicCarouselShelfRenderer": {"contents": [card("Other", "UCb", "")]}},
+        ],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+impl Backend<FakeIo> {
+    /// YouTube Music answers the last request.
+    fn answer_last(&mut self, json: Vec<u8>) {
+        let token = self.io.posts.last().expect("a request").0;
+        self.handle(Message::Reply(token, Ok(json)));
+    }
+
+    /// The name on the artist's card, and whether it still loads.
+    fn card(&self) -> Option<(String, bool)> {
+        let view = self.view();
+        view.artist.map(|artist| (artist.name.clone(), view.loading_artist))
+    }
+}
+
+/// A card of "Кино", loaded.
+fn with_card() -> Backend<FakeIo> {
+    let mut backend = playing();
+    backend.command(Command::RowCovers(true));
+    backend.command(Command::OpenArtist("UCa".into(), "Кино".into()));
+    backend.answer_last(artist_page("Кино"));
+    backend
+}
+
+#[test]
+fn a_song_leads_to_its_artists_card() {
+    let mut backend = playing();
+    backend.command(Command::SetLanguage("ru".into()));
+    backend.command(Command::OpenArtistOf("v".into(), "Kino".into()));
+    assert_eq!(backend.card(), Some(("Kino".into(), true)));
+    let asked = backend.io().posts.last().unwrap().1.clone();
+    assert_eq!((asked.endpoint, &asked.body["videoId"]), ("next", &json!("v")));
+    backend.answer_last(song_of("UCa"));
+    assert_eq!(backend.card(), Some(("Kino".into(), true)));
+    let asked = backend.io().posts.last().unwrap().1.clone();
+    assert_eq!((asked.endpoint, &asked.body["browseId"], asked.language.as_str()), ("browse", &json!("UCa"), "ru"));
+    backend.answer_last(artist_page("Кино"));
+    assert_eq!(backend.card(), Some(("Кино".into(), false)));
+    // The radio plays on.
+    assert_eq!(backend.current().id, "a");
+    backend.command(Command::CloseArtist);
+    assert_eq!(backend.card(), None);
+    // Without a name or a video there is no artist to look for.
+    let asked = backend.io().posts.len();
+    for (id, name) in [("v", ""), ("", "Kino"), (FILE, "Kino")] {
+        backend.command(Command::OpenArtistOf(id.into(), name.into()));
+    }
+    assert_eq!((backend.card(), backend.io().posts.len()), (None, asked));
+}
+
+#[test]
+fn an_answer_for_another_card_is_dropped() {
+    let mut backend = playing();
+    backend.command(Command::OpenArtist("UCa".into(), "A".into()));
+    let first = backend.io().posts.last().unwrap().0;
+    backend.command(Command::OpenArtist("UCb".into(), "B".into()));
+    backend.handle(Message::Reply(first, Ok(artist_page("A"))));
+    assert_eq!(backend.card(), Some(("B".into(), true)));
+    backend.command(Command::CloseArtist);
+    backend.answer_last(artist_page("B"));
+    assert_eq!(backend.card(), None);
+}
+
+#[test]
+fn a_card_that_cannot_load_closes_and_says_why() {
+    let mut backend = playing();
+    let open = Command::OpenArtistOf("v".into(), "Кино".into());
+    backend.command(open.clone());
+    backend.fail_last();
+    assert_eq!((backend.card(), backend.error()), (None, "Couldn't load Кино: Connection refused"));
+    // An uploader's channel, and a page that turns out to be one.
+    backend.command(open.clone());
+    assert_eq!(backend.error(), "");
+    backend.answer_last(song_of(""));
+    assert_eq!((backend.card(), backend.error()), (None, "YouTube Music has no page for Кино."));
+    backend.command(open);
+    backend.answer_last(song_of("UCa"));
+    backend.answer_last(b"{}".to_vec());
+    assert_eq!((backend.card(), backend.error()), (None, "YouTube Music has no page for Кино."));
+}
+
+#[test]
+fn the_card_plays_the_artist_a_release_and_a_song() {
+    for (command, genre, playlist) in
+        [(Command::PlayArtist, "Кино", "RDAOx"), (Command::PlayRelease("OLAKr".into()), "Album", "OLAKr")]
+    {
+        let mut backend = with_card();
+        backend.command(command);
+        assert_eq!(backend.genre(), genre);
+        let asked = &backend.io().posts.last().unwrap().1;
+        assert_eq!((asked.endpoint, &asked.body["playlistId"]), ("next", &json!(playlist)));
+        assert_eq!(backend.card(), Some(("Кино".into(), false)));
+    }
+    let mut backend = with_card();
+    backend.command(Command::PlayArtistSong("t".into()));
+    assert!(backend.view().chain);
+    assert_eq!(backend.io().posts.last().unwrap().1.body["videoId"], "t");
+    // What isn't on the card does nothing.
+    let asked = backend.io().posts.len();
+    backend.command(Command::PlayArtistSong("gone".into()));
+    backend.command(Command::PlayRelease("gone".into()));
+    backend.command(Command::CloseArtist);
+    backend.command(Command::PlayArtist);
+    assert_eq!(backend.io().posts.len(), asked);
+}
+
+#[test]
+fn the_cards_pictures_are_kept_while_it_shows() {
+    let cover = || Some(Arc::new(Cover { side: 1, rgba: vec![255; 4] }));
+    let mut backend = with_card();
+    let small = crate::net::ROW_COVER;
+    let asked = [("https://p/photo", PHOTO), ("https://p/Album", small), ("https://p/Other", small)];
+    let asked = asked.map(|(url, side)| (url.to_owned(), side));
+    assert_eq!(backend.io().pictures, asked);
+    backend.handle(Message::Picture("https://p/photo".into(), cover()));
+    backend.handle(Message::Picture("https://p/Album".into(), None)); // not asked for again
+    backend.command(Command::RowCovers(true));
+    assert_eq!(backend.io().pictures.len(), 3);
+    assert_eq!(backend.view().pictures.len(), 1);
+    // The window is closed: they go, and so does one that comes late.
+    backend.command(Command::RowCovers(false));
+    backend.handle(Message::Picture("https://p/Other".into(), cover()));
+    assert!(backend.view().pictures.is_empty());
+    backend.command(Command::RowCovers(true));
+    assert_eq!(backend.io().pictures.len(), 6);
+    backend.handle(Message::Picture("https://p/photo".into(), cover()));
+    backend.command(Command::CloseArtist);
+    assert!(backend.view().pictures.is_empty());
+}
+
+#[test]
+fn the_artist_pressed_is_found_among_the_songs() {
+    let artists = [("Simon & Garfunkel", "UCa"), ("Кино", "UCb"), ("Кин", "UCc"), ("No page", "")];
+    let artists = artists.map(|(name, page)| (name.to_owned(), page.to_owned()));
+    for (name, page) in
+        [("Кино", "UCb"), ("кин", "UCc"), ("Simon", "UCa"), ("Garfunkel", "UCa"), ("No page", ""), ("KinoVEVO", "UCa")]
+    {
+        assert_eq!(page_of(&artists, name), page, "{name}");
+    }
+    assert_eq!(page_of(&artists[3..], "Other"), "");
+    assert_eq!(page_of(&[], "Other"), "");
 }

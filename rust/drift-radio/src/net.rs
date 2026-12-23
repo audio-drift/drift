@@ -97,6 +97,28 @@ pub fn cover(id: &str) -> Option<Arc<Cover>> {
     decode_cover(&cover_jpeg(id)?)
 }
 
+/// The address of a picture from YouTube Music's answers at this many pixels a side, cropped square around what
+/// matters in it. One from elsewhere than its picture servers comes as it is.
+fn sized(url: &str, side: u32) -> String {
+    let host = url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or_default();
+    match url.rsplit_once('=') {
+        Some((base, _)) if host.ends_with(".googleusercontent.com") || host.ends_with(".ggpht.com") => {
+            format!("{base}=w{side}-h{side}-p-l90-rj")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// An artist's photo or a release's cover, square, at about this many pixels a side.
+pub fn picture(url: &str, side: u32) -> Option<Arc<Cover>> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let bytes = agent().get(&sized(url, side)).call().ok()?.body_mut().read_to_vec().ok()?;
+    let picture = decode_cover(&bytes)?;
+    Some(if side <= ROW_COVER { Arc::new(shrink(&picture)) } else { picture })
+}
+
 /// Decodes a JPEG and crops its middle square.
 pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
@@ -133,6 +155,47 @@ pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_asked_for_in_its_size() {
+        for (url, asked) in [
+            (
+                "https://yt3.googleusercontent.com/a-b=w540-h225-p-l90-rj",
+                "https://yt3.googleusercontent.com/a-b=w96-h96-p-l90-rj",
+            ),
+            ("https://yt3.ggpht.com/ytc/x=w750-h312-l90-rj-dcgaCSyDwH", "https://yt3.ggpht.com/ytc/x=w96-h96-p-l90-rj"),
+            ("https://yt3.ggpht.com/ytc/x", "https://yt3.ggpht.com/ytc/x"),
+            ("https://i.ytimg.com/vi/x/hq720.jpg?sqp=a&rs=b", "https://i.ytimg.com/vi/x/hq720.jpg?sqp=a&rs=b"),
+        ] {
+            assert_eq!(sized(url, 96), asked);
+        }
+        assert!(picture("http://yt3.ggpht.com/x", 96).is_none());
+    }
+
+    /// Against YouTube Music itself: from a song to its artist's page and the pictures there.
+    #[test]
+    #[ignore = "needs the network"]
+    fn youtube_gives_an_artist() {
+        let ask = |endpoint, body| post(&Request::new(endpoint, body)).expect("an answer");
+        let artists =
+            drift_core::parse_track_artists(&ask("next", json!({"videoId": "Z4jQ4hZfk00", "isAudioOnly": true})));
+        let page = &artists.first().expect("an artist of the song").1;
+        let four =
+            drift_core::parse_track_artists(&ask("next", json!({"videoId": "GnUBDp3NWj8", "isAudioOnly": true})));
+        assert_eq!(four.len(), 4, "{four:?}");
+        assert!(four.iter().all(|(_, page)| page.starts_with("UC")), "{four:?}");
+        let artist = drift_core::parse_artist(&ask("browse", json!({"browseId": page}))).expect("an artist");
+        assert_eq!((artist.name.as_str(), artist.songs.len()), ("Kino", 5));
+        assert!(!artist.details.is_empty() && !artist.releases.is_empty() && !artist.similar.is_empty());
+        assert_eq!(picture(&artist.photo, 240).expect("a photo").side, 240);
+        for tile in artist.releases.iter().chain(&artist.similar) {
+            assert!(picture(&tile.picture, ROW_COVER).is_some_and(|p| p.side <= ROW_COVER), "{tile:?}");
+        }
+        for playlist in [&artist.playlist, &artist.releases[0].id] {
+            let songs = drift_core::parse_radio(&ask("next", json!({"playlistId": playlist, "isAudioOnly": true})));
+            assert!(songs.len() > 3, "{playlist}: {songs:?}");
+        }
+    }
 
     #[test]
     fn a_cover_shrinks_to_a_row_and_never_grows() {
