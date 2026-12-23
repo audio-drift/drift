@@ -53,6 +53,8 @@ export struct LikedRow {
     artist: string,
     singers: [Singer],
     length: string,
+    // How many of the liked artists this row holds, instead of a song; four in all such rows but the last.
+    artists: int,
 }
 
 export struct GenreButton {
@@ -412,10 +414,12 @@ component Tip inherits Rectangle {
     in property <int> align;
     // The control's width, to line up with it.
     in property <length> anchor-width;
+    // How far down it shows, under a control with no room above; 0 for over it.
+    in property <length> below;
     property <bool> shown;
 
     x: root.align < 0 ? 0 : root.align > 0 ? root.anchor-width - self.width : (root.anchor-width - self.width) / 2;
-    y: -self.height - 6px;
+    y: root.below > 0px ? root.below : -self.height - 6px;
     width: tip-row.preferred-width;
     height: tip-row.preferred-height;
     visible: root.shown && root.hovering && root.text != "";
@@ -467,6 +471,7 @@ component IconButton inherits Rectangle {
     in property <int> tip-align;
     // No hint over it, where there is no room for one.
     in property <bool> quiet;
+    in property <bool> tip-below;
     callback clicked;
 
     property <color> ink: !root.enabled ? Theme.disabled : root.primary ? Theme.accent-foreground : root.active ? root.active-color : Theme.text;
@@ -512,11 +517,12 @@ component IconButton inherits Rectangle {
         key: root.key;
         align: root.tip-align;
         anchor-width: root.width;
+        below: root.tip-below ? root.height + 6px : 0px;
         hovering: touch.has-hover;
     }
 }
 
-// The current track's heart, filled once it is liked.
+// The current track's heart, filled once it is liked; with a tip of its own, the heart of the artist on the card.
 component HeartButton inherits IconButton {
     in property <bool> liked;
 
@@ -780,7 +786,7 @@ component ArtistLinks inherits Rectangle {
     }
 }
 
-// A liked song on Home, to play endless radio like it, or a release or an artist on an artist's card.
+// A liked song on Home, to play endless radio like it, a release or an artist on an artist's card, or a liked artist.
 component HomeCard inherits Rectangle {
     in property <HomeSong> song;
     // The songs have just changed places, and a press now was meant for the one that was here before.
@@ -830,7 +836,7 @@ component HomeCard inherits Rectangle {
                 text: root.song.title;
                 overflow: elide;
             }
-            Label {
+            if root.song.artist != "": Label {
                 text: root.song.artist;
                 font-size: 13px;
                 color: Theme.text-muted;
@@ -1057,7 +1063,10 @@ export component MainWindow inherits Window {
     // The track playing is liked, and the liked songs lead the radio.
     in property <bool> liked;
     in property <bool> likes-radio;
+    // The rows of the Liked tab: the liked artists, then the songs.
     in property <[LikedRow]> likes;
+    in property <[HomeSong]> liked-artists;
+    in property <bool> has-likes;
     // Those played most, on Home.
     in property <[HomeSong]> most-played;
     in property <string> status;
@@ -1086,6 +1095,7 @@ export component MainWindow inherits Window {
     in property <bool> card-has-photo;
     in property <image> card-photo;
     in property <bool> card-plays;
+    in property <bool> card-liked;
     in property <[LikedRow]> card-songs;
     in property <[HomeSong]> card-releases;
     in property <[HomeSong]> card-similar;
@@ -1138,6 +1148,8 @@ export component MainWindow inherits Window {
     callback open-artist(string, string);
     callback open-found-artist(int);
     callback close-artist;
+    // Likes the artist on the card, or takes the like back.
+    callback toggle-artist-like;
     callback play-artist;
     callback play-artist-song(string);
     callback play-release(string);
@@ -2070,15 +2082,16 @@ export component MainWindow inherits Window {
                         min-height: 36px;
                         Label {
                             horizontal-stretch: 1;
-                            text: root.likes.length == 0
-                                ? Tr.tr("Press H or the heart while a track plays to keep it here")
-                                : Tr.tr("Pick a song to play endless radio like it");
+                            text: root.likes.length == 0 ? Tr.tr("Press H or the heart while a track plays to keep it here")
+                                : !root.has-likes ? Tr.tr("Pick an artist to see their songs and albums")
+                                : root.liked-artists.length == 0 ? Tr.tr("Pick a song to play endless radio like it")
+                                : Tr.tr("An artist opens their card, a song plays radio like it");
                             font-size: 13px;
                             color: Theme.text-muted;
                             overflow: elide;
                         }
                         // The liked songs take turns, each followed by a few like it.
-                        if root.likes.length > 0: Button {
+                        if root.has-likes: Button {
                             flat: true;
                             highlighted: true;
                             text: Tr.tr("Radio from all of them");
@@ -2091,46 +2104,59 @@ export component MainWindow inherits Window {
 
                     ListView {
                         vertical-stretch: 1;
-                        for row in root.likes: Rectangle {
+                        for row[index] in root.likes: Rectangle {
                             height: 48px;
-                            border-radius: min(4px, Theme.radius);
-                            background: liked-touch.has-hover || liked-artist.hovered || remove.hovered ? Theme.hover-soft : transparent;
-                            liked-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.play-liked(row.id);
-                                    root.open(Section.up-next);
+
+                            for column in row.artists: HomeCard {
+                                x: column * (self.width + 8px);
+                                width: (parent.width - 24px) / 4;
+                                song: root.liked-artists[index * 4 + column];
+                                clicked(id) => {
+                                    root.open-artist(id, self.song.title);
+                                    root.show-artist();
                                 }
                             }
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                spacing: 12px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    Label {
-                                        text: row.title;
-                                        overflow: elide;
+
+                            if row.artists == 0: Rectangle {
+                                border-radius: min(4px, Theme.radius);
+                                background: liked-touch.has-hover || liked-artist.hovered || remove.hovered ? Theme.hover-soft : transparent;
+                                liked-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.play-liked(row.id);
+                                        root.open(Section.up-next);
                                     }
-                                    liked-artist := ArtistLinks {
-                                        singers: row.singers;
-                                        font-size: 13px;
-                                        clicked(name) => {
-                                            root.open-artist-of(row.id, name);
-                                            root.show-artist();
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Label {
+                                            text: row.title;
+                                            overflow: elide;
+                                        }
+                                        liked-artist := ArtistLinks {
+                                            singers: row.singers;
+                                            font-size: 13px;
+                                            clicked(name) => {
+                                                root.open-artist-of(row.id, name);
+                                                root.show-artist();
+                                            }
                                         }
                                     }
-                                }
-                                Label {
-                                    text: row.length;
-                                    color: Theme.text-faint;
-                                }
-                                remove := CloseButton {
-                                    // The row's height, so a click just off the cross doesn't play the song.
-                                    height: 48px;
-                                    accessible-label: Tr.arg("Remove %1 from Liked", row.title);
-                                    clicked => { root.unlike(row.id); }
+                                    Label {
+                                        text: row.length;
+                                        color: Theme.text-faint;
+                                    }
+                                    remove := CloseButton {
+                                        // The row's height, so a click just off the cross doesn't play the song.
+                                        height: 48px;
+                                        accessible-label: Tr.arg("Remove %1 from Liked", row.title);
+                                        clicked => { root.unlike(row.id); }
+                                    }
                                 }
                             }
                         }
@@ -2180,6 +2206,18 @@ export component MainWindow inherits Window {
                                     font-size: 13px;
                                     color: Theme.text-muted;
                                     overflow: elide;
+                                }
+                            }
+                            if !root.card-loading: VerticalLayout {
+                                alignment: center;
+                                padding-right: root.card-plays ? 0px : 10px;
+                                HeartButton {
+                                    liked: root.card-liked;
+                                    tip: root.card-liked ? Tr.tr("Remove this artist from Liked") : Tr.tr("Like this artist");
+                                    key: "";
+                                    tip-align: 1;
+                                    tip-below: true;
+                                    clicked => { root.toggle-artist-like(); }
                                 }
                             }
                             // Mostly the artist's own songs take turns, each followed by a couple like it.

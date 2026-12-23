@@ -34,6 +34,10 @@ singles, and similar artists. "Play" is a radio of mostly their own songs, a
 release plays as a playlist does, and a song starts endless radio like it. A
 search finds artists too, under Artists.
 
+The heart on an artist's card likes the artist: they come first under Liked,
+and a click opens their card again. They are kept in `artists.json`, beside
+`likes.json`, and change nothing in what the radio picks.
+
 Drift opens on Home, with up to eight liked songs, those played most first: a
 click starts endless radio like one, and "Play all" is the radio from all of
 them. A liked song counts as played once half of it, or four minutes, has been

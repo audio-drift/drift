@@ -2837,18 +2837,18 @@ fn the_cards_pictures_are_kept_while_it_shows() {
     let asked = [("https://p/photo", PHOTO), ("https://p/Album", small), ("https://p/Other", small)];
     let asked = asked.map(|(url, side)| (url.to_owned(), side));
     assert_eq!(backend.io().pictures, asked);
-    backend.handle(Message::Picture("https://p/photo".into(), cover()));
-    backend.handle(Message::Picture("https://p/Album".into(), None)); // not asked for again
+    backend.handle(Message::Picture(("https://p/photo".into(), PHOTO), cover()));
+    backend.handle(Message::Picture(("https://p/Album".into(), small), None)); // not asked for again
     backend.command(Command::RowCovers(true));
     assert_eq!(backend.io().pictures.len(), 3);
     assert_eq!(backend.view().pictures.len(), 1);
     // The window is closed: they go, and so does one that comes late.
     backend.command(Command::RowCovers(false));
-    backend.handle(Message::Picture("https://p/Other".into(), cover()));
+    backend.handle(Message::Picture(("https://p/Other".into(), small), cover()));
     assert!(backend.view().pictures.is_empty());
     backend.command(Command::RowCovers(true));
     assert_eq!(backend.io().pictures.len(), 6);
-    backend.handle(Message::Picture("https://p/photo".into(), cover()));
+    backend.handle(Message::Picture(("https://p/photo".into(), PHOTO), cover()));
     backend.command(Command::CloseArtist);
     assert!(backend.view().pictures.is_empty());
 }
@@ -2864,4 +2864,104 @@ fn the_artist_pressed_is_found_among_the_songs() {
     }
     assert_eq!(page_of(&artists[3..], "Other"), "");
     assert_eq!(page_of(&[], "Other"), "");
+}
+
+fn artist(id: &str, name: &str) -> Tile {
+    Tile { id: id.into(), title: name.into(), details: String::new(), picture: format!("https://p/{id}") }
+}
+
+fn liked_artists(artists: &[Tile]) -> LikedArtists {
+    let mut liked = LikedArtists::default();
+    artists.iter().rev().for_each(|artist| liked.toggle(artist.clone()));
+    liked
+}
+
+#[test]
+fn the_artist_on_the_card_is_liked() {
+    let mut backend = with_card();
+    backend.take_changes();
+    backend.command(Command::ToggleArtistLike);
+    // The card stays as it is, so nothing on it is taken for another artist's.
+    assert_eq!(backend.take_changes(), changed::LIKED_ARTISTS);
+    let kino = Tile { picture: "https://p/photo".into(), ..artist("UCa", "Кино") };
+    let view = backend.view();
+    assert!(view.artist_liked);
+    assert_eq!(*view.liked_artists, [kino]);
+    // The songs' likes have nothing to do with it, nor has the radio.
+    assert!(view.likes.is_empty() && !view.liked);
+    assert_eq!(backend.current().id, "a");
+
+    // Another's card isn't liked, and while it loads there is nothing to like.
+    backend.command(Command::OpenArtist("UCb".into(), "B".into()));
+    backend.command(Command::ToggleArtistLike);
+    assert!(!backend.view().artist_liked);
+    assert_eq!(backend.view().liked_artists.len(), 1);
+    backend.answer_last(artist_page("B"));
+    assert!(!backend.view().artist_liked);
+    backend.command(Command::ToggleArtistLike);
+    let names = |view: &Snapshot| view.liked_artists.iter().map(|artist| artist.title.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&backend.view()), ["B", "Кино"]);
+
+    // Found by a song this time, the first one is liked still, and the heart takes that back.
+    backend.command(Command::OpenArtistOf("v".into(), "Кино".into()));
+    backend.answer_last(song_of("UCa"));
+    backend.answer_last(artist_page("Кино"));
+    assert!(backend.view().artist_liked);
+    backend.command(Command::ToggleArtistLike);
+    assert_eq!(names(&backend.view()), ["B"]);
+    backend.command(Command::CloseArtist);
+    backend.command(Command::ToggleArtistLike);
+    assert_eq!(names(&backend.view()), ["B"]);
+}
+
+#[test]
+fn a_liked_artist_is_named_as_their_page_is() {
+    let mut backend = playing();
+    backend.set_liked_artists(liked_artists(&[artist("UCb", "B"), artist("UCa", "Kino")]));
+    backend.command(Command::OpenArtist("UCa".into(), "Kino".into()));
+    backend.answer_last(artist_page("Кино"));
+    let kino = Tile { picture: "https://p/photo".into(), ..artist("UCa", "Кино") };
+    assert_eq!(*backend.view().liked_artists, [artist("UCb", "B"), kino]);
+}
+
+#[test]
+fn liked_artists_photos_come_a_few_at_once() {
+    let cover = Arc::new(Cover { side: 1, rgba: vec![255; 4] });
+    let small = crate::net::ROW_COVER;
+    let artists: Vec<_> = (0..60).map(|i| artist(&format!("UC{i}"), "X")).collect();
+    let mut backend = playing();
+    backend.set_liked_artists(liked_artists(&artists));
+    assert!(backend.io().pictures.is_empty()); // no window yet
+    backend.command(Command::RowCovers(true));
+    assert_eq!(backend.io().pictures.len(), PICTURES_AT_ONCE);
+    // One that can't be fetched makes room for the next too.
+    for i in 0..60 {
+        let picture = (i != 3).then(|| Arc::clone(&cover));
+        backend.handle(Message::Picture((format!("https://p/UC{i}"), small), picture));
+    }
+    let asked: Vec<_> = artists.iter().map(|artist| (artist.picture.clone(), small)).collect();
+    assert_eq!(backend.io().pictures, asked);
+    assert_eq!(backend.view().pictures.len(), 59);
+    assert!(backend.view().picture("https://p/UC0", small).is_some());
+
+    // A card has the same photo larger, and closing it leaves the small one.
+    backend.command(Command::OpenArtist("UCa".into(), "Кино".into()));
+    backend.answer_last(artist_page("Кино"));
+    backend.command(Command::ToggleArtistLike);
+    for side in [PHOTO, small] {
+        assert!(backend.io().pictures.contains(&("https://p/photo".into(), side)));
+        backend.handle(Message::Picture(("https://p/photo".into(), side), Some(Arc::clone(&cover))));
+    }
+    backend.command(Command::CloseArtist);
+    let view = backend.view();
+    assert!(view.picture("https://p/photo", small).is_some() && view.picture("https://p/photo", PHOTO).is_none());
+
+    // Hidden while some are underway, those aren't asked for twice.
+    backend.command(Command::RowCovers(false));
+    assert!(backend.view().pictures.is_empty());
+    backend.command(Command::RowCovers(true));
+    let asked = backend.io().pictures.len();
+    backend.command(Command::RowCovers(false));
+    backend.command(Command::RowCovers(true));
+    assert_eq!(backend.io().pictures.len(), asked);
 }

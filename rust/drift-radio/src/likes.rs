@@ -1,7 +1,8 @@
 //! The liked songs: kept in `likes.json` beside the settings, newest first,
 //! as a list of `{"id", "title", "artist", "duration", "plays"}`, the last left
 //! out at 0. A file of their own, as the settings are written whole on every
-//! track and the likes only grow.
+//! track and the likes only grow. The liked artists are kept the same way in
+//! `artists.json`, as a list of `{"id", "name", "photo"}`.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -10,16 +11,66 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use drift_core::Track;
+use drift_core::{Tile, Track};
 use serde_json::{Value, json};
 
 use crate::{log, settings};
 
+/// A list in a file beside the settings, written whole on every change; without a path, for the demo and tests, never.
+#[derive(Debug, Default)]
+struct Store(Option<PathBuf>);
+
+impl Store {
+    /// The list kept in this file, empty if it doesn't exist yet. One that isn't a list is set aside as
+    /// `<name>.broken`, not written over. One out of reach is left alone, and this run's list isn't saved.
+    fn open(path: &Path) -> (Self, Vec<Value>) {
+        let name = path.file_name().unwrap_or_default().display();
+        let unsaved = |error: &std::io::Error| {
+            log::note("likes", &format!("can't open {name}, so likes won't be saved: {error}"));
+            (Self::default(), Vec::new())
+        };
+        let items = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Array(items)) => items,
+                _ => {
+                    log::note("likes", &format!("{name} is broken, starting afresh; it is kept as {name}.broken"));
+                    if let Err(e) = std::fs::rename(path, path.with_extension("json.broken")) {
+                        return unsaved(&e);
+                    }
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(e) => return unsaved(&e),
+        };
+        (Self(Some(path.to_owned())), items)
+    }
+
+    fn save<T>(&self, list: &[T], item: impl Fn(&T) -> Value) {
+        let Some(path) = &self.0 else { return };
+        if let Err(e) = Self::write(path, &list.iter().map(item).collect::<Vec<_>>()) {
+            log::note("likes", &format!("couldn't save {}: {e}", path.file_name().unwrap_or_default().display()));
+        }
+    }
+
+    /// By a temporary file and a rename, so a crash midway leaves the old one whole.
+    fn write(path: &Path, items: &[Value]) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temporary = path.with_extension("json.new");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&serde_json::to_vec_pretty(items)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    }
+}
+
 /// The liked songs, saved on every change.
 #[derive(Debug, Default)]
 pub struct Likes {
-    /// Where they are saved; none for the demo and tests.
-    path: Option<PathBuf>,
+    store: Store,
     tracks: Arc<Vec<Track>>,
     /// How often each was played, by id. Songs unliked in this run stay here, though not in the file,
     /// so one liked again has its count back.
@@ -32,36 +83,17 @@ impl Likes {
         settings::config_dir().map(|dir| Self::at(&dir.join("likes.json"))).unwrap_or_default()
     }
 
-    /// Likes kept in this file, empty if it doesn't exist yet. One that isn't
-    /// a list of songs is set aside as `likes.json.broken`, not written over.
+    /// Likes kept in this file.
     pub fn at(path: &Path) -> Self {
-        let songs: Vec<(Track, u32)> = match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Array(items)) => items.iter().filter_map(read).collect(),
-                _ => {
-                    log::note("likes", "likes.json is broken, starting afresh; it is kept as likes.json.broken");
-                    if let Err(e) = std::fs::rename(path, path.with_extension("json.broken")) {
-                        return Self::unsaved(&e);
-                    }
-                    Vec::new()
-                }
-            },
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Self::unsaved(&e),
-        };
+        let (store, items) = Store::open(path);
+        let songs: Vec<(Track, u32)> = items.iter().filter_map(read).collect();
         let plays = songs.iter().map(|(track, plays)| (track.id.clone(), *plays)).collect();
         let tracks = songs.into_iter().map(|(track, _)| track).collect();
-        Self { path: Some(path.to_owned()), tracks: Arc::new(tracks), plays }
+        Self { store, tracks: Arc::new(tracks), plays }
     }
 
     /// Likes that are never saved, for the demo and tests.
     pub fn in_memory() -> Self {
-        Self::default()
-    }
-
-    /// The file is there but out of reach: this run's likes must not replace it.
-    fn unsaved(error: &std::io::Error) -> Self {
-        log::note("likes", &format!("can't open likes.json, so likes won't be saved: {error}"));
         Self::default()
     }
 
@@ -148,32 +180,14 @@ impl Likes {
     }
 
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        if let Err(e) = self.write(path) {
-            log::note("likes", &format!("couldn't save likes.json: {e}"));
-        }
-    }
-
-    /// By a temporary file and a rename, so a crash midway leaves the old one whole.
-    fn write(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let item = |t: &Track| {
+        self.store.save(&self.tracks, |t| {
             let mut item = json!({"id": t.id, "title": t.title, "artist": t.artist, "duration": t.duration});
             let plays = self.plays(&t.id);
             if plays > 0 {
                 item["plays"] = json!(plays);
             }
             item
-        };
-        let items: Vec<Value> = self.tracks.iter().map(item).collect();
-        let temporary = path.with_extension("json.new");
-        let mut file = File::create(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(&items)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
+        });
     }
 }
 
@@ -184,6 +198,67 @@ fn read(item: &Value) -> Option<(Track, u32)> {
     track.duration = item["duration"].as_f64().unwrap_or(0.0);
     let plays = item["plays"].as_u64().and_then(|plays| u32::try_from(plays).ok()).unwrap_or(0);
     (!track.id.is_empty()).then_some((track, plays))
+}
+
+/// The liked artists, saved on every change: each the id of the page, the name and the photo's address.
+#[derive(Debug, Default)]
+pub struct LikedArtists {
+    store: Store,
+    artists: Arc<Vec<Tile>>,
+}
+
+impl LikedArtists {
+    /// The user's liked artists.
+    pub fn open() -> Self {
+        settings::config_dir().map(|dir| Self::at(&dir.join("artists.json"))).unwrap_or_default()
+    }
+
+    /// Those kept in this file.
+    pub fn at(path: &Path) -> Self {
+        let (store, items) = Store::open(path);
+        let artist = |item: &Value| {
+            let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+            let artist = Tile { id: text("id"), title: text("name"), picture: text("photo"), details: String::new() };
+            (!artist.id.is_empty()).then_some(artist)
+        };
+        Self { store, artists: Arc::new(items.iter().filter_map(artist).collect()) }
+    }
+
+    /// The artists, the newest like first.
+    pub fn list(&self) -> &Arc<Vec<Tile>> {
+        &self.artists
+    }
+
+    /// Whether the artist with this page is liked.
+    pub fn has(&self, id: &str) -> bool {
+        self.artists.iter().any(|artist| artist.id == id)
+    }
+
+    /// Likes an artist, or takes the like back.
+    pub fn toggle(&mut self, artist: Tile) {
+        let liked = self.has(&artist.id);
+        let artists = Arc::make_mut(&mut self.artists);
+        if liked {
+            artists.retain(|other| other.id != artist.id);
+        } else {
+            artists.insert(0, artist);
+        }
+        self.save();
+    }
+
+    /// Takes over a liked artist's name and photo as their page has them now. True if either was another.
+    pub fn refresh(&mut self, artist: &Tile) -> bool {
+        let Some(index) = self.artists.iter().position(|old| old.id == artist.id && old != artist) else {
+            return false;
+        };
+        Arc::make_mut(&mut self.artists)[index] = artist.clone();
+        self.save();
+        true
+    }
+
+    fn save(&self) {
+        self.store.save(&self.artists, |a| json!({"id": a.id, "name": a.title, "photo": a.picture}));
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +397,38 @@ mod tests {
         let mut likes = Likes::at(&path);
         assert!(likes.add(Track::new("b", "B", "Y")));
         assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn artists_are_saved_and_read_back() {
+        let dir = dir("artists");
+        let path = dir.join("artists.json");
+        let artist = |id: &str, title: &str, picture: &str| Tile {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            details: String::new(),
+            picture: picture.to_owned(),
+        };
+        let mut artists = LikedArtists::at(&path);
+        artists.toggle(artist("UCa", "Kino", "https://p/a"));
+        artists.toggle(artist("UCb", "Shakira", ""));
+        artists.toggle(artist("UCc", "C", ""));
+        artists.toggle(artist("UCc", "C", ""));
+        // A page may have another name by now, as in another language. One that isn't liked stays out.
+        assert!(artists.refresh(&artist("UCa", "Кино", "https://p/b")));
+        assert!(!artists.refresh(&artist("UCa", "Кино", "https://p/b")));
+        assert!(!artists.refresh(&artist("UCc", "C", "")));
+        let expected = [artist("UCb", "Shakira", ""), artist("UCa", "Кино", "https://p/b")];
+        assert_eq!(**LikedArtists::at(&path).list(), expected);
+        assert!(artists.has("UCa") && !artists.has("UCc"));
+
+        // An odd entry is left out, and a broken file set aside.
+        std::fs::write(&path, r#"[{"name": "No page"}, 3, {"id": "UCa", "photo": 1}]"#).expect("a file");
+        assert_eq!(**LikedArtists::at(&path).list(), [artist("UCa", "", "")]);
+        std::fs::write(&path, "{}").expect("a file");
+        assert!(LikedArtists::at(&path).list().is_empty());
+        assert_eq!(std::fs::read(dir.join("artists.json.broken")).expect("the old file"), b"{}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

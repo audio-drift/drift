@@ -21,7 +21,7 @@ use drift_core::{
 use serde_json::{Value, json};
 
 use crate::i18n::{I18n, arg};
-use crate::likes::Likes;
+use crate::likes::{LikedArtists, Likes};
 use crate::mpv::{self, Failure};
 use crate::net::Request;
 use crate::settings;
@@ -90,8 +90,11 @@ const MORE_LINKS: u32 = 2;
 const DIRECT_MISSES: u32 = 3;
 /// How long the links all come from yt-dlp, as they did before direct links, once direct rests.
 const DIRECT_REST: Duration = Duration::from_secs(60 * 60);
-/// Pixels a side of an artist's photo.
-const PHOTO: u32 = 240;
+/// Pixels a side of the photo on an artist's card.
+pub const PHOTO: u32 = 240;
+
+/// Pictures fetched at once: someone may have liked a great many artists.
+const PICTURES_AT_ONCE: usize = 24;
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -150,6 +153,8 @@ pub enum Command {
     OpenFoundArtist(usize),
     /// Closes the artist's card.
     CloseArtist,
+    /// Likes the artist on the card, or takes the like back.
+    ToggleArtistLike,
     /// Radio from the songs of the artist on the card.
     PlayArtist,
     /// Endless radio of songs like this top song on the card, by its id.
@@ -270,8 +275,10 @@ pub mod changed {
     pub const MOST_PLAYED: u32 = 1 << 20;
     /// The artist's card, or its loading.
     pub const ARTIST: u32 = 1 << 21;
-    /// The pictures on it.
+    /// The pictures of artists and releases.
     pub const PICTURES: u32 = 1 << 22;
+    /// The liked artists.
+    pub const LIKED_ARTISTS: u32 = 1 << 23;
 }
 
 /// What [`Command::Undo`] would take back, for the window to say.
@@ -317,8 +324,12 @@ pub struct Snapshot {
     pub artist: Option<Arc<Artist>>,
     /// The card is loading.
     pub loading_artist: bool,
-    /// The pictures on it by their addresses, while the full window shows.
-    pub pictures: Arc<HashMap<String, Arc<Cover>>>,
+    /// Whether that artist is liked.
+    pub artist_liked: bool,
+    /// The liked artists, the newest like first, with nothing in their details.
+    pub liked_artists: Arc<Vec<Tile>>,
+    /// The pictures on the card and the liked artists' photos, while the full window shows; see [`Snapshot::picture`].
+    pub pictures: Arc<Pictures>,
     /// The search the results are for.
     pub query: String,
     /// The catalog's sections, then Drift's own.
@@ -361,7 +372,16 @@ impl Snapshot {
     pub fn changed(&self, bits: u32) -> bool {
         self.changed & bits != 0
     }
+
+    /// The picture at this address, asked for in this many pixels a side.
+    pub fn picture(&self, url: &str, side: u32) -> Option<&Arc<Cover>> {
+        self.pictures.get(&(url.to_owned(), side))
+    }
 }
+
+/// Pictures by their address and the pixels a side they were asked for in, as an artist's photo may be on the card and,
+/// smaller, among the liked artists.
+pub type Pictures = HashMap<(String, u32), Arc<Cover>>;
 
 /// What the engine's thread receives.
 #[derive(Debug)]
@@ -387,8 +407,8 @@ pub enum Message {
     Refill,
     /// A cover arrived.
     Cover(String, Option<Arc<Cover>>),
-    /// A picture on an artist's card arrived, by its address.
-    Picture(String, Option<Arc<Cover>>),
+    /// A picture of an artist or a release arrived, by its address and the size it was asked for in.
+    Picture((String, u32), Option<Arc<Cover>>),
     /// The demo's clock.
     Tick,
     /// The update of Drift's own yt-dlp ended.
@@ -599,10 +619,15 @@ pub struct Backend<I: Io> {
 
     /// The artist whose card is open; only the name while it loads.
     artist: Option<Arc<Artist>>,
-    /// The pictures on it, by address, while the full window shows.
-    pictures: HashMap<String, Arc<Cover>>,
-    /// Those asked for. One that couldn't be fetched stays here, so it isn't asked for again on this card.
-    asked_pictures: HashSet<String>,
+    /// The id of that artist's page, empty until it is known.
+    artist_id: String,
+    liked_artists: LikedArtists,
+    /// The pictures on the card and the liked artists' photos, while the full window shows.
+    pictures: Pictures,
+    /// Those asked for. One that couldn't be fetched stays here, so it isn't asked for again while it is to show.
+    asked_pictures: HashSet<(String, u32)>,
+    /// Those underway, also for a card closed since.
+    coming_pictures: HashSet<(String, u32)>,
 
     /// The yt-dlp looking for stream links.
     resolving: Option<Run>,
@@ -744,8 +769,11 @@ impl<I: Io> Backend<I> {
             playlists: Vec::new(),
             artists: Vec::new(),
             artist: None,
+            artist_id: String::new(),
+            liked_artists: LikedArtists::default(),
             pictures: HashMap::new(),
             asked_pictures: HashSet::new(),
+            coming_pictures: HashSet::new(),
             resolving: None,
             missed_links: HashSet::new(),
             direct: true,
@@ -821,6 +849,17 @@ impl<I: Io> Backend<I> {
         self.likes_changed();
     }
 
+    /// The liked artists, as their file left them; without this there are none, and they are never saved.
+    pub fn set_liked_artists(&mut self, artists: LikedArtists) {
+        self.liked_artists = artists;
+        self.liked_artists_changed();
+    }
+
+    fn liked_artists_changed(&mut self) {
+        self.emit(changed::LIKED_ARTISTS);
+        self.update_pictures();
+    }
+
     /// The liked songs, their order or a name changed.
     fn likes_changed(&mut self) {
         self.emit(changed::LIKES);
@@ -872,7 +911,7 @@ impl<I: Io> Backend<I> {
             }
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
             Message::Cover(id, cover) => self.cover_fetched(id, cover),
-            Message::Picture(url, picture) => self.picture_fetched(url, picture),
+            Message::Picture(key, picture) => self.picture_fetched(key, picture),
             Message::Tick => {
                 self.position = (self.position + 1) % self.duration.max(1);
                 self.emit(changed::POSITION);
@@ -903,6 +942,7 @@ impl<I: Io> Backend<I> {
                 | Command::OpenArtist(..)
                 | Command::OpenFoundArtist(_)
                 | Command::CloseArtist
+                | Command::ToggleArtistLike
         );
         if self.demo && !local {
             return;
@@ -922,6 +962,7 @@ impl<I: Io> Backend<I> {
                 }
             }
             Command::CloseArtist => self.close_artist(),
+            Command::ToggleArtistLike => self.toggle_artist_like(),
             Command::PlayArtist => self.play_artist(),
             Command::PlayArtistSong(id) => self.play_artist_song(&id),
             Command::PlayRelease(id) => self.play_release(&id),
@@ -1057,6 +1098,8 @@ impl<I: Io> Backend<I> {
             },
             artist: self.artist.clone(),
             loading_artist: self.artist_request.is_some(),
+            artist_liked: self.artist.is_some() && self.liked_artists.has(&self.artist_id),
+            liked_artists: Arc::clone(self.liked_artists.list()),
             pictures: if share(changed::PICTURES) {
                 Arc::clone(&previous.pictures)
             } else {
@@ -1450,6 +1493,7 @@ impl<I: Io> Backend<I> {
     fn show_artist(&mut self, name: &str) {
         self.set_error("", false);
         self.artist_request = None;
+        self.artist_id.clear();
         self.artist = Some(Arc::new(Artist { name: name.to_owned(), ..Artist::default() }));
         self.emit(changed::ARTIST);
         self.update_pictures();
@@ -1482,6 +1526,7 @@ impl<I: Io> Backend<I> {
     fn request_artist(&mut self, id: &str) {
         let token = self.token();
         self.artist_request = Some((token, ArtistStage::Page));
+        id.clone_into(&mut self.artist_id);
         let language = self.names_language();
         self.io.post(token, Request { language, ..Request::new("browse", json!({"browseId": id})) });
     }
@@ -1502,6 +1547,9 @@ impl<I: Io> Backend<I> {
                 if let Some(artist) = simd::parse_artist(&json) {
                     self.artist = Some(Arc::new(artist));
                     self.emit(changed::ARTIST);
+                    if self.shown_artist().is_some_and(|artist| self.liked_artists.refresh(&artist)) {
+                        self.emit(changed::LIKED_ARTISTS);
+                    }
                     self.update_pictures();
                     return;
                 }
@@ -1518,6 +1566,20 @@ impl<I: Io> Backend<I> {
         if self.artist.take().is_some() {
             self.emit(changed::ARTIST);
             self.update_pictures();
+        }
+    }
+
+    /// The artist on the card as one to like; none while the card loads.
+    fn shown_artist(&self) -> Option<Tile> {
+        let artist = self.artist.as_ref().filter(|_| self.artist_request.is_none() && !self.artist_id.is_empty())?;
+        let (title, picture) = (artist.name.clone(), artist.photo.clone());
+        Some(Tile { id: self.artist_id.clone(), title, picture, details: String::new() })
+    }
+
+    fn toggle_artist_like(&mut self) {
+        if let Some(artist) = self.shown_artist() {
+            self.liked_artists.toggle(artist);
+            self.liked_artists_changed();
         }
     }
 
@@ -1543,46 +1605,58 @@ impl<I: Io> Backend<I> {
         }
     }
 
-    /// Fetches the pictures the artist's card lacks, and lets go of those it doesn't show now.
+    /// Fetches the pictures the artist's card and the liked artists lack, a few at once, and lets go of those not shown.
     fn update_pictures(&mut self) {
+        const SMALL: u32 = crate::net::ROW_COVER;
         let mut wanted: Vec<(String, u32)> = Vec::new();
-        if self.rows_shown
-            && let Some(artist) = &self.artist
-        {
-            let tiles = artist.releases.iter().chain(&artist.similar);
-            wanted.push((artist.photo.clone(), PHOTO));
-            wanted.extend(tiles.map(|tile| (tile.picture.clone(), crate::net::ROW_COVER)));
+        if self.rows_shown {
+            if let Some(artist) = &self.artist {
+                let tiles = artist.releases.iter().chain(&artist.similar);
+                wanted.push((artist.photo.clone(), PHOTO));
+                wanted.extend(tiles.map(|tile| (tile.picture.clone(), SMALL)));
+            }
+            wanted.extend(self.liked_artists.list().iter().map(|artist| (artist.picture.clone(), SMALL)));
             wanted.retain(|(url, _)| !url.is_empty());
         }
-        let shows = |url: &String| wanted.iter().any(|(shown, _)| shown == url);
+        let shown: HashSet<&(String, u32)> = wanted.iter().collect();
         let before = self.pictures.len();
-        self.pictures.retain(|url, _| shows(url));
-        self.asked_pictures.retain(shows);
+        self.pictures.retain(|key, _| shown.contains(key));
+        self.asked_pictures.retain(|key| shown.contains(key));
         if self.pictures.len() != before {
             self.emit(changed::PICTURES);
         }
-        for (url, side) in wanted {
-            if !self.asked_pictures.insert(url.clone()) {
+        for key in wanted {
+            if self.asked_pictures.contains(&key) {
                 continue;
             }
             if self.demo {
                 // The demo's one cover is every picture.
-                let cover = self.cover.as_ref().map(|(_, cover)| Arc::clone(cover));
-                self.picture_fetched(url, cover);
-            } else {
-                self.io.fetch_picture(&url, side);
+                if let Some((_, cover)) = &self.cover {
+                    self.pictures.insert(key.clone(), Arc::clone(cover));
+                    self.emit(changed::PICTURES);
+                }
+            } else if !self.coming_pictures.contains(&key) {
+                // The rest are asked for as these come.
+                if self.coming_pictures.len() >= PICTURES_AT_ONCE {
+                    break;
+                }
+                self.io.fetch_picture(&key.0, key.1);
+                self.coming_pictures.insert(key.clone());
             }
+            self.asked_pictures.insert(key);
         }
     }
 
-    /// A picture came, or couldn't be fetched. One the card doesn't show any more is dropped.
-    fn picture_fetched(&mut self, url: String, picture: Option<Arc<Cover>>) {
+    /// A picture came, or couldn't be fetched. One that isn't shown any more is dropped.
+    fn picture_fetched(&mut self, key: (String, u32), picture: Option<Arc<Cover>>) {
+        self.coming_pictures.remove(&key);
         if let Some(picture) = picture
-            && self.asked_pictures.contains(&url)
+            && self.asked_pictures.contains(&key)
         {
-            self.pictures.insert(url, picture);
+            self.pictures.insert(key, picture);
             self.emit(changed::PICTURES);
         }
+        self.update_pictures();
     }
 
     /// Endless radio of a mood or genre; by value, as a retry passes the one playing.
@@ -3141,10 +3215,11 @@ impl<I: Io> Backend<I> {
             ("Tomorrow", "Single • 2026"),
         ];
         let songs = ["Waka Waka", "Группа крови", "夜に駆ける", "Dynamite", "Plastic Love"];
+        self.artist_id = demo_tile("artist", name, "").id;
         self.artist = Some(Arc::new(Artist {
             name: name.to_owned(),
             details: "20.1M monthly audience".into(),
-            photo: "photo".into(),
+            photo: self.artist_id.clone(),
             playlist: "demo".into(),
             songs: songs.iter().map(|title| Track::new(format!("demo {title}"), *title, name)).collect(),
             releases: releases.iter().map(|(title, details)| demo_tile("release", title, details)).collect(),
@@ -3192,6 +3267,9 @@ impl<I: Io> Backend<I> {
             })
             .collect();
         self.artists = titles.iter().map(|(_, artist)| demo_tile("artist", artist, "1.2M monthly audience")).collect();
+        for i in [6, 2, 1, 7, 0] {
+            self.liked_artists.toggle(demo_tile("artist", titles[i].1, ""));
+        }
         self.query = "demo".into();
         // The newest like last, each with its plays, so that Home's order isn't the Liked tab's.
         for (i, plays) in [(12, 4), (9, 0), (7, 11), (6, 0), (4, 2), (3, 7), (8, 0), (5, 9), (2, 1), (0, 3)] {
@@ -3450,7 +3528,7 @@ impl Io for RealIo {
         let url = url.to_owned();
         self.post_back(move || {
             let picture = crate::net::picture(&url, side);
-            Message::Picture(url, picture)
+            Message::Picture((url, side), picture)
         });
     }
 }
@@ -3507,6 +3585,7 @@ impl Handle {
             backend.demo(cover);
         } else {
             backend.set_likes(Likes::open());
+            backend.set_liked_artists(LikedArtists::open());
         }
         let shared = Arc::clone(&snapshot);
         let thread = thread::Builder::new()
