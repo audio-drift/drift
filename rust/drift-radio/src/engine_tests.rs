@@ -2829,6 +2829,91 @@ fn the_card_plays_the_artist_a_release_and_a_song() {
     assert_eq!(backend.io().posts.len(), asked);
 }
 
+/// What `next` answers for a playlist or a mix of these songs, each an id and a title.
+fn songs_of(songs: &[(&str, &str)]) -> Vec<u8> {
+    let song = |(id, title): &(&str, &str)| json!({"playlistPanelVideoRenderer": {"videoId": id, "title": {"runs": [{"text": title}]}}});
+    json!({"contents": songs.iter().map(song).collect::<Vec<_>>()}).to_string().into_bytes()
+}
+
+/// An album with two remixes of one song, and one song twice.
+const ALBUM_SONGS: [(&str, &str); 8] = [
+    ("a1", "One"),
+    ("a2", "Two (First Remix)"),
+    ("a3", "Two (Second Remix)"),
+    ("a4", "Four"),
+    ("a4", "Four"),
+    ("a5", "Five"),
+    ("a6", "Six"),
+    ("a7", "Seven"),
+];
+
+/// The album of the card of "Кино", playing its first song.
+fn with_album() -> Backend<FakeIo> {
+    let mut backend = with_card();
+    backend.command(Command::PlayRelease("OLAKr".into()));
+    backend.answer_last(songs_of(&ALBUM_SONGS));
+    backend
+}
+
+#[test]
+fn an_album_plays_in_order_before_any_mix() {
+    let mut backend = with_album();
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("a1", ""));
+    assert_eq!(ids(&backend.queue()), ["a2", "a3", "a4", "a5", "a6", "a7"]);
+    // Songs of mixes come once the album is about to end, after all of it.
+    backend.command(Command::Next);
+    backend.command(Command::Next);
+    assert_eq!(ids(&backend.queue()), ["a4", "a5", "a6", "a7"]);
+    backend.answer_last(songs_of(&[("a6", "Six"), ("x1", "Other 1"), ("x2", "Other 2"), ("x3", "Other 3")]));
+    assert_eq!(ids(&backend.queue()), ["a4", "a5", "a6", "a7", "x1", "x2"]);
+
+    // A disliked song stays out, and a short release leads on to its mix.
+    let mut backend = with_card();
+    backend.radio.dislike("a1");
+    backend.command(Command::PlayRelease("OLAKr".into()));
+    backend.answer_last(songs_of(&ALBUM_SONGS[..2]));
+    assert_eq!((backend.current().id.as_str(), backend.queue().len()), ("a2", 0));
+    backend.answer_last(songs_of(&[("x1", "Other 1")]));
+    assert_eq!(ids(&backend.queue()), ["x1"]);
+}
+
+#[test]
+fn an_album_goes_on_from_the_song_picked_in_up_next() {
+    let mut backend = with_album();
+    backend.command(Command::PlayQueued(3));
+    assert_eq!(backend.current().id, "a5");
+    assert_eq!(ids(&backend.queue()), ["a6", "a7"]);
+    // A song of a mix starts its own, as in any radio.
+    backend.answer_last(songs_of(&[("x1", "Other 1"), ("x2", "Other 2")]));
+    backend.command(Command::PlayQueued(3));
+    assert_eq!(backend.current().id, "x2");
+    assert!(backend.queue().is_empty());
+    assert_eq!(backend.io().posts.last().unwrap().1.body["videoId"], "x2");
+}
+
+#[test]
+fn an_album_goes_on_at_the_next_launch() {
+    let mut backend = with_album();
+    backend.command(Command::PlayQueued(3));
+    let settings = backend.settings.clone();
+    assert_eq!(settings.lock().strings("last/genre"), ["Album", "", "", "", "OLAKr", "album"]);
+    let resumed = |id: &str, from_album: bool| {
+        settings.lock().set("last/track", vec![id, "Song", "Кино"]);
+        settings.lock().set("last/fromPlaylist", from_album);
+        let mut backend = fresh(&settings);
+        backend.command(Command::Resume);
+        backend.answer_last(songs_of(&ALBUM_SONGS));
+        assert_eq!((backend.current().id.as_str(), backend.genre()), (id, "Album"));
+        backend
+    };
+    assert_eq!(ids(&resumed("a5", true).queue()), ["a6", "a7"]);
+    // From a song of a mix, the album was over: more mixes follow, not the album again.
+    let mut backend = resumed("x1", false);
+    assert!(backend.queue().is_empty());
+    backend.answer_last(songs_of(&[("a2", "Two (First Remix)"), ("x2", "Other 2")]));
+    assert_eq!(ids(&backend.queue()), ["x2"]);
+}
+
 #[test]
 fn the_cards_pictures_are_kept_while_it_shows() {
     let cover = || Some(Arc::new(Cover { side: 1, rgba: vec![255; 4] }));

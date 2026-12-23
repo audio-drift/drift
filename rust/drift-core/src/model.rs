@@ -45,6 +45,8 @@ pub struct Genre {
     pub region: String,
     /// Or: one playlist picked from a search, its id.
     pub playlist: String,
+    /// That playlist is an album: its songs play in its order before any mix.
+    pub album: bool,
 }
 
 /// A playlist found by searching or on a genre's page, as the window lists it.

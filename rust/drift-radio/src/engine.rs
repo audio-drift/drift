@@ -95,6 +95,8 @@ pub const PHOTO: u32 = 240;
 
 /// Pictures fetched at once: someone may have liked a great many artists.
 const PICTURES_AT_ONCE: usize = 24;
+/// Says in the `last/genre` setting that its playlist is an album.
+const ALBUM: &str = "album";
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -159,7 +161,7 @@ pub enum Command {
     PlayArtist,
     /// Endless radio of songs like this top song on the card, by its id.
     PlayArtistSong(String),
-    /// Radio from this release on the card, by its id.
+    /// This release on the card, by its id: its songs in order, then radio from them.
     PlayRelease(String),
     /// Endless radio of a mood or genre, by its index in [`Snapshot::genres`].
     PlayGenre(usize),
@@ -1601,7 +1603,7 @@ impl<I: Io> Backend<I> {
     fn play_release(&mut self, id: &str) {
         let release = self.artist.as_ref().and_then(|artist| artist.releases.iter().find(|release| release.id == id));
         if let Some(Tile { id: playlist, title, .. }) = release.cloned() {
-            self.start_genre(Genre { title, playlist, ..Genre::default() });
+            self.start_genre(Genre { title, playlist, album: true, ..Genre::default() });
         }
     }
 
@@ -1756,19 +1758,46 @@ impl<I: Io> Backend<I> {
     }
 
     fn genre_seeds_loaded(&mut self) {
+        let mut seeds = std::mem::take(&mut self.genre_seeds);
+        for seed in &mut seeds {
+            seed.from_playlist = true;
+        }
+        if self.genre.album {
+            self.queue_album(&seeds);
+        }
         // Curated playlists share their hits; each song leads the radio once.
         let mut keys = HashSet::new();
-        let seeds: Vec<Track> = std::mem::take(&mut self.genre_seeds)
-            .into_iter()
-            .filter(|track| keys.insert(song_key(track)))
-            .map(|track| Track { from_playlist: true, ..track })
-            .collect();
+        seeds.retain(|track| keys.insert(song_key(track)));
         if seeds.is_empty() {
             let error = arg(&self.tr("%1 has no playable tracks."), &[&self.genre.title]);
             self.load_failed(&error, false);
             return;
         }
         self.seeds_loaded(seeds, "");
+        if self.genre.album {
+            // Its songs are queued already, so no seed's turn starts them.
+            self.queue_changed();
+        }
+    }
+
+    /// Queues an album's songs in its order, but for the disliked. An album resumed goes on after the song playing.
+    fn queue_album(&mut self, songs: &[Track]) {
+        let heard = if !self.resuming {
+            0
+        } else if self.current.from_playlist {
+            songs.iter().position(|song| song.id == self.current.id).map_or(songs.len(), |index| index + 1)
+        } else {
+            // A song from a mix: the album was over.
+            songs.len()
+        };
+        // By the id, as an album of remixes has one song many times over.
+        let mut ids = HashSet::new();
+        for (index, song) in songs.iter().enumerate() {
+            self.radio.mark_seen(song);
+            if ids.insert(&song.id) && index >= heard && !self.radio.is_disliked(&song.id) {
+                self.radio.push_back(song.clone());
+            }
+        }
     }
 
     fn play_id(&mut self, id: &str) {
@@ -1804,6 +1833,7 @@ impl<I: Io> Backend<I> {
             query: part(2),
             region: part(3),
             playlist: part(4),
+            album: part(5) == ALBUM,
             ..Genre::default()
         };
         let has_genre = playable(&genre);
@@ -2231,7 +2261,9 @@ impl<I: Io> Backend<I> {
                 remove.push("last/genre");
             } else {
                 let g = &self.genre;
-                set.push(("last/genre", json!([g.title, g.params, g.query, g.region, g.playlist])));
+                let mut genre = vec![&*g.title, &g.params, &g.query, &g.region, &g.playlist];
+                genre.extend(g.album.then_some(ALBUM));
+                set.push(("last/genre", json!(genre)));
             }
             self.settings.lock().update(set, &remove);
         }
@@ -3083,6 +3115,15 @@ impl<I: Io> Backend<I> {
     fn play_queued(&mut self, index: usize) {
         let Some(track) = self.radio.take_at(index) else { return };
         self.set_undo(None);
+        if self.genre.album && track.from_playlist {
+            // The album goes on from the song picked.
+            for _ in 0..index {
+                self.radio.take_at(0);
+            }
+            self.radio.push_front(track);
+            self.next();
+            return;
+        }
         // The tracks it replaces were never heard, so other mixes may bring them back.
         self.radio.drop_unheard();
         self.radio.push_back(track.clone());

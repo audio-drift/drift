@@ -31,8 +31,8 @@ They stay on your computer, in `likes.json` beside the settings
 An artist's name, under the track playing and in Liked, opens the artist, each
 of several their own (A opens the first): their most played songs, albums and
 singles, and similar artists. "Play" is a radio of mostly their own songs, a
-release plays as a playlist does, and a song starts endless radio like it. A
-search finds artists too, under Artists.
+release plays its songs in order and then radio like them, and a song starts
+endless radio like it. A search finds artists too, under Artists.
 
 The heart on an artist's card likes the artist: they come first under Liked,
 and a click opens their card again. They are kept in `artists.json`, beside
