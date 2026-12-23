@@ -28,6 +28,16 @@ They stay on your computer, in `likes.json` beside the settings
 (`~/.config/drift`, `%APPDATA%\drift` on Windows,
 `~/Library/Application Support/drift` on macOS).
 
+An artist's name, under the track playing and in Liked, opens the artist, each
+of several their own (A opens the first): their most played songs, albums and
+singles, and similar artists. "Play" is a radio of mostly their own songs, a
+release plays its songs in order and then radio like them, and a song starts
+endless radio like it. A search finds artists too, under Artists.
+
+The heart on an artist's card likes the artist: they come first under Liked,
+and a click opens their card again. They are kept in `artists.json`, beside
+`likes.json`, and change nothing in what the radio picks.
+
 Drift opens on Home, with up to eight liked songs, those played most first: a
 click starts endless radio like one, and "Play all" is the radio from all of
 them. A liked song counts as played once half of it, or four minutes, has been
@@ -52,13 +62,14 @@ reads the playlist, so the whole thing stays around 200 MB.
 | Z | Undo a removal from Up next or "never play again", while the bar offers it |
 | H | Like this track, or take the like back |
 | F | Liked songs and their radio |
+| A | This track's artist, or back to Up next |
 | ← → | Seek 10 seconds |
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
 | Ctrl+L | Search or change playlist |
 | G | Home: your most played, moods and genres |
-| Esc | Close search results, go to Up next, leave the field |
+| Esc | Close the artist or the search results, go to Up next, leave the field |
 | D | Show the track in Discord, on by default |
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | B | Report a bug |

@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use drift_core::{Track, is_link, link_id};
+use drift_core::{Artist, Tile, Track, is_link, link_id};
 use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
-use drift_radio::engine::{GenreSection as EngineSection, Undo, changed};
+use drift_radio::engine::{GenreSection as EngineSection, PHOTO, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
+use drift_radio::net::ROW_COVER;
 use drift_radio::report::{self, Report, redact};
 use drift_radio::settings::{Settings, Shared};
 use drift_radio::theme::{self, Look};
@@ -40,8 +41,8 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, Section, Shortcuts, SongRow, Theme,
-    ThemeCard, Tr, UpRow,
+    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, Section, Shortcuts, Singer, SongRow,
+    Theme, ThemeCard, Tr, UpRow,
 };
 
 /// The theme's id.
@@ -939,6 +940,9 @@ impl App {
         };
         window.on_clear_results(send(|| Command::ClearResults));
         window.on_play_likes(send(|| Command::PlayLikes));
+        window.on_close_artist(send(|| Command::CloseArtist));
+        window.on_toggle_artist_like(send(|| Command::ToggleArtistLike));
+        window.on_play_artist(send(|| Command::PlayArtist));
         window.on_next_browser(send(|| Command::NextBrowser));
 
         let send_with = |make: fn(i32) -> Command| {
@@ -947,6 +951,7 @@ impl App {
         };
         window.on_play_similar(send_with(|i| Command::PlaySimilar(index(i))));
         window.on_play_playlist(send_with(|i| Command::PlayPlaylist(index(i))));
+        window.on_open_found_artist(send_with(|i| Command::OpenFoundArtist(index(i))));
         window.on_play_genre(send_with(|i| Command::PlayGenre(index(i))));
         window.on_play_queued(send_with(|i| Command::PlayQueued(index(i))));
 
@@ -959,6 +964,15 @@ impl App {
         window.on_unlike(send_text(Command::Unlike));
         window.on_play_liked(send_text(Command::PlayLiked));
         window.on_like_queued(send_text(Command::LikeQueued));
+        window.on_play_artist_song(send_text(Command::PlayArtistSong));
+        window.on_play_release(send_text(Command::PlayRelease));
+
+        let send_named = |make: fn(String, String) -> Command| {
+            let engine = self.sender();
+            move |id: SharedString, name: SharedString| engine.send(make(id.into(), name.into()))
+        };
+        window.on_open_artist_of(send_named(Command::OpenArtistOf));
+        window.on_open_artist(send_named(Command::OpenArtist));
 
         let send_row = |make: fn(String, usize) -> Command| {
             let engine = self.sender();
@@ -1036,17 +1050,21 @@ fn index(value: i32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// The tab a full window built anew opens on: the `last` one's, unless the search that was on it is gone or
-/// another has come that found nothing for it.
+/// The tab a full window built anew opens on: the `last` one's, unless the artist or the search that was on it is
+/// gone, or another search has come that found nothing for it.
 fn tab_to_reopen(last: (Section, i32), view: &Snapshot) -> (Section, i32) {
-    if last.0 != Section::Results {
+    match last.0 {
+        Section::Artist if view.artist.is_none() => return (Section::UpNext, 0),
+        Section::Results => {}
+        _ => return last,
+    }
+    let found = [!view.results.is_empty(), !view.playlists.is_empty(), !view.artists.is_empty()];
+    if found.get(index(last.1)) == Some(&true) {
         return last;
     }
-    match (view.results.is_empty(), view.playlists.is_empty()) {
-        (true, true) => (Section::UpNext, 0),
-        (false, true) => (Section::Results, 0),
-        (true, false) => (Section::Results, 1),
-        (false, false) => last,
+    match (0..).zip(found).find(|(_, found)| *found) {
+        Some((tab, _)) => (Section::Results, tab),
+        None => (Section::UpNext, 0),
     }
 }
 
@@ -1304,6 +1322,64 @@ fn home_songs(view: &Snapshot, drawn: &VecModel<HomeSong>) -> Vec<HomeSong> {
     view.most_played.iter().map(song).collect()
 }
 
+/// The releases or artists on an artist's card, in the same way.
+fn tiles(tiles: &[Tile], view: &Snapshot, drawn: &ModelRc<HomeSong>) -> Vec<HomeSong> {
+    let covers: HashMap<_, _> = drawn.iter().filter(|tile| tile.has_cover).map(|tile| (tile.id, tile.cover)).collect();
+    let tile = |t: &Tile| {
+        let picture = view.picture(&t.picture, ROW_COVER);
+        let cover =
+            picture.map(|p| covers.get(t.id.as_str()).cloned().unwrap_or_else(|| image(&p.rgba, p.side, p.side)));
+        HomeSong {
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            artist: t.details.as_str().into(),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
+        }
+    };
+    tiles.iter().map(tile).collect()
+}
+
+/// Copies the artist's card, its pictures too.
+fn copy_artist(window: &MainWindow, view: &Snapshot) {
+    let none = Artist::default();
+    let artist = view.artist.as_deref().unwrap_or(&none);
+    window.set_card_open(view.artist.is_some());
+    window.set_card_loading(view.loading_artist);
+    window.set_card_name(artist.name.as_str().into());
+    window.set_card_details(artist.details.as_str().into());
+    window.set_card_plays(!artist.playlist.is_empty());
+    let photo = view.picture(&artist.photo, PHOTO);
+    window.set_card_has_photo(photo.is_some());
+    window.set_card_photo(photo.map(|p| image(&p.rgba, p.side, p.side)).unwrap_or_default());
+    let songs = artist.songs.iter().map(|t| LikedRow {
+        id: t.id.as_str().into(),
+        title: t.title.as_str().into(),
+        // Only said when others sing along.
+        artist: if t.artist == artist.name { SharedString::new() } else { t.artist.as_str().into() },
+        ..LikedRow::default()
+    });
+    window.set_card_songs(model(songs.collect()));
+    window.set_card_releases(model(tiles(&artist.releases, view, &window.get_card_releases())));
+    window.set_card_similar(model(tiles(&artist.similar, view, &window.get_card_similar())));
+}
+
+/// The artists of a song, "9mice, Егор Крид & madk1d". A name with "&" or a comma of its own comes in parts, each of
+/// which leads to that artist.
+fn singers(artist: &str) -> ModelRc<Singer> {
+    const SEPARATORS: [&str; 2] = [", ", " & "];
+    let (mut singers, mut rest, mut before) = (Vec::new(), artist, "");
+    while !rest.is_empty() {
+        let next = SEPARATORS.iter().filter_map(|s| rest.find(s).map(|at| (at, *s))).min();
+        let (name, after) = next.map_or((rest, ""), |(at, separator)| (&rest[..at], &rest[at + separator.len()..]));
+        if !name.is_empty() {
+            singers.push(Singer { before: before.into(), name: name.into() });
+        }
+        (rest, before) = (after, next.map_or("", |(_, separator)| separator));
+    }
+    model(singers)
+}
+
 /// Whether a song gives its row, or its place on Home, to another; songs added at the end move none.
 fn moves<T: Clone + 'static>(drawn: &VecModel<T>, rows: &[T], id: fn(&T) -> &SharedString) -> bool {
     rows.len() < drawn.row_count() || drawn.iter().zip(rows).any(|(old, new)| id(&old) != id(new))
@@ -1411,6 +1487,8 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     let changed = |bits: u32| all || view.changed(bits);
     copy_player!(window, view, changed);
     if changed(changed::CURRENT) {
+        window.set_track_id(view.current.id.as_str().into());
+        window.set_singers(singers(&view.current.artist));
         window.set_from_playlist(view.current.from_playlist);
         window.set_has_previous(view.has_previous);
     }
@@ -1418,14 +1496,29 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_genre(view.genre.as_str().into());
         window.set_likes_radio(view.likes_radio);
     }
-    if changed(changed::LIKES) {
-        let rows = view.likes.iter().map(|t| LikedRow {
+    if all {
+        window.set_liked_artists(model(Vec::new()));
+    }
+    if changed(changed::LIKED_ARTISTS | changed::PICTURES)
+        && let Some(shown) = window.get_liked_artists().as_any().downcast_ref::<VecModel<HomeSong>>()
+    {
+        // In place, so a photo that comes takes no press from the tile under the mouse.
+        sync(shown, tiles(&view.liked_artists, view, &window.get_liked_artists()));
+    }
+    if changed(changed::LIKES | changed::LIKED_ARTISTS) {
+        // Four artists a row, as on their cards.
+        let artists =
+            view.liked_artists.chunks(4).map(|four| LikedRow { artists: four.len() as i32, ..LikedRow::default() });
+        let songs = view.likes.iter().map(|t| LikedRow {
             id: t.id.as_str().into(),
             title: t.title.as_str().into(),
             artist: t.artist.as_str().into(),
+            singers: singers(&t.artist),
             length: length(t),
+            artists: 0,
         });
-        window.set_likes(model(rows.collect()));
+        window.set_likes(model(artists.chain(songs).collect()));
+        window.set_has_likes(!view.likes.is_empty());
     }
     if changed(changed::QUALITY) {
         window.set_quality(view.quality.as_str().into());
@@ -1471,6 +1564,15 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
             window.invoke_genres_changed();
         }
     }
+    if changed(changed::ARTIST | changed::LIKED_ARTISTS) {
+        window.set_card_liked(view.artist_liked);
+    }
+    if changed(changed::ARTIST | changed::PICTURES) {
+        copy_artist(window, view);
+        if !all && view.changed(changed::ARTIST) {
+            window.invoke_artist_changed();
+        }
+    }
     if changed(changed::RESULTS) {
         window.set_query(view.query.as_str().into());
         let songs = view.results.iter().map(|t| SongRow {
@@ -1485,6 +1587,12 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
             length: SharedString::new(),
         });
         window.set_playlists(model(playlists.collect()));
+        let artists = view.artists.iter().map(|a| SongRow {
+            title: a.title.as_str().into(),
+            details: a.details.as_str().into(),
+            length: SharedString::new(),
+        });
+        window.set_artists(model(artists.collect()));
         if !all {
             window.invoke_results_arrived();
         }
@@ -1890,6 +1998,320 @@ mod tests {
         // One that goes takes its picture along.
         screen.hear(&with("bac", &["a"], changed::ROW_COVERS));
         assert_eq!(rows().iter().map(|row| row.has_cover).collect::<Vec<_>>(), [false, true, false]);
+    }
+
+    /// A song playing, and this artist's card: a top song, sung with another, the release "r" and the similar "UCb".
+    fn card(name: &str) -> Snapshot {
+        let tile = |id: &str, title: &str| Tile {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            details: "2024".to_owned(),
+            picture: format!("https://p/{id}"),
+        };
+        let artist = Artist {
+            name: name.to_owned(),
+            details: "20.1M monthly audience".to_owned(),
+            photo: "https://p/photo".to_owned(),
+            playlist: "RDAOx".to_owned(),
+            songs: vec![Track::new("t", "Top", "Artist & Other"), Track::new("u", "Second", name)],
+            releases: vec![tile("r", "Album")],
+            similar: vec![tile("UCb", "Other")],
+        };
+        Snapshot {
+            current: Track::new("v", "Song", "Artist"),
+            likes: Arc::new(vec![Track::new("l", "Liked song", "Its artist")]),
+            upcoming: songs("abcdefgh"),
+            artist: Some(Arc::new(artist)),
+            changed: changed::ARTIST,
+            ..Snapshot::default()
+        }
+    }
+
+    /// The same without the card.
+    fn no_card() -> Snapshot {
+        Snapshot { artist: None, ..card("") }
+    }
+
+    /// The callbacks of artists' cards.
+    fn hear_artists(screen: &Screen<MainWindow>) {
+        let (window, heard) = (&screen.window, &screen.heard);
+        let named = |what: &'static str| {
+            let tell = tells::<String>(heard, what);
+            move |id: SharedString, name: SharedString| tell(format!("{id} {name}"))
+        };
+        window.on_open_artist_of(named("artist of"));
+        window.on_open_artist(named("artist"));
+        window.on_open_found_artist(tells(heard, "found artist"));
+        window.on_close_artist(says(heard, "close"));
+        window.on_toggle_artist_like(says(heard, "like artist"));
+        window.on_play_artist(says(heard, "play artist"));
+        window.on_play_artist_song(tells(heard, "song"));
+        window.on_play_release(tells(heard, "release"));
+        window.on_play_liked(tells(heard, "liked"));
+        window.on_clear_results(says(heard, "clear"));
+    }
+
+    #[test]
+    fn an_artists_name_opens_their_card() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        copy(window, &no_card(), true);
+        // In the player, by the mouse or by A, which also goes back to Up next.
+        assert_eq!(screen.click_on("Open the artist Artist"), "artist of v Artist");
+        assert_eq!(window.get_section(), Section::Artist);
+        assert_eq!((screen.key("a").as_str(), window.get_section()), ("", Section::UpNext));
+        assert_eq!((screen.key("ф").as_str(), window.get_section()), ("artist of v Artist", Section::Artist));
+
+        // On a liked song, whose row plays it everywhere else.
+        screen.show(Section::Liked);
+        let (x, y) = screen.spot("Open the artist Its artist");
+        assert_eq!((screen.click(x + 200.0, y).as_str(), window.get_section()), ("liked l", Section::UpNext));
+        screen.show(Section::Liked);
+        assert_eq!((screen.click(x, y).as_str(), window.get_section()), ("artist of l Its artist", Section::Artist));
+
+        // With no track there is no name.
+        copy(window, &Snapshot::default(), true);
+        screen.show(Section::UpNext);
+        assert_eq!((screen.key("a").as_str(), window.get_section()), ("", Section::UpNext));
+    }
+
+    #[test]
+    fn an_artist_text_splits_into_names() {
+        let split = |text: &str| -> Vec<(String, String)> {
+            singers(text).iter().map(|s| (s.before.into(), s.name.into())).collect()
+        };
+        for text in ["9mice, Егор Крид, тёмный принц & madk1d", "Кино", "AC/DC", "R&B, x", ""] {
+            assert_eq!(split(text).iter().map(|(before, name)| format!("{before}{name}")).collect::<String>(), text);
+        }
+        let names: Vec<_> = split("9mice, Егор Крид & madk1d").into_iter().map(|(_, name)| name).collect();
+        assert_eq!(names, ["9mice", "Егор Крид", "madk1d"]);
+        assert_eq!(split("R&B").len(), 1);
+        for text in [", ", " & A", "A & "] {
+            assert!(split(text).iter().all(|(_, name)| !name.is_empty()), "{text}");
+        }
+    }
+
+    #[test]
+    fn each_artist_of_a_song_opens_their_own_card() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        let four = "9mice, Егор Крид, тёмный принц & madk1d";
+        let many = "Симфонический оркестр Московской филармонии, Государственный академический хор, Someone & Кино";
+        for artist in [four, many] {
+            let song = Track::new("v", "Jealous", artist);
+            copy(window, &Snapshot { likes: Arc::new(vec![song.clone()]), current: song, ..no_card() }, true);
+            let names: Vec<_> = window.get_singers().iter().map(|singer| singer.name).collect();
+            assert_eq!(names.len(), 4);
+            for section in [Section::UpNext, Section::Liked] {
+                for name in &names {
+                    screen.show(section);
+                    // The player's come first, the liked song's under them.
+                    let label = format!("Open the artist {name}");
+                    let place = screen.read().into_iter().rfind(|(text, _)| *text == label).expect("the name").1;
+                    assert!(place.width() >= 20.0 && place.max_x() <= 576.0, "{name}: {place:?}");
+                    let middle = place.center();
+                    assert_eq!(screen.click(middle.x, middle.y), format!("artist of v {name}"));
+                    assert_eq!(window.get_section(), Section::Artist);
+                }
+            }
+        }
+        // A opens the first.
+        screen.show(Section::UpNext);
+        assert_eq!(screen.key("a"), "artist of v Симфонический оркестр Московской филармонии");
+    }
+
+    #[test]
+    fn an_artists_card_plays_what_is_pressed() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        window.window().set_size(PhysicalSize::new(600, 1000));
+        copy(window, &card("Artist"), true);
+        for (name, heard) in [
+            ("Play Artist", "play artist"),
+            ("Play radio like Top", "song t"),
+            ("Play radio like Second", "song u"),
+            ("Album, 2024", "release r"),
+        ] {
+            screen.show(Section::Artist);
+            assert_eq!((screen.click_on(name).as_str(), window.get_section()), (heard, Section::UpNext), "{name}");
+        }
+        // Only what others sing on names them.
+        let singers: Vec<_> = window.get_card_songs().iter().map(|song| song.artist).collect();
+        assert_eq!(singers, ["Artist & Other", ""]);
+
+        // Another's card takes this one's place, and the second press of a double click does nothing on it.
+        screen.show(Section::Artist);
+        let (x, y) = screen.spot("Other, 2024");
+        assert_eq!((screen.click(x, y).as_str(), window.get_section()), ("artist UCb Other", Section::Artist));
+        screen.hear(&card("Other"));
+        assert_eq!(screen.click(x, y), "");
+        screen.wait(301);
+        assert_eq!(screen.click(x, y), "artist UCb Other");
+
+        // While it loads there is nothing to play.
+        let loading = Artist { name: "Other".to_owned(), ..Artist::default() };
+        screen.hear(&Snapshot { artist: Some(Arc::new(loading)), loading_artist: true, ..card("") });
+        assert!(screen.find("Loading…").is_some());
+        assert!(screen.find("Play Other").is_none());
+    }
+
+    #[test]
+    fn closing_the_card_goes_back_to_where_it_was_opened() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        for section in [Section::UpNext, Section::Liked, Section::Home] {
+            copy(window, &no_card(), true);
+            screen.show(section);
+            screen.key("a");
+            screen.hear(&card("Artist"));
+            // Seeing it again from its tab doesn't make it its own way back.
+            screen.click_on("Artist");
+            assert_eq!((screen.key("\u{1b}").as_str(), window.get_section()), ("close", section), "{section:?}");
+            // One that couldn't be loaded goes by itself.
+            screen.settle();
+            screen.key("a");
+            screen.hear(&card("Artist"));
+            screen.hear(&no_card());
+            assert_eq!(window.get_section(), section, "{section:?}");
+        }
+        // The cross closes it from another tab, which stays.
+        screen.hear(&card("Artist"));
+        screen.show(Section::Liked);
+        assert_eq!((screen.click_on("Close the artist").as_str(), window.get_section()), ("close", Section::Liked));
+
+        // From the search it goes back to the results, and Esc once more closes those.
+        let found = |id: &str| Tile { id: id.to_owned(), title: id.to_owned(), ..Tile::default() };
+        let artists = Arc::new(vec![found("UCa"), found("UCb")]);
+        let results = Snapshot { results: songs("ab"), artists, changed: changed::RESULTS, ..no_card() };
+        screen.hear(&results);
+        assert_eq!((window.get_section(), window.get_tab()), (Section::Results, 0));
+        // The arrows go through the three tabs, and an empty one has nothing to pick.
+        screen.key(Key::RightArrow);
+        assert_eq!((window.get_tab(), screen.key("\n").as_str()), (1, ""));
+        for _ in 0..2 {
+            screen.key(Key::RightArrow);
+        }
+        screen.key(Key::DownArrow);
+        assert_eq!((window.get_tab(), window.get_picked()), (2, 1));
+        assert_eq!((screen.key("\n").as_str(), window.get_section()), ("found artist 1", Section::Artist));
+        screen.hear(&Snapshot { changed: changed::ARTIST, ..card("UCb") });
+        assert_eq!((screen.key("\u{1b}").as_str(), window.get_section()), ("close", Section::Results));
+        assert_eq!(window.get_tab(), 2);
+        assert_eq!((screen.key("\u{1b}").as_str(), window.get_section()), ("clear", Section::UpNext));
+    }
+
+    #[test]
+    fn liked_artists_open_their_cards() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        let liked = |names: &[&str]| {
+            let artist = |name: &&str| Tile {
+                id: format!("UC{name}"),
+                title: (*name).to_owned(),
+                picture: format!("https://p/{name}"),
+                ..Tile::default()
+            };
+            Arc::new(names.iter().map(artist).collect::<Vec<_>>())
+        };
+        let five = ["One", "Two", "Three", "Four", "Five"];
+        let view = Snapshot { liked_artists: liked(&five), changed: changed::LIKED_ARTISTS, ..no_card() };
+        copy(window, &view, true);
+        for name in five {
+            screen.show(Section::Liked);
+            assert_eq!(screen.click_on(name), format!("artist UC{name} {name}"));
+            assert_eq!(window.get_section(), Section::Artist);
+        }
+        // Four in a row, and the songs under them.
+        screen.show(Section::Liked);
+        let [one, four, five, song] = ["One", "Four", "Five", "Liked song"].map(|name| screen.spot(name));
+        assert!(one.1 == four.1 && four.0 > one.0 && five.1 > one.1 && song.1 > five.1);
+        assert_eq!((screen.click(song.0, song.1).as_str(), window.get_section()), ("liked l", Section::UpNext));
+
+        // A photo that comes leaves the tile in its place, also between a press and the release.
+        let cover = Arc::new(Cover { side: 1, rgba: vec![255; 4] });
+        let pictures = Arc::new(HashMap::from([(("https://p/One".to_owned(), ROW_COVER), cover)]));
+        screen.show(Section::Liked);
+        let position = LogicalPosition::new(one.0, one.1);
+        let button = PointerEventButton::Left;
+        window.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        screen.hear(&Snapshot { pictures, changed: changed::PICTURES, ..view.clone() });
+        window.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(screen.heard.take(), ["artist UCOne One"]);
+        assert!(window.get_liked_artists().row_data(0).is_some_and(|artist| artist.has_cover));
+
+        // Without liked songs there is no radio from them, and without either only how to like one.
+        let none = Arc::new(Vec::new());
+        screen.hear(&Snapshot { likes: Arc::clone(&none), changed: changed::LIKES, ..view });
+        screen.show(Section::Liked);
+        assert!(screen.find("Radio from all of them").is_none() && screen.find("One").is_some());
+        screen.hear(&Snapshot { likes: none, changed: changed::LIKED_ARTISTS, ..no_card() });
+        assert_eq!(window.get_likes().row_count(), 0);
+    }
+
+    #[test]
+    fn the_heart_on_a_card_likes_the_artist() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_artists(&screen);
+        copy(window, &card("Artist"), true);
+        screen.show(Section::Artist);
+        assert_eq!(screen.click_on("Like this artist"), "like artist");
+        // It fills, and nothing else changes: the card is still there to be pressed.
+        screen.hear(&Snapshot { artist_liked: true, changed: changed::LIKED_ARTISTS, ..card("Artist") });
+        assert_eq!(screen.click_on("Remove this artist from Liked"), "like artist");
+        assert_eq!((screen.click_on("Play Artist").as_str(), window.get_section()), ("play artist", Section::UpNext));
+        // No heart until it is known whose card it is.
+        screen.hear(&Snapshot { loading_artist: true, ..card("Artist") });
+        screen.show(Section::Artist);
+        assert!(screen.find("Like this artist").is_none() && screen.find("Remove this artist from Liked").is_none());
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_other_tabs_their_place() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        let name = "Симфонический оркестр Московской филармонии";
+        let artists = Arc::new(vec![Tile { title: "Someone".to_owned(), ..Tile::default() }]);
+        let names = ["Home", "Up next", "Liked", name, "Songs", "Playlists", "Artists"];
+        copy(window, &Snapshot { artists, ..card(name) }, true);
+        for language in ["en", "ru"] {
+            translated(&window.global::<Tr>(), language);
+            let i18n = I18n::new(language);
+            for width in [600, 720] {
+                window.window().set_size(PhysicalSize::new(width, 560));
+                screen.show(Section::Results);
+                let places: Vec<_> = names.map(|name| screen.find(&i18n.tr(name)).expect(name)).into();
+                let whole = |i: usize| places[i].max_x() <= places[i + 1].min_x();
+                assert!((0..names.len() - 1).all(whole), "{places:?}, {language}, {width}");
+                assert!(places[3].width() < 150.0, "{places:?}, {language}, {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_keeps_its_pictures() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        let with = |urls: &[&str]| {
+            let side = |url: &str| if url.ends_with("photo") { PHOTO } else { ROW_COVER };
+            let cover = Arc::new(Cover { side: 1, rgba: vec![255; 4] });
+            let picture = |url: &&str| (((*url).to_owned(), side(url)), Arc::clone(&cover));
+            let pictures = Arc::new(urls.iter().map(picture).collect());
+            Snapshot { pictures, changed: changed::PICTURES, ..card("Artist") }
+        };
+        copy(window, &with(&["https://p/r"]), true);
+        let release = |window: &MainWindow| window.get_card_releases().row_data(0).expect("a release");
+        let before = release(window);
+        assert_eq!((before.has_cover, window.get_card_has_photo()), (true, false));
+        screen.hear(&with(&["https://p/r", "https://p/photo", "https://p/UCb"]));
+        assert_eq!(release(window), before);
+        assert!(window.get_card_has_photo());
+        assert!(window.get_card_similar().row_data(0).is_some_and(|other| other.has_cover));
     }
 
     // The middles of the buttons on Up next's rows and of the undo bar's, in a Screen's window.

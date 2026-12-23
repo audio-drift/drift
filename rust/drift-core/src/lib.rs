@@ -41,8 +41,11 @@ pub mod text;
 pub mod walk;
 
 pub use genres::merge_genres;
-pub use model::{Genre, Playlist, Track};
-pub use parse::{parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio, parse_search};
+pub use model::{Artist, Genre, Playlist, Tile, Track};
+pub use parse::{
+    parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio,
+    parse_search, parse_track_artists,
+};
 pub use queue::{AddRadio, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};
 pub use text::{is_link, link_id, song_key, video_link_id};

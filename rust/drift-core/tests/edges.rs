@@ -81,6 +81,129 @@ fn genre_and_playlist_edges() {
     assert_eq!(p[0].details, "Album • Playlist");
 }
 
+/// An artist's page: this header, these top songs, and shelves of cards.
+fn artist_page(header: &str, songs: &str, shelves: &[&str]) -> String {
+    let shelves: String = shelves
+        .iter()
+        .map(|cards| format!(r#", {{"musicCarouselShelfRenderer": {{"contents": [{cards}]}}}}"#))
+        .collect();
+    format!(
+        r#"{{"header": {{{header}}}, "contents": [{{"musicShelfRenderer": {{"contents": [{songs}],
+            "bottomEndpoint": {{"browseEndpoint": {{"browseId": "VLOLAKtop"}}}}}}}}{shelves}]}}"#
+    )
+}
+
+/// A card that opens this page, and plays this playlist.
+fn card(page: &str, title: &str, playlist: &str) -> String {
+    format!(
+        r#"{{"musicTwoRowItemRenderer": {{"title": {{"runs": [{{"text": "{title}"}}]}},
+            "subtitle": {{"runs": [{{"text": "Сингл"}}, {{"text": " • "}}, {{"text": "2026"}}]}},
+            "navigationEndpoint": {{"browseEndpoint": {{"browseId": "{page}"}}}},
+            "thumbnailRenderer": {{"musicThumbnailRenderer": {{"thumbnail": {{"thumbnails": [
+                {{"url": "https://p/small"}}, {{"url": "https://p/{title}"}}]}}}}}},
+            "thumbnailOverlay": {{"play": {{"watchPlaylistEndpoint": {{"playlistId": "{playlist}"}}}}}}}}}}"#
+    )
+}
+
+#[test]
+fn an_artists_page() {
+    let song = |i: usize| {
+        format!(
+            r#"{{"musicResponsiveListItemRenderer": {{"playlistItemData": {{"videoId": "s{i}"}}, "flexColumns": [
+            {{"musicResponsiveListItemFlexColumnRenderer": {{"text": {{"runs": [{{"text": "Песня {i}"}}]}}}}}},
+            {{"musicResponsiveListItemFlexColumnRenderer": {{"text": {{"runs": [{{"text": "Кино"}}]}}}}}}]}}}}"#
+        )
+    };
+    let songs = (0..7).map(song).collect::<Vec<_>>().join(",");
+    let header = |more: &str| {
+        format!(
+            r#""musicImmersiveHeaderRenderer": {{"title": {{"runs": [{{"text": "Кино"}}]}},
+            "monthlyListenerCount": {{"runs": [{{"text": "20,1 млн слушателей в месяц"}}]}},
+            "thumbnail": {{"musicThumbnailRenderer": {{"thumbnail": {{"thumbnails": [{{"url": "https://p/kino"}}]}}}}}}{more}}}"#
+        )
+    };
+    let albums: Vec<String> = (0..9).map(|i| card(&format!("MPREb_{i}"), &format!("Альбом {i}"), "OLAKa")).collect();
+    let shelves = [
+        albums.join(","),
+        // Without a playlist there is nothing to play.
+        format!("{},{}", card("MPREb_s", "Дождь", "OLAKs"), card("MPREb_x", "Пусто", "")),
+        // Neither playlists nor podcasts are the artist's releases.
+        format!("{},{}", card("VLPL1", "Клипы", "PL1"), card("MPSPPL2", "Подкаст", "PL2")),
+        card("UCdts", "Чиж & Co", ""),
+    ];
+    let shelves: Vec<&str> = shelves.iter().map(String::as_str).collect();
+    let play = r#", "playButton": {"b": {"watchEndpoint": {"videoId": "v", "playlistId": "RDAOkino"}}}"#;
+    let page = artist_page(&header(play), &songs, &shelves);
+    let artist = both(drift_core::parse_artist, simd::parse_artist, &page).expect("an artist");
+    assert_eq!((artist.name.as_str(), artist.details.as_str()), ("Кино", "20,1 млн слушателей в месяц"));
+    assert_eq!((artist.photo.as_str(), artist.playlist.as_str()), ("https://p/kino", "RDAOkino"));
+    assert_eq!(artist.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s0", "s1", "s2", "s3", "s4"]);
+    assert_eq!((artist.songs[0].title.as_str(), artist.songs[0].artist.as_str()), ("Песня 0", "Кино"));
+    // Eight of the nine albums, then the single.
+    assert_eq!(artist.releases.len(), 9);
+    let single = &artist.releases[8];
+    assert_eq!(
+        [&single.id, &single.title, &single.details, &single.picture],
+        ["OLAKs", "Дождь", "Сингл • 2026", "https://p/Дождь"]
+    );
+    assert_eq!(artist.similar.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["UCdts"]);
+
+    // No play button: all of the top songs. Nothing but a name is an artist too.
+    let page = artist_page(&header(""), "", &[]);
+    let artist = both(drift_core::parse_artist, simd::parse_artist, &page).expect("an artist");
+    assert_eq!((artist.playlist.as_str(), artist.songs.len(), artist.releases.len()), ("OLAKtop", 0, 0));
+
+    // A plain channel's page isn't one.
+    let channel = artist_page(r#""musicVisualHeaderRenderer": {"title": {"runs": [{"text": "jawed"}]}}"#, "", &[]);
+    for json in [channel.as_str(), "{}", "[]", "5"] {
+        assert_eq!(both(drift_core::parse_artist, simd::parse_artist, json), None);
+    }
+}
+
+#[test]
+fn artists_found_and_of_a_track() {
+    let found = both(
+        drift_core::parse_artists,
+        simd::parse_artists,
+        r#"{"a": [
+        {"musicResponsiveListItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "UCkino"}}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Кино"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Исполнитель • 20 млн"}]}}}]}},
+        {"musicResponsiveListItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "UCb"}}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "B"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}]}}}]}},
+        {"musicResponsiveListItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "VLx"}}, "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "T"}]}}}]}}]}"#,
+    );
+    let found: Vec<_> = found.iter().map(|a| (a.id.as_str(), a.title.as_str(), a.details.as_str())).collect();
+    assert_eq!(found, [("UCkino", "Кино", "20 млн"), ("UCb", "B", "")]);
+
+    let run = |name: &str, id: &str, kind: &str| {
+        format!(
+            r#"{{"text": "{name}", "navigationEndpoint": {{"browseEndpoint": {{"browseId": "{id}",
+            "browseEndpointContextSupportedConfigs": {{"browseEndpointContextMusicConfig": {{"pageType": "MUSIC_PAGE_TYPE_{kind}"}}}}}}}}}}"#
+        )
+    };
+    let text = |text: &str| format!(r#"{{"text": "{text}"}}"#);
+    let (duo, other) = (run("Simon & Garfunkel", "UCa", "ARTIST"), run("Егор Крид", "UCb", "ARTIST"));
+    let (channel, album) = (run("jawed", "UCc", "USER_CHANNEL"), run("Album", "MPREb_a", "ALBUM"));
+    let (comma, and, dot) = (text(", "), text(" & "), text(" • "));
+    let cases: [(String, &[(&str, &str)]); 4] = [
+        (
+            [&duo, &comma, &text("No link"), &and, &other, &dot, &album].map(String::as_str).join(","),
+            &[("Simon & Garfunkel", "UCa"), ("No link", ""), ("Егор Крид", "UCb")],
+        ),
+        ([&channel, &dot, &album].map(String::as_str).join(","), &[("jawed", "")]),
+        (text("Shakira • 4.8B views"), &[]),
+        (String::new(), &[]),
+    ];
+    for (runs, artists) in cases {
+        let json = format!(r#"{{"a": {{"playlistPanelVideoRenderer": {{"longBylineText": {{"runs": [{runs}]}}}}}}}}"#);
+        let found = both(drift_core::parse_track_artists, simd::parse_track_artists, &json);
+        assert_eq!(found.iter().map(|(name, id)| (name.as_str(), id.as_str())).collect::<Vec<_>>(), artists);
+    }
+}
+
 #[test]
 fn documents_with_pairs_and_lone_surrogates() {
     // A valid pair next to a lone surrogate: the retry keeps the pair.

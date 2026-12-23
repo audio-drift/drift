@@ -1,4 +1,4 @@
-//! The radio's domain types: tracks, moods and genres, playlists.
+//! The radio's domain types: tracks, moods and genres, playlists, artists.
 
 /// One song in the radio: from a playlist, a radio mix or a search.
 ///
@@ -45,6 +45,8 @@ pub struct Genre {
     pub region: String,
     /// Or: one playlist picked from a search, its id.
     pub playlist: String,
+    /// That playlist is an album: its songs play in its order before any mix.
+    pub album: bool,
 }
 
 /// A playlist found by searching or on a genre's page, as the window lists it.
@@ -56,4 +58,36 @@ pub struct Playlist {
     pub title: String,
     /// "Phonk Wave • 1.2M views"
     pub details: String,
+}
+
+/// A picture with a name to press: an artist's release, or an artist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tile {
+    /// The release's playlist id, or the artist's page.
+    pub id: String,
+    /// The release's title, or the artist's name.
+    pub title: String,
+    /// "Single • 2026", "20.1M monthly audience"
+    pub details: String,
+    /// The address of its picture, empty for none.
+    pub picture: String,
+}
+
+/// An artist's page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Artist {
+    /// The name.
+    pub name: String,
+    /// "20.1M monthly audience", empty for the little known.
+    pub details: String,
+    /// The address of the photo, empty for none.
+    pub photo: String,
+    /// The playlist of mostly the artist's own songs; empty if there is none.
+    pub playlist: String,
+    /// The most played songs.
+    pub songs: Vec<Track>,
+    /// Albums, then singles and EPs.
+    pub releases: Vec<Tile>,
+    /// Artists their listeners like too.
+    pub similar: Vec<Tile>,
 }

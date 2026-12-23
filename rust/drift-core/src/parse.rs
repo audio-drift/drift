@@ -1,5 +1,5 @@
 //! The response parsers: yt-dlp playlists and YouTube Music radio, search,
-//! moods and genres, and playlists.
+//! moods and genres, playlists, and artists.
 //!
 //! Each parser has one generic body over [`JsonNode`] (`*_from`), and a
 //! byte-level entry point here that uses serde_json. [`crate::simd`] has the
@@ -7,10 +7,15 @@
 //! nothing, as `QJsonDocument::fromJson` did.
 
 use crate::document::parse_serde;
-use crate::model::{Genre, Playlist, Track};
+use crate::model::{Artist, Genre, Playlist, Tile, Track};
 use crate::node::{JsonNode, element, member, number_of, text_of};
 use crate::text::{DOT, first_section, flex_column, runs, seconds};
 use crate::walk::collect_renderers;
+
+/// The most songs an artist's page gives.
+const TOP_SONGS: usize = 5;
+/// The most releases or artists one shelf of the page gives.
+const SHELF_TILES: usize = 8;
 
 /// Tracks of a yt-dlp `--flat-playlist -J` playlist. Private and deleted
 /// videos (titled like "[Private video]") are skipped. A " - Topic" channel
@@ -60,6 +65,23 @@ pub fn parse_playlists(json: &[u8]) -> Vec<Playlist> {
 /// Just the ids of [`parse_playlists`].
 pub fn parse_genre_playlists(json: &[u8]) -> Vec<String> {
     parse_playlists(json).into_iter().map(|p| p.id).collect()
+}
+
+/// An artist's page (`browse` with the artist's id); nothing if the page isn't an artist's, as a
+/// plain channel's.
+pub fn parse_artist(json: &[u8]) -> Option<Artist> {
+    parse_serde(json).and_then(|root| artist_from(&root))
+}
+
+/// The artists of a YouTube Music search.
+pub fn parse_artists(json: &[u8]) -> Vec<Tile> {
+    parse_serde(json).map(|root| artists_from(&root)).unwrap_or_default()
+}
+
+/// A song's artists from the `next` of that song, each with the name and the id of the page, which is
+/// empty for one without a page, as an uploader's channel.
+pub fn parse_track_artists(json: &[u8]) -> Vec<(String, String)> {
+    parse_serde(json).map(|root| track_artists_from(&root)).unwrap_or_default()
 }
 
 /// The root as Qt's `document.object()`: nothing unless it is an object.
@@ -202,6 +224,97 @@ pub fn playlists_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Playlist> {
         add(browse_id(row.get("navigationEndpoint")), flex_column(row, 0), details.join(DOT));
     }
     playlists
+}
+
+/// The largest picture there.
+fn picture<'a, N: JsonNode<'a>>(value: Option<N>) -> String {
+    let sizes = collect_renderers(value, "thumbnails").into_iter().next();
+    text_of(member(sizes.into_iter().flat_map(JsonNode::elements).last(), "url")).to_owned()
+}
+
+/// The id of the playlist a play button starts.
+fn played<'a, N: JsonNode<'a>>(button: Option<N>, endpoint: &str) -> String {
+    text_of(member(collect_renderers(button, endpoint).into_iter().next(), "playlistId")).to_owned()
+}
+
+/// [`parse_artist`] on a parsed document.
+pub fn artist_from<'a, N: JsonNode<'a>>(root: N) -> Option<Artist> {
+    let root = root_object(root)?;
+    let header = member(root.get("header"), "musicImmersiveHeaderRenderer")?;
+    let name = runs(header.get("title"));
+    if name.is_empty() {
+        return None;
+    }
+    let shelf = collect_renderers(root.get("contents"), "musicShelfRenderer").into_iter().next();
+    let mut songs = shelf.map(search_from).unwrap_or_default();
+    songs.truncate(TOP_SONGS);
+    let mut playlist = played(header.get("playButton"), "watchEndpoint");
+    if playlist.is_empty() {
+        // "Show all" of the top songs.
+        let page = browse_id(member(shelf, "bottomEndpoint"));
+        page.strip_prefix("VL").unwrap_or_default().clone_into(&mut playlist);
+    }
+    let (mut releases, mut similar) = (Vec::new(), Vec::new());
+    // The shelves' titles are in the UI's language, so what a card is shows in the page it opens.
+    for shelf in collect_renderers(root.get("contents"), "musicCarouselShelfRenderer") {
+        let (mut shelf_releases, mut shelf_similar) = (Vec::new(), Vec::new());
+        for card in collect_renderers(shelf.get("contents"), "musicTwoRowItemRenderer") {
+            let page = browse_id(card.get("navigationEndpoint"));
+            let (tiles, id) = if page.starts_with("MPREb_") {
+                (&mut shelf_releases, played(card.get("thumbnailOverlay"), "watchPlaylistEndpoint"))
+            } else if page.starts_with("UC") {
+                (&mut shelf_similar, page.to_owned())
+            } else {
+                continue;
+            };
+            let title = runs(card.get("title"));
+            if !id.is_empty() && !title.is_empty() && tiles.len() < SHELF_TILES {
+                let details = runs(card.get("subtitle"));
+                tiles.push(Tile { id, title, details, picture: picture(card.get("thumbnailRenderer")) });
+            }
+        }
+        releases.append(&mut shelf_releases);
+        similar.append(&mut shelf_similar);
+    }
+    let details = runs(header.get("monthlyListenerCount"));
+    Some(Artist { name, details, photo: picture(header.get("thumbnail")), playlist, songs, releases, similar })
+}
+
+/// [`parse_artists`] on a parsed document.
+pub fn artists_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Tile> {
+    let mut artists = Vec::new();
+    for row in collect_renderers(root_object(root), "musicResponsiveListItemRenderer") {
+        let id = browse_id(row.get("navigationEndpoint"));
+        let title = flex_column(row, 0);
+        if !id.starts_with("UC") || title.is_empty() {
+            continue;
+        }
+        // "Artist • 20.1M monthly audience": the kind says nothing in a list of artists.
+        let details = flex_column(row, 1).split_once(DOT).map(|(_, rest)| rest.to_owned()).unwrap_or_default();
+        artists.push(Tile { id: id.to_owned(), title, details, picture: picture(row.get("thumbnail")) });
+    }
+    artists
+}
+
+/// [`parse_track_artists`] on a parsed document.
+pub fn track_artists_from<'a, N: JsonNode<'a>>(root: N) -> Vec<(String, String)> {
+    let song = collect_renderers(root_object(root), "playlistPanelVideoRenderer").into_iter().next();
+    let mut artists = Vec::new();
+    // "Shakira", " & ", "Burna Boy", " • ", "1.5B views": each artist a run with a link.
+    for run in member(member(song, "longBylineText"), "runs").into_iter().flat_map(JsonNode::elements) {
+        let name = text_of(run.get("text"));
+        if name.contains(DOT) {
+            break;
+        }
+        if matches!(name.trim(), "" | "," | "&") {
+            continue;
+        }
+        let endpoint = run.get("navigationEndpoint");
+        let kind = collect_renderers(endpoint, "browseEndpointContextMusicConfig").into_iter().next();
+        let is_artist = text_of(member(kind, "pageType")) == "MUSIC_PAGE_TYPE_ARTIST";
+        artists.push((name.to_owned(), if is_artist { browse_id(endpoint).to_owned() } else { String::new() }));
+    }
+    artists
 }
 
 #[cfg(test)]
