@@ -76,6 +76,10 @@ const PLAY_HEARD: f64 = 240.0;
 const HEARD_STEP: f64 = 2.0;
 /// Upcoming tracks whose covers are fetched ahead.
 const PREFETCH: usize = 3;
+/// The liked songs that get a cover: the rest are far down the page, and each takes memory.
+const LIKED_COVERS: usize = 200;
+/// The small covers fetched at a time, each on a thread of its own.
+const COVERS_AT_ONCE: usize = 16;
 /// Upcoming tracks one yt-dlp finds the stream links of.
 const LINKS_AHEAD: usize = 5;
 /// No yt-dlp starts while more than this many of the next tracks have their links: starting one takes
@@ -142,6 +146,8 @@ pub enum Command {
     PlaySimilar(usize),
     /// Home shows, so what it lacks is fetched: the moods and genres, and covers that failed before.
     OpenHome,
+    /// The liked songs show, so their covers are wanted from now on.
+    OpenLiked,
     /// Any genre at all, as a search for its playlists.
     PlayQuery(String),
     /// Radio from one playlist the search found.
@@ -710,8 +716,10 @@ pub struct Backend<I: Io> {
     covers: HashMap<String, Arc<Cover>>,
     /// Covers being fetched.
     cover_requests: HashSet<String>,
-    /// The full window shows, and so covers in Up next and on Home.
+    /// The full window shows, and so covers in its lists.
     rows_shown: bool,
+    /// The liked songs have been opened, so theirs are wanted too.
+    liked_shown: bool,
     /// Small covers of the songs there, while it is.
     row_covers: HashMap<String, Arc<Cover>>,
     /// Songs there whose covers couldn't be fetched, not asked for again while it is, but for Home's
@@ -827,6 +835,7 @@ impl<I: Io> Backend<I> {
             covers: HashMap::new(),
             cover_requests: HashSet::new(),
             rows_shown: false,
+            liked_shown: false,
             row_covers: HashMap::new(),
             failed_covers: HashSet::new(),
             demo: false,
@@ -866,6 +875,9 @@ impl<I: Io> Backend<I> {
     fn likes_changed(&mut self) {
         self.emit(changed::LIKES);
         self.rank_likes();
+        if self.liked_shown {
+            self.update_row_covers();
+        }
     }
 
     /// Looks whether Home's songs or their order changed.
@@ -940,6 +952,7 @@ impl<I: Io> Backend<I> {
                 | Command::RemoveQueued(..)
                 | Command::Undo
                 | Command::RowCovers(_)
+                | Command::OpenLiked
                 | Command::OpenArtistOf(..)
                 | Command::OpenArtist(..)
                 | Command::OpenFoundArtist(_)
@@ -954,6 +967,7 @@ impl<I: Io> Backend<I> {
             Command::ClearResults => self.clear_results(),
             Command::PlaySimilar(index) => self.play_similar(index),
             Command::OpenHome => self.open_home(),
+            Command::OpenLiked => self.open_liked(),
             Command::PlayQuery(query) => self.play_query(&query),
             Command::PlayPlaylist(index) => self.play_playlist(index),
             Command::OpenArtistOf(id, name) => self.open_artist_of(&id, &name),
@@ -1395,6 +1409,7 @@ impl<I: Io> Backend<I> {
         self.playlists.clear();
         self.artists.clear();
         self.emit(changed::RESULTS);
+        self.update_row_covers();
     }
 
     fn play_similar(&mut self, index: usize) {
@@ -1497,8 +1512,7 @@ impl<I: Io> Backend<I> {
         self.artist_request = None;
         self.artist_id.clear();
         self.artist = Some(Arc::new(Artist { name: name.to_owned(), ..Artist::default() }));
-        self.emit(changed::ARTIST);
-        self.update_pictures();
+        self.artist_changed();
     }
 
     /// A song only has its artist's name; YouTube Music's answer about it links to the page.
@@ -1548,11 +1562,10 @@ impl<I: Io> Backend<I> {
             (ArtistStage::Page, Ok(json)) => {
                 if let Some(artist) = simd::parse_artist(&json) {
                     self.artist = Some(Arc::new(artist));
-                    self.emit(changed::ARTIST);
                     if self.shown_artist().is_some_and(|artist| self.liked_artists.refresh(&artist)) {
                         self.emit(changed::LIKED_ARTISTS);
                     }
-                    self.update_pictures();
+                    self.artist_changed();
                     return;
                 }
                 arg(&self.tr("YouTube Music has no page for %1."), &[&name])
@@ -1566,9 +1579,15 @@ impl<I: Io> Backend<I> {
     fn close_artist(&mut self) {
         self.artist_request = None;
         if self.artist.take().is_some() {
-            self.emit(changed::ARTIST);
-            self.update_pictures();
+            self.artist_changed();
         }
+    }
+
+    /// Tells of another card, or none, and fetches what it shows.
+    fn artist_changed(&mut self) {
+        self.emit(changed::ARTIST);
+        self.update_pictures();
+        self.update_row_covers();
     }
 
     /// The artist on the card as one to like; none while the card loads.
@@ -2042,6 +2061,7 @@ impl<I: Io> Backend<I> {
                     self.results = simd::parse_search(&json);
                     self.nothing_found();
                     self.emit(changed::RESULTS);
+                    self.update_row_covers();
                 }
             }
         } else if self.playlist_search_request == Some(token) {
@@ -2181,6 +2201,13 @@ impl<I: Io> Backend<I> {
             self.cover = cover.map(|c| (id, c));
             self.emit(changed::COVER);
         }
+        // One less under way: the next that waits.
+        self.update_row_covers();
+    }
+
+    fn open_liked(&mut self) {
+        self.liked_shown = true;
+        self.update_row_covers();
     }
 
     fn show_row_covers(&mut self, on: bool) {
@@ -2194,18 +2221,22 @@ impl<I: Io> Backend<I> {
         self.emit(changed::ROW_COVERS);
     }
 
-    /// The songs the full window shows with a small cover: Up next's and Home's.
+    /// The songs the full window shows with a small cover: Up next's, Home's, the search's, those on an artist's card
+    /// and, once they were opened, the liked ones.
     fn row_songs(&self) -> impl Iterator<Item = &Track> {
-        self.radio.queue().iter().chain(self.most_played.iter())
+        let liked = self.likes.tracks().iter().take(if self.liked_shown { LIKED_COVERS } else { 0 });
+        let card = self.artist.iter().flat_map(|artist| &artist.songs);
+        self.radio.queue().iter().chain(self.most_played.iter()).chain(&self.results).chain(card).chain(liked)
     }
 
-    /// Finds or fetches the small covers Up next and Home lack, and lets go of those they don't show now.
+    /// Finds or fetches the small covers the full window lacks, and lets go of those it doesn't show now.
     fn update_row_covers(&mut self) {
         let shown = if self.rows_shown { usize::MAX } else { 0 };
         let rows: Vec<String> = self.row_songs().take(shown).map(|t| t.id.clone()).collect();
+        let wanted: HashSet<&String> = rows.iter().collect();
         let before = self.row_covers.len();
-        self.row_covers.retain(|id, _| rows.contains(id));
-        self.failed_covers.retain(|id| rows.contains(id));
+        self.row_covers.retain(|id, _| wanted.contains(id));
+        self.failed_covers.retain(|id| wanted.contains(id));
         if self.row_covers.len() != before {
             self.emit(changed::ROW_COVERS);
         }
@@ -2217,7 +2248,7 @@ impl<I: Io> Backend<I> {
             let whole = if self.demo { self.cover.as_ref().map(|(_, cover)| cover) } else { self.covers.get(&id) };
             if let Some(whole) = whole.cloned() {
                 self.add_row_cover(id, &whole);
-            } else {
+            } else if self.cover_requests.len() < COVERS_AT_ONCE {
                 self.fetch_cover(&id);
             }
         }
@@ -3266,8 +3297,7 @@ impl<I: Io> Backend<I> {
             releases: releases.iter().map(|(title, details)| demo_tile("release", title, details)).collect(),
             similar: self.artists.iter().filter(|artist| artist.title != name).take(6).cloned().collect(),
         }));
-        self.emit(changed::ARTIST);
-        self.update_pictures();
+        self.artist_changed();
     }
 
     /// Made-up tracks in several scripts and a clock, with no mpv and no network, for measuring the window.

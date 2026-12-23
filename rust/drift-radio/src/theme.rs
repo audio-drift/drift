@@ -4,8 +4,8 @@
 //! `colors.toml`, and the rounding Hyprland applies, asked of `hyprctl` and
 //! asked again whenever Hyprland reloads its configuration (a theme switch
 //! does). On Windows the accent is the one in Personalization, on macOS the one
-//! in Appearance settings. Otherwise the accent is Omarchy's default yellow and
-//! the corners stay sharp.
+//! in Appearance settings. Otherwise the accent is Omarchy's default yellow.
+//! Without Hyprland the corners are rounded as most systems' are.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,6 +15,9 @@ use std::time::Duration;
 
 /// Omarchy's default accent.
 pub const DEFAULT_ACCENT: [u8; 3] = [0xff, 0xd6, 0x0a];
+
+/// The rounding where the system has none to tell.
+const RADIUS: u32 = 8;
 
 /// The accent and the rounding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,9 +170,14 @@ fn rounding_of(answer: &serde_json::Value) -> Option<u32> {
     answer["int"].as_i64().and_then(|v| u32::try_from(v).ok())
 }
 
+/// The rounding until [`rounding`] says, or where it says nothing: sharp on Hyprland, whose own default that is.
+pub fn default_radius() -> u32 {
+    if hyprland().is_some() { 0 } else { RADIUS }
+}
+
 /// The look now.
 pub fn look() -> Look {
-    Look { accent: accent(), radius: rounding().unwrap_or(0) }
+    Look { accent: accent(), radius: rounding().unwrap_or_else(default_radius) }
 }
 
 /// Calls `reloaded` on a thread of its own each time Hyprland announces a

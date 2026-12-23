@@ -22,11 +22,16 @@ three that match best, which makes any word, such as soundcloud or 90s
 eurodance, a genre of its own.
 
 Press H (or the heart) to like the track playing. Liked songs are listed under
-Liked (F): pick one for endless radio like it, take one off with its cross, or
-play "Radio from all of them", where they take turns as a playlist's songs do.
-They stay on your computer, in `likes.json` beside the settings
-(`~/.config/drift`, `%APPDATA%\drift` on Windows,
-`~/Library/Application Support/drift` on macOS).
+Liked (F): pick one for endless radio like it, take one off with its heart, or
+press "Play all", where they take turns as a playlist's songs do. They stay on
+your computer, in `likes.json` beside the settings (`~/.config/drift`,
+`%APPDATA%\drift` on Windows, `~/Library/Application Support/drift` on macOS).
+
+The menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
+search's results and an artist join them while they are open. In a narrow window
+it is icons alone, which say their names under the mouse. The player stays along the bottom whatever page is open, and a click on its cover
+opens Up next. The field on top searches or takes a link, and "Play my playlist"
+on Home starts the last playlist again.
 
 An artist's name, under the track playing and in Liked, opens the artist, each
 of several their own (A opens the first): their most played songs, albums and
@@ -67,22 +72,23 @@ reads the playlist, so the whole thing stays around 200 MB.
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
-| Ctrl+L | Search or change playlist |
+| / or Ctrl+F | Search or change playlist (Ctrl+L too) |
 | G | Home: your most played, moods and genres |
 | Esc | Close the artist or the search results, go to Up next, leave the field |
 | D | Show the track in Discord, on by default |
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |
 | B | Report a bug |
-| T | Appearance: themes and the background |
+| T | Settings: themes, the background and more |
 | I | Mini player and back |
 | ? | Show shortcuts |
 | Q | Quit |
 
 ## Themes and background
 
-T (or the half-filled circle beside ?) opens Appearance. Drift comes with
-eight themes: its own dark one, Light, OLED, Nord, Catppuccin Mocha, Gruvbox,
-Tokyo Night and Rosé Pine. Under them, the window's background: the theme's
+T (or Settings in the menu) opens Settings, which also has the switches for
+loudness and Discord and the YouTube account. Drift comes with eight themes: its
+own dark one, Light, OLED, Nord, Catppuccin Mocha, Gruvbox, Tokyo Night and Rosé
+Pine. Under them, the window's background: the theme's
 own, none, the cover of the track playing, or a picture from disk (Picture…,
 or drop one onto the window on Windows and macOS), with sliders for its blur
 and for how much the background colour dims it.
@@ -106,7 +112,7 @@ from the dark theme, or the light one with `color-scheme: light`:
   --accent: #ff8a3d;                  /* auto: Omarchy's on Linux, the system's on Windows and macOS */
   --accent-text: auto;                /* text on the accent: black or white, whichever reads */
   --error: #ff6b6b;
-  --radius: 12px;                     /* auto: Hyprland's rounding */
+  --radius: 12px;                     /* auto: Hyprland's rounding, 8px elsewhere */
   --background-image: url("~/Pictures/sea.jpg");   /* none, cover, or url(); relative to the theme */
   --background-blur: 24px;
   --background-dim: 60%;
@@ -114,12 +120,12 @@ from the dark theme, or the light one with `color-scheme: light`:
 ```
 
 On Linux a theme changes in the window as soon as its file is saved; on Windows
-and macOS when Appearance opens, or with Reload.
+and macOS when Settings opens, or with Reload.
 
 ## Mini player
 
-Press I (or the button beside Appearance) and a small window takes the place of
-Drift's: the track with its cover, the heart, pause, next and the progress bar.
+Press I (or the button at the player's right end) and a small window takes the
+place of Drift's: the track with its cover, the heart, pause, next and the progress bar.
 I, Esc or its last button brings the full window back as it was. The playback
 keys work in both. Drag the mini player by anything that isn't a button or the
 bar. It stays above other windows and remembers its place, and Drift always
@@ -143,7 +149,7 @@ hl.window_rule({
 ## In the background
 
 Close the window while music plays and Drift keeps playing with its window
-and interface unloaded; launch it again to bring the window back, on the tab it
+and interface unloaded; launch it again to bring the window back, on the page it
 was closed on. Q quits. Closing the window with nothing playing quits too. The
 next launch starts playing the track Drift quit on, from the same second, and
 its radio after it.

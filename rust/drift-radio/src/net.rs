@@ -86,15 +86,22 @@ pub fn refuses_stream(url: &str) -> bool {
     matches!(answer, Err(ureq::Error::StatusCode(403)))
 }
 
-/// A video's cover as YouTube serves it, a 320×180 JPEG.
-pub fn cover_jpeg(id: &str) -> Option<Vec<u8>> {
-    let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+/// One of the pictures YouTube has of a video, a JPEG.
+fn thumbnail(id: &str, name: &str) -> Option<Vec<u8>> {
+    let url = format!("https://i.ytimg.com/vi/{id}/{name}.jpg");
     agent().get(&url).call().ok()?.body_mut().read_to_vec().ok()
 }
 
-/// A video's cover, cropped square as the window shows it.
+/// A video's cover as YouTube serves it, a 320×180 JPEG.
+pub fn cover_jpeg(id: &str) -> Option<Vec<u8>> {
+    thumbnail(id, "mqdefault")
+}
+
+/// A video's cover, cropped square as the window shows it: from the 640×480 picture, or for a video without one
+/// from the 320×180 one, which every video has.
 pub fn cover(id: &str) -> Option<Arc<Cover>> {
-    decode_cover(&cover_jpeg(id)?)
+    let large = thumbnail(id, "sddefault").and_then(|jpeg| crop(&jpeg, true));
+    large.or_else(|| decode_cover(&cover_jpeg(id)?))
 }
 
 /// The address of a picture from YouTube Music's answers at this many pixels a side, cropped square around what
@@ -121,8 +128,14 @@ pub fn picture(url: &str, side: u32) -> Option<Arc<Cover>> {
 
 /// Decodes a JPEG and crops its middle square.
 pub fn decode_cover(bytes: &[u8]) -> Option<Arc<Cover>> {
+    crop(bytes, false)
+}
+
+/// The same; a `boxed` picture is 4:3, with the video's 16:9 one between black bars.
+fn crop(bytes: &[u8], boxed: bool) -> Option<Arc<Cover>> {
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
-    let side = image.width().min(image.height());
+    let height = if boxed { image.width() * 9 / 16 } else { image.height() };
+    let side = image.width().min(image.height()).min(height);
     let square = image.crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side).to_rgba8();
     Some(Arc::new(Cover { side, rgba: square.into_raw() }))
 }
@@ -132,11 +145,21 @@ pub const ROW_COVER: u32 = 96;
 
 /// A cover at [`ROW_COVER`] pixels a side; a smaller one as it is.
 pub fn shrink(cover: &Cover) -> Cover {
+    scaled(cover, cover.side.min(ROW_COVER))
+}
+
+/// A cover at this many pixels a side, smoothly: the window draws a picture of another size than its place with
+/// the nearest pixels, which shows.
+pub fn scaled(cover: &Cover, side: u32) -> Cover {
     let whole = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(cover.side, cover.side, cover.rgba.as_slice());
     match whole {
-        Some(whole) if cover.side > ROW_COVER => {
-            let small = image::imageops::resize(&whole, ROW_COVER, ROW_COVER, image::imageops::FilterType::Triangle);
-            Cover { side: ROW_COVER, rgba: small.into_raw() }
+        Some(whole) if cover.side != side && side > 0 => {
+            let filter = if side < cover.side {
+                image::imageops::FilterType::Triangle
+            } else {
+                image::imageops::FilterType::CatmullRom
+            };
+            Cover { side, rgba: image::imageops::resize(&whole, side, side, filter).into_raw() }
         }
         _ => Cover { side: cover.side, rgba: cover.rgba.clone() },
     }
@@ -155,6 +178,38 @@ pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grey JPEG between black bars this high.
+    fn boxed(width: u32, height: u32, bar: u32) -> Vec<u8> {
+        let picture = image::RgbImage::from_fn(width, height, |_, y| {
+            image::Rgb(if y < bar || y >= height - bar { [0; 3] } else { [128; 3] })
+        });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut jpeg, image::ImageFormat::Jpeg).expect("a JPEG");
+        jpeg.into_inner()
+    }
+
+    #[test]
+    fn a_large_cover_loses_its_black_bars() {
+        let cover = crop(&boxed(640, 480, 60), true).expect("a cover");
+        assert_eq!(cover.side, 360);
+        // The corners aren't black, give or take the JPEG's blocks.
+        let grey = |x: u32, y: u32| cover.rgba[((y * cover.side + x) * 4) as usize] > 100;
+        assert!(grey(0, 8) && grey(359, 8) && grey(0, 351) && grey(359, 351));
+        // Any other JPEG is whole but for its sides.
+        assert_eq!(decode_cover(&boxed(640, 480, 60)).expect("a cover").side, 480);
+        assert_eq!(decode_cover(&boxed(320, 180, 0)).expect("a cover").side, 180);
+    }
+
+    #[test]
+    fn covers_are_scaled_both_ways() {
+        let cover = Cover { side: 4, rgba: [10, 20, 30, 255].repeat(16) };
+        for side in [2, 4, 9] {
+            let scaled = scaled(&cover, side);
+            assert_eq!((scaled.side, scaled.rgba), (side, [10, 20, 30, 255].repeat((side * side) as usize)));
+        }
+        assert_eq!(scaled(&cover, 0).side, 4);
+    }
 
     #[test]
     fn a_picture_is_asked_for_in_its_size() {

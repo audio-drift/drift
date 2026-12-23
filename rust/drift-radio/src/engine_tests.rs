@@ -1823,6 +1823,64 @@ fn home_covers_come_and_go_with_the_window() {
 }
 
 #[test]
+fn liked_covers_come_once_they_show_a_few_at_a_time() {
+    let cover = || Some(Arc::new(Cover { side: 180, rgba: vec![0; 180 * 180 * 4] }));
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    let ids: Vec<String> = (0..40).map(|i| format!("h{i}")).collect();
+    backend.set_likes(likes(&ids.iter().map(String::as_str).collect::<Vec<_>>()));
+    backend.command(Command::RowCovers(true));
+    let asked = |backend: &mut Backend<FakeIo>| backend.io().covers.iter().filter(|id| id.starts_with('h')).count();
+    let under_way = |backend: &Backend<FakeIo>| backend.cover_requests.len();
+    // Only Home's, before they show, and never more than so many under way.
+    assert!(asked(&mut backend) <= HOME_SONGS);
+    backend.command(Command::OpenLiked);
+    assert_eq!(under_way(&backend), COVERS_AT_ONCE);
+    // Each that comes, or fails, makes room for the next, until all are there.
+    for i in 0..200 {
+        let Some(id) = backend.cover_requests.iter().next().cloned() else { break };
+        backend.handle(Message::Cover(id, if i % 5 == 0 { None } else { cover() }));
+        assert!(under_way(&backend) <= COVERS_AT_ONCE);
+    }
+    assert_eq!((under_way(&backend), asked(&mut backend)), (0, 40));
+    assert!(ids.iter().all(|id| backend.row_covers.contains_key(id) || backend.failed_covers.contains(id)));
+
+    // Closing the window lets go of them all.
+    backend.command(Command::RowCovers(false));
+    assert!(backend.view().row_covers.is_empty());
+}
+
+#[test]
+fn an_artists_top_songs_have_covers_while_the_card_is_open() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.command(Command::RowCovers(true));
+    backend.command(Command::OpenArtist("UCa".into(), "Somebody".into()));
+    let artist = Artist { songs: vec![Track::new("t0", "Top", "Somebody")], ..Artist::default() };
+    backend.artist = Some(Arc::new(artist));
+    backend.artist_changed();
+    assert_eq!(backend.io().covers.last().map(String::as_str), Some("t0"));
+    backend.handle(Message::Cover("t0".into(), Some(Arc::new(Cover { side: 1, rgba: vec![0; 4] }))));
+    assert!(backend.view().row_covers.contains_key("t0"));
+    backend.command(Command::CloseArtist);
+    assert!(!backend.view().row_covers.contains_key("t0"));
+}
+
+#[test]
+fn search_results_have_covers_until_the_search_is_closed() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.command(Command::RowCovers(true));
+    backend.results = vec![Track::new("r0", "Found", "Somebody")];
+    backend.update_row_covers();
+    assert_eq!(backend.io().covers.last().map(String::as_str), Some("r0"));
+    backend.handle(Message::Cover("r0".into(), Some(Arc::new(Cover { side: 1, rgba: vec![0; 4] }))));
+    assert!(backend.view().row_covers.contains_key("r0"));
+    backend.command(Command::ClearResults);
+    assert!(!backend.view().row_covers.contains_key("r0"));
+}
+
+#[test]
 fn queue_covers_go_with_their_radio() {
     let cover = || Some(Arc::new(Cover { side: 2, rgba: vec![0; 16] }));
     let mut backend = seeded(&settings(), &mix(5));
