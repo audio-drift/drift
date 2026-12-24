@@ -12,11 +12,11 @@
 
 ## Queue logic
 
-Queue logic: each playlist song takes a turn as the seed, then a few tracks from its mix follow; nothing but playlist songs repeats. Searching a song sets chain mode (`chain`), where the radio follows mix after mix from that one seed; so does a link to one song (`video_link_id`), while a link that names a playlist too is the playlist's.
+Queue logic: each playlist song takes a turn as the seed, then a few tracks from its mix follow; nothing but playlist songs repeats. Searching a song sets chain mode (`chain`), where the radio follows mix after mix from that one seed; so does a link to one song (`video_link_id`), while a link that names a playlist too is the playlist's. Once mixes bring nothing new, `add_radio` forgets what was heard, after a whole pass of a playlist's songs, or `CHAIN_EMPTY_MIXES` mixes in a row in chain mode, so the radio repeats rather than stops. If there is nothing even then (`exhausted`: every song disliked, or a mix that is only its own seed), the next mix is asked for with the next track, or with nothing left to play after a wait, as when a mix can't be loaded (`mix_loaded`, `refill_after`), and not at once, which would never end.
 
 ## Loading a playlist or genre
 
-A playlist or genre being loaded sets the radio before it aside (`Kept`), and one that can't be loaded puts it back (`restore_radio`), its error in the window. With no radio to go back to, as at launch, it is loaded again (`load_failed`, `reload`): by itself while the network is the cause (`tools::unreachable` for yt-dlp), and by N, or Play once the track has ended. The `playlistUrl` setting is only written once the playlist has loaded.
+A playlist or genre being loaded sets the radio before it aside (`Kept`), and one that can't be loaded puts it back (`restore_radio`), its error in the window. With no radio to go back to, as at launch, it is loaded again (`load_failed`, `reload`): by itself while the network is the cause (`tools::unreachable` for yt-dlp), and by N, or Play once the track has ended. N and X pressed while one loads are kept (`waiting`): the first song that comes plays at once, of the new radio or of the one put back. The `playlistUrl` setting is only written once the playlist has loaded.
 
 ## Moods and genres
 
@@ -32,4 +32,4 @@ Up next's buttons (`PlayNext`, `LikeQueued`, `RemoveQueued`) never interrupt the
 
 ## The next launch, loudness and repeat
 
-Each track played is saved with its mode under `last/` and the position at shutdown; the next launch plays it again and seeks on mpv's first `time-pos` (`resume_at`), as a track does whose link went bad halfway, so it goes on from where it was. Loudness is leveled by mpv's `dynaudnorm` filter (`NORMALIZE`, the `normalize` setting, L key), set over IPC like the volume. Repeat one track (R key, the `repeat` setting, MPRIS `LoopStatus` "Track", SMTC's `AutoRepeatMode`, macOS's `changeRepeatModeCommand`) is mpv's `loop-file`, so the track starts over from the stream mpv has, with no end event; N still moves on.
+Each track played is saved with its mode under `last/` and the position at shutdown; the next launch plays it again and seeks on mpv's first `time-pos` (`resume_at`), as a track does whose link went bad or whose stream was cut off halfway, so it goes on from where it was (`at`, which knows a seek mpv hasn't got to yet, `sought`). Loudness is leveled by mpv's `dynaudnorm` filter (`NORMALIZE`, the `normalize` setting, L key), set over IPC like the volume. Repeat one track (R key, the `repeat` setting, MPRIS `LoopStatus` "Track", SMTC's `AutoRepeatMode`, macOS's `changeRepeatModeCommand`) is mpv's `loop-file`, so the track starts over from the stream mpv has, with no end event; N still moves on.

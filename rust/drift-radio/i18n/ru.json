@@ -15,6 +15,7 @@
     "other": "%n трека в плейлисте"
   },
   "Couldn't reach YouTube Music: %1": "Нет связи с YouTube Music: %1",
+  "Couldn't reach YouTube. Drift keeps trying.": "Нет связи с YouTube. Drift пробует снова.",
   "Finding the next track…": "Ищу следующий трек…",
   "Couldn't play “%1”, skipped it.": "Не удалось воспроизвести «%1», пропущено.",
   "Start radio": "Запустить радио",

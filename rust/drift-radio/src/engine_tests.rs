@@ -33,8 +33,12 @@ struct FakeIo {
     browsers: Vec<String>,
     /// Drift has a yt-dlp of its own, which it may update.
     own_ytdlp: bool,
-    /// `yt-dlp -U` runs started.
+    /// Looks for a newer yt-dlp started.
     ytdlp_updates: usize,
+    /// The versions put in the old one's place.
+    ytdlp_installs: Vec<String>,
+    /// The waits for YouTube to be reached.
+    looks_again: Vec<(u64, Duration)>,
 }
 
 impl Io for FakeIo {
@@ -74,6 +78,9 @@ impl Io for FakeIo {
         self.ytdlp_updates += usize::from(self.own_ytdlp);
         self.own_ytdlp
     }
+    fn install_ytdlp(&mut self, version: &str) {
+        self.ytdlp_installs.push(version.to_owned());
+    }
     fn mpv_command(&mut self, args: Value) {
         self.commands.push(args);
     }
@@ -83,6 +90,9 @@ impl Io for FakeIo {
     }
     fn refill_after(&mut self, delay: Duration) {
         self.refills.push(delay);
+    }
+    fn look_again_after(&mut self, token: u64, delay: Duration) {
+        self.looks_again.push((token, delay));
     }
     fn fetch_cover(&mut self, id: &str) {
         self.covers.push(id.to_owned());
@@ -629,6 +639,7 @@ fn undo_plays_a_song_again_that_has_stopped() {
 fn a_removed_song_put_back_plays_if_the_radio_waits() {
     let mut backend = fresh(&settings());
     backend.command(Command::PlayId("a".into()));
+    backend.found("a", false);
     backend.add_radio(&track("a", "", ""), &mix(1));
     backend.command(Command::RemoveQueued("m0".into(), 0));
     backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
@@ -2086,6 +2097,9 @@ fn an_out_of_date_yt_dlp_is_said_to_be() {
     assert!(backend.error().is_empty());
     backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
     backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    // Neither its link nor its page plays: yt-dlp is asked what it is before it is skipped.
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m4: Video unavailable\n".to_vec());
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
     assert!(backend.error().starts_with("Couldn't play"));
 }
 
@@ -2211,15 +2225,208 @@ fn drift_s_own_yt_dlp_is_updated_once_a_day_between_resolves() {
     backend.links_run_ends();
     backend.plays_at(3.0);
     assert_eq!(backend.io().ytdlp_updates, 1);
-    // No yt-dlp starts while it is replaced.
+    // The old one goes on finding links while the new one is downloaded, which waits for it to end.
     for _ in 0..3 {
         backend.command(Command::Next);
     }
-    assert_eq!(backend.link_runs().len(), 1);
-    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
     assert_eq!(backend.link_runs().len(), 2);
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    assert!(backend.io().ytdlp_installs.is_empty());
+    backend.finds_the_rest();
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
+    // No yt-dlp starts while it is replaced.
+    backend.radio().push_back(track("x", "X", "C"));
+    for _ in 0..3 {
+        backend.command(Command::Next);
+    }
+    assert_eq!(backend.link_runs().len(), 2);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.link_runs().len(), 3);
     backend.plays_at(4.0);
+    assert_eq!((backend.io().ytdlp_updates, backend.io().ytdlp_installs.len()), (1, 1));
+}
+
+#[test]
+fn direct_links_need_no_yt_dlp_and_do_not_wait_for_its_update() {
+    let mut backend = direct(&settings(), &mix(4));
+    backend.radio().push_back(track("x", "X", "C"));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    backend.direct_found("m0", false);
+    // YouTube's player has nothing for "m1", and yt-dlp is out of date.
+    backend.direct_found("m2", false);
+    backend.command(Command::Next);
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m1: The page needs to be reloaded.\n".to_vec());
+    assert_eq!((backend.io().ytdlp_updates, backend.status()), (1, "Updating yt-dlp…"));
+    // "m1" waits for the new one, the songs after it get their links meanwhile.
+    let (links, resolves) = (backend.link_runs().len(), backend.io().resolves.len());
+    assert_eq!(backend.direct_runs().last().unwrap()[..2], ["m3", "x"]);
+    backend.direct_found("m3", false);
+    backend.direct_found("x", false);
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    // A direct run keeps nothing from moving yt-dlp's folder.
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
+    backend.command(Command::Next);
+    assert_eq!(backend.io().loads.last().unwrap(), "https://direct/m2");
+    // Nor does direct rest while there is no yt-dlp to find the links instead, and its misses don't count.
+    let rest = Some(backend.io.now() + Duration::from_secs(60));
+    backend.direct_rest = rest;
+    let runs = backend.direct_runs().len();
+    for id in ["y1", "y2", "y3", "y4"] {
+        backend.radio().push_back(track(id, id, "C"));
+    }
+    while backend.current().id != "y4" {
+        backend.direct_ends();
+        backend.command(Command::Next);
+    }
+    assert!(backend.direct_runs().len() > runs + 1);
+    assert_eq!((backend.direct_misses, backend.direct_rest), (0, rest));
+    assert_eq!((backend.link_runs().len(), backend.io().resolves.len()), (links, resolves));
+}
+
+#[test]
+fn a_network_lost_during_a_yt_dlp_update_is_waited_out() {
+    let mut backend = direct(&settings(), &mix(5));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    for id in ["m0", "m2", "m3"] {
+        backend.direct_found(id, false);
+    }
+    backend.direct_ends();
+    backend.handle(Message::Mpv(mpv::Event::Duration(240.0)));
+    backend.plays_at(30.0);
+    // "m1" needs a newer yt-dlp, and the network goes while that is on its way.
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m1: The page needs to be reloaded.\n".to_vec());
+    let runs = backend.direct_runs().len();
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    for (round, waits) in [(1, vec![5]), (2, vec![5, 10])] {
+        assert_eq!((backend.direct_runs().len(), backend.direct_runs().last().unwrap()[0]), (runs + round, "m0"));
+        backend.direct_ends();
+        assert_eq!((backend.waits(), backend.resolving.is_none()), (waits, true));
+        backend.wait_is_over();
+    }
+    assert_eq!(backend.direct_runs().len(), runs + 3);
+    backend.direct_found("m0", false);
+    assert_eq!(backend.io().loads.last().unwrap(), "https://direct/m0");
+    assert_eq!(backend.resume_at, 30);
+
+    // N asks for a song the player missed before at once.
+    backend.direct_ends();
+    backend.command(Command::Next);
+    assert_eq!((backend.direct_runs().last().unwrap()[0], backend.resolving.is_some()), ("m1", true));
+    // The new yt-dlp looks for what the player missed as soon as it is there.
+    backend.direct_ends();
+    assert!(backend.look_again.is_some());
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
+    assert_eq!(backend.io().resolves, ["m1"]);
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.io().resolves, ["m1", "m1"]);
+}
+
+#[test]
+fn an_answer_from_before_a_yt_dlp_update_says_nothing_of_the_network_after_it() {
+    let mut backend = direct(&settings(), &mix(4));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    backend.direct_ends();
+    backend.links_run_unreachable();
+    backend.wait_is_over();
+    // The next song has a link, and "m0" needs a newer yt-dlp.
+    backend.direct_found("m1", false);
+    backend.direct_ends();
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    assert!(backend.ytdlp_awaited);
+    // The network goes again before that is there.
+    backend.direct_ends();
+    let resolves = backend.io().resolves.len();
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Failed("no network".into())));
+    assert_eq!((backend.io().resolves.len(), backend.io().resolves[resolves].as_str()), (resolves + 1, "m0"));
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m0", UNREACHABLE));
+    assert!(backend.awaiting_stream && backend.look_again.is_some());
+    assert!(backend.io().loads.is_empty());
+}
+
+#[test]
+fn a_track_waits_out_two_drops_in_a_row_during_a_yt_dlp_update() {
+    let mut backend = direct(&settings(), &mix(4));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    for id in ["m0", "m1", "m2", "m3"] {
+        backend.direct_found(id, false);
+    }
+    backend.direct_ends();
+    backend.handle(Message::Mpv(mpv::Event::Duration(240.0)));
+    backend.plays_at(100.0);
+    assert!(backend.update_ytdlp(YTDLP_RECHECK, true));
+    for second in [100, 105] {
+        backend.plays_at(second as f64);
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+        backend.direct_ends();
+        backend.wait_is_over();
+        backend.direct_found("m0", false);
+        assert_eq!((backend.current().id.as_str(), backend.resume_at), ("m0", second));
+        backend.plays_at(0.0);
+        backend.plays_at(second as f64);
+    }
+}
+
+#[test]
+fn links_refused_while_yt_dlp_is_replaced_are_asked_for_after_a_pause() {
+    let mut backend = direct(&settings(), &mix(1));
+    backend.ytdlp_stage = YtdlpStage::Installing;
+    backend.command(Command::TogglePause);
+    for waits in [vec![5], vec![5, 5]] {
+        let runs = backend.direct_runs().len();
+        while backend.resolving.is_some() && backend.direct_runs().len() < runs + 10 {
+            let token = backend.io().direct_runs.last().unwrap().0;
+            backend.direct_found("m0", true);
+            backend.handle(Message::DirectEnded(token));
+        }
+        assert_eq!((backend.waits(), backend.resolving.is_none()), (waits, true));
+        backend.wait_is_over();
+    }
+}
+
+#[test]
+fn a_new_yt_dlp_waits_for_a_page_opened_while_paused() {
+    let mut backend = playing();
+    backend.io().own_ytdlp = true;
+    backend.finds_the_rest();
+    backend.plays_at(6.0);
+    backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    backend.starts();
+    assert!(backend.io().ytdlp_installs.is_empty());
+    // Its length is there before it plays.
+    backend.handle(Message::Mpv(mpv::Event::Duration(240.0)));
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
+}
+
+#[test]
+fn a_new_yt_dlp_waits_for_mpv_s_own_run_and_keeps_tracks_off_the_page() {
+    let mut backend = playing();
+    backend.io().own_ytdlp = true;
+    backend.finds_the_rest();
+    backend.plays_at(6.0);
     assert_eq!(backend.io().ytdlp_updates, 1);
+    // The link goes bad, and mpv looks for another with a yt-dlp of its own, which it starts after the file.
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    backend.starts();
+    assert!(backend.io().ytdlp_installs.is_empty());
+    backend.plays_at(0.0);
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
+    // While it is replaced, the next one whose link is bad waits for the new one.
+    backend.command(Command::Next);
+    let loads = backend.io().loads.len();
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!((backend.io().loads.len(), backend.current().id.as_str()), (loads, "b"));
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    backend.found("b", false);
+    assert_eq!((backend.io().loads.len(), backend.current().id.as_str()), (loads + 1, "b"));
 }
 
 #[test]
@@ -2418,16 +2625,69 @@ fn a_playlist_waits_for_the_yt_dlp_update() {
     backend.resolved(Some("https://stream/p1"));
     backend.plays_at(1.0);
     assert_eq!(backend.io().ytdlp_updates, 1);
+    backend.links_run_ends();
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    assert_eq!(backend.io().ytdlp_installs.len(), 1);
     backend.command(Command::Submit("https://music.youtube.com/playlist?list=PLy".into()));
     assert_eq!(backend.status(), "Loading playlist…");
     assert_eq!(backend.io().fetches.len(), 1);
-    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
     assert_eq!(backend.status(), "Loading playlist…");
     assert_eq!(backend.io().fetches.len(), 2);
     let (token, url) = backend.io().fetches[1].clone();
     assert_eq!(url, "https://music.youtube.com/playlist?list=PLy");
     backend.handle(Message::Fetched(token, playlist_of_one()));
     assert_eq!(backend.current().id, "p1");
+}
+
+#[test]
+fn a_playlist_does_not_wait_for_a_yt_dlp_to_download() {
+    let mut backend = resumed_playlist();
+    backend.fetched(playlist_of_one());
+    backend.resolved(Some("https://stream/a"));
+    backend.resolved(Some("https://stream/p1"));
+    backend.plays_at(1.0);
+    assert_eq!(backend.io().ytdlp_updates, 1);
+    backend.command(Command::Submit("https://music.youtube.com/playlist?list=PLy".into()));
+    assert_eq!(backend.io().fetches.len(), 2);
+    // Downloaded, the new one lets it finish. Not even needed, it doesn't start the playlist over.
+    backend.links_run_ends();
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    assert!(backend.io().ytdlp_installs.is_empty());
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
+    assert_eq!((backend.io().fetches.len(), backend.io().killed_fetches), (2, 0));
+    backend.fetched(playlist_of_one());
+    assert_eq!(backend.current().id, "p1");
+}
+
+#[test]
+fn a_playlist_waiting_for_a_new_yt_dlp_has_it_installed() {
+    // Paused, and with no link to look for, nothing else would.
+    let mut backend = playing();
+    backend.io().own_ytdlp = true;
+    backend.finds_the_rest();
+    backend.plays_at(6.0);
+    backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    assert!(backend.io().ytdlp_installs.is_empty());
+    backend.handle(Message::Command(Command::Submit("https://music.youtube.com/playlist?list=PLz".into())));
+    assert_eq!((backend.io().fetches.len(), backend.io().ytdlp_installs.len()), (1, 1));
+    backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::Updated("2026.12.06".into())));
+    assert_eq!(backend.io().fetches.len(), 2);
+
+    // Nor once the track has ended, and the playlist that was listed can't be loaded.
+    let mut backend = resumed_playlist();
+    backend.found("a", false);
+    backend.links_run_ends();
+    backend.fetched(failure("ERROR: [youtube:tab] PLx: The playlist does not exist."));
+    backend.plays_at(5.0);
+    backend.command(Command::Next);
+    backend.handle(Message::YtdlpDownloaded("2026.12.06".into()));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    assert!(backend.io().ytdlp_installs.is_empty());
+    backend.fetched(failure("ERROR: [youtube:tab] PLx: The playlist does not exist."));
+    assert_eq!(backend.io().ytdlp_installs, ["2026.12.06"]);
 }
 
 #[test]
@@ -2565,12 +2825,11 @@ fn a_genre_that_fails_to_load_leaves_the_radio_as_it_was() {
     backend.fail_last();
     assert!(backend.error().contains("Techno"));
     assert!(backend.genre().is_empty());
-    // "a", disliked while it loaded, stays disliked.
+    // "a", disliked while it loaded, stays disliked, and makes way for the next.
     assert_eq!(backend.settings.lock().strings("disliked"), ["a"]);
     assert!(backend.radio().is_disliked("a"));
-    assert_eq!(backend.queue()[0].id, "b");
-    backend.command(Command::Next);
     assert_eq!(backend.current().id, "b");
+    assert_eq!(backend.queue()[0].id, "c");
 }
 
 #[test]
@@ -2589,10 +2848,468 @@ fn undo_after_x_works_while_a_playlist_loads_and_after_it_failed() {
             backend.fetched(offline());
         }
         assert_eq!(backend.current().id, "a");
-        assert_eq!(backend.io().loads, ["https://stream/a"]); // it never stopped
+        // Only the radio that went on without it had it stop.
+        assert_eq!(backend.io().loads.len(), 1 + usize::from(fails_first));
         assert_eq!(ids(&backend.queue()), ["b", "c", "d", "e", "f", "g"]);
         assert!(!backend.radio().is_disliked("a"));
         assert!(backend.settings.lock().strings("disliked").is_empty());
+    }
+}
+
+#[test]
+fn n_while_a_playlist_loads_goes_on_as_soon_as_it_can() {
+    // At launch, where the track before plays on once the playlist has loaded.
+    let mut backend = resumed_playlist();
+    backend.found("a", false);
+    backend.plays_at(5.0);
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("a", "Finding the next track…"));
+    backend.fetched(playlist_of_one());
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("p1", ""));
+
+    // One that can't be loaded gives way to the radio before, which goes on to its next song.
+    let mut backend = playing();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("a", "Loading playlist…"));
+    backend.fetched(offline());
+    assert_eq!(backend.current().id, "b");
+
+    // A genre is no different.
+    let mut backend = playing();
+    backend.command(Command::PlayQuery("phonk".into()));
+    backend.command(Command::Next);
+    backend.fail_last();
+    assert_eq!(backend.current().id, "b");
+}
+
+#[test]
+fn n_after_p_while_a_playlist_loads_comes_back() {
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "a");
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "b");
+    assert!(!backend.waiting);
+}
+
+/// What yt-dlp says with no network, when it asks to be updated as well.
+const NO_NETWORK: &str = "ERROR: [youtube] a: Unable to download API page: ('Unable to connect to proxy') (caused by \
+                          ProxyError('no route')); please report this issue. Confirm you are on the latest version \
+                          using  yt-dlp -U";
+
+impl Backend<FakeIo> {
+    /// The last quick run ends without having reached YouTube.
+    fn links_run_unreachable(&mut self) {
+        let token = self.io.link_runs.last().expect("a links run").0;
+        self.handle(Message::LinksEnded(token, failure(NO_NETWORK)));
+    }
+
+    /// The last wait for YouTube is over.
+    fn wait_is_over(&mut self) {
+        let token = self.io.looks_again.last().expect("a wait").0;
+        self.handle(Message::LookAgain(token));
+    }
+
+    fn waits(&self) -> Vec<u64> {
+        self.io.looks_again.iter().map(|(_, wait)| wait.as_secs()).collect()
+    }
+}
+
+#[test]
+fn a_track_waits_out_a_lost_network() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    // "b" has no link, and neither YouTube nor yt-dlp's releases can be reached.
+    backend.io().own_ytdlp = true;
+    let runs = backend.link_runs().len() + backend.io().resolves.len();
+    for wait in [5, 10, 15, 20, 25, 30, 30] {
+        backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+        assert_eq!(backend.waits().last(), Some(&wait));
+        assert_eq!((backend.current().id.as_str(), backend.error()), ("b", UNREACHABLE));
+        // Nothing starts before the wait is over, and one that is out of date changes nothing.
+        backend.handle(Message::LookAgain(0));
+        assert!(backend.resolving.is_none());
+        backend.wait_is_over();
+        assert!(backend.resolving.is_some());
+    }
+    assert!(backend.link_runs().len() + backend.io().resolves.len() > runs);
+    assert_eq!((backend.io().ytdlp_updates, backend.io().loads.len()), (0, 1));
+    // Paused meanwhile, it waits for Play once the network is back.
+    backend.command(Command::Pause);
+    backend.found("b", false);
+    assert_eq!(backend.io().loads.last().unwrap(), "https://stream/b");
+    assert!(backend.io().loaded_paused && backend.error().is_empty());
+    assert_eq!(backend.unreached, 0);
+}
+
+#[test]
+fn a_quick_run_that_reached_nothing_is_not_followed_by_a_slower_one() {
+    let mut backend = playing();
+    let resolves = backend.io().resolves.len();
+    backend.links_run_unreachable();
+    assert_eq!((backend.waits(), backend.io().resolves.len()), (vec![5], resolves));
+    // "a" plays on, so there is nothing to say yet.
+    assert!(backend.error().is_empty());
+    // The next track is looked for at once, whatever is left of the wait.
+    let runs = backend.link_runs().len();
+    backend.command(Command::Next);
+    assert_eq!(backend.link_runs().len(), runs + 1);
+    backend.links_run_unreachable();
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("b", UNREACHABLE));
+    // N tries the one after it.
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("c", ""));
+    assert_eq!(backend.link_runs().len(), runs + 2);
+}
+
+#[test]
+fn a_track_only_yt_dlp_cannot_reach_does_not_hold_the_radio_up() {
+    // YouTube's player answers, but yt-dlp never gets through, and this one track needs it.
+    let mut backend = direct(&settings(), &mix(4));
+    backend.io().own_ytdlp = true;
+    backend.command(Command::TogglePause);
+    backend.direct_found("m1", false);
+    backend.direct_ends();
+    backend.links_run_unreachable();
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m0", UNREACHABLE));
+    backend.wait_is_over();
+    // It has the next one's link, and asks for it once more.
+    assert_eq!(backend.direct_runs().last().unwrap()[..2], ["m0", "m1"]);
+    backend.direct_found("m1", false);
+    backend.direct_ends();
+    backend.links_run_unreachable();
+    // Its hint to update, as `ytdlp_outdated` knows it, is about the network, too.
+    let hint = NO_NETWORK.replace("using  yt-dlp", "using yt-dlp");
+    assert!(tools::ytdlp_outdated(hint.as_bytes()));
+    backend.resolved_output(false, Vec::new(), hint.into());
+    assert_eq!(backend.waits(), [5]);
+    assert_eq!(backend.io().loads, [tools::watch_url("m0")]);
+    assert_eq!(backend.io().ytdlp_updates, 0);
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!(backend.io().loads.last().unwrap(), "https://direct/m1");
+    assert_eq!(backend.error(), "Couldn't play “Mix 0”, skipped it.");
+}
+
+#[test]
+fn an_answer_about_any_song_up_next_says_the_network_is_there() {
+    let failing = "ERROR: [youtube] m0: x (caused by <HTTPError 503: Service Unavailable>)\n";
+    // The song after "m0" has no link either. A later one plays, its link had already, or "m1" is gone.
+    for (later, m1) in [(true, "x (caused by <HTTPError 503: Service Unavailable>)"), (false, "Video unavailable")] {
+        let mut backend = direct(&settings(), &mix(4));
+        backend.command(Command::TogglePause);
+        for round in 0..2 {
+            assert_eq!(backend.direct_runs().last().unwrap()[..4], ["m0", "m1", "m2", "m3"]);
+            if later {
+                backend.direct_found("m2", false);
+            }
+            backend.direct_ends();
+            assert_eq!(backend.link_runs().last().unwrap()[..2], ["m0", "m1"]);
+            let token = backend.io().link_runs.last().unwrap().0;
+            backend.handle(Message::LinksEnded(token, failure(&format!("{failing}ERROR: [youtube] m1: {m1}\n"))));
+            if round == 0 {
+                assert_eq!((backend.waits(), backend.error()), (vec![5], UNREACHABLE));
+                backend.wait_is_over();
+            }
+        }
+        backend.resolved_output(false, Vec::new(), failing.into());
+        assert_eq!((backend.waits(), backend.io().loads.clone()), (vec![5], vec![tools::watch_url("m0")]));
+    }
+}
+
+#[test]
+fn one_track_youtube_fails_on_does_not_hold_a_signed_in_radio_up() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    // An answer about the next track says so, be it a link or why there is none.
+    for (found, stderr) in [(true, ""), (false, "ERROR: [youtube] m1: Video unavailable\n")] {
+        let mut backend = seeded(&settings, &mix(3));
+        backend.command(Command::TogglePause);
+        let failing = b"ERROR: [youtube] m0: x (caused by <HTTPError 503: Service Unavailable>)\n";
+        backend.resolved_output(false, Vec::new(), failing.to_vec());
+        assert_eq!(backend.error(), UNREACHABLE);
+        backend.wait_is_over();
+        assert_eq!(backend.io().resolves, ["m0", "m1"]);
+        let link = if found { b"https://stream/m1\n".to_vec() } else { Vec::new() };
+        backend.resolved_output(found, link, stderr.into());
+        if !found {
+            // Once more, without the sign-in.
+            backend.resolved_output(false, Vec::new(), stderr.into());
+        }
+        for _ in 0..2 {
+            assert_eq!(backend.io().resolves.last().unwrap(), "m0");
+            backend.resolved_output(false, Vec::new(), failing.to_vec());
+        }
+        assert_eq!((backend.waits(), backend.io().loads.len()), (vec![5], 1));
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+        assert_eq!(backend.current().id, "m1");
+    }
+}
+
+#[test]
+fn a_track_waits_out_every_outage_it_meets() {
+    let ended = |error| Message::Mpv(mpv::Event::Ended { error });
+    let mut backend = plays_at_of_240(100.0);
+    for second in [100, 104, 180] {
+        backend.plays_at(second as f64);
+        backend.handle(ended(false));
+        backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+        assert_eq!((backend.current().id.as_str(), backend.error()), ("a", UNREACHABLE));
+        backend.wait_is_over();
+        backend.finds_the_rest();
+        assert_eq!((backend.awaiting_stream, backend.resume_at), (false, second));
+        backend.plays_at(0.0);
+        backend.plays_at(second as f64);
+    }
+}
+
+#[test]
+fn a_lost_network_does_not_turn_direct_links_off() {
+    let mut backend = direct(&settings(), &mix(4));
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.direct_runs().len(), 1);
+    // More videos missed than it takes to give up on them.
+    backend.direct_ends();
+    backend.links_run_unreachable();
+    backend.wait_is_over();
+    assert_eq!(backend.direct_runs().len(), 2);
+    backend.direct_found("m0", false);
+    assert_eq!(backend.io().loads, ["https://direct/m0"]);
+}
+
+#[test]
+fn a_lost_network_says_nothing_of_the_sign_in() {
+    let settings = settings();
+    settings.lock().set("cookies", "firefox");
+    let mut backend = seeded(&settings, &mix(3));
+    backend.command(Command::TogglePause);
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!(backend.io().resolves, ["m0"]);
+    backend.wait_is_over();
+    // Lost only once the sign-in was left off for another try.
+    backend.resolved_output(false, Vec::new(), b"ERROR: [youtube] m0: The page needs to be reloaded.\n".to_vec());
+    assert_eq!(backend.io().cookies, "");
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!(backend.io().cookies, "firefox");
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m0", UNREACHABLE));
+}
+
+#[test]
+fn a_track_mpv_loses_with_the_network_goes_on_from_where_it_was() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.plays_at(150.0);
+    // Neither the link nor the page opens.
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!((backend.current().id.as_str(), backend.awaiting_stream), ("a", true));
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("a", UNREACHABLE));
+    backend.shutdown();
+    assert_eq!(backend.settings.lock().int("last/position", 0), 150);
+    backend.wait_is_over();
+    backend.resolved(Some("https://stream/again"));
+    assert_eq!(backend.io().loads.last().unwrap(), "https://stream/again");
+    backend.plays_at(0.0);
+    assert_eq!(backend.io().commands.last(), Some(&json!(["seek", 150, "absolute"])));
+}
+
+#[test]
+fn a_track_that_plays_from_nothing_is_skipped() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    for _ in 0..2 {
+        assert_eq!(backend.current().id, "a");
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+        if backend.awaiting_stream && backend.current().id == "a" {
+            backend.resolved(Some("https://stream/other"));
+        }
+    }
+    assert_eq!(backend.current().id, "b");
+    assert!(backend.error().contains("skipped"));
+}
+
+/// "a" playing at this second of 240.
+fn plays_at_of_240(second: f64) -> Backend<FakeIo> {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.handle(Message::Mpv(mpv::Event::Duration(240.0)));
+    backend.plays_at(second);
+    backend
+}
+
+#[test]
+fn a_stream_cut_off_halfway_is_not_the_end() {
+    let ended = || Message::Mpv(mpv::Event::Ended { error: false });
+    let mut backend = plays_at_of_240(100.0);
+    for second in [100, 150] {
+        backend.handle(ended());
+        assert_eq!((backend.current().id.as_str(), backend.awaiting_stream), ("a", true));
+        // What mpv still says of the stream before is no end of the one to come.
+        backend.handle(ended());
+        backend.resolved(Some("https://stream/more"));
+        backend.plays_at(0.0);
+        assert_eq!(backend.io().commands.last(), Some(&json!(["seek", second, "absolute"])));
+        backend.plays_at(second as f64);
+        backend.plays_at(150.0);
+    }
+    // One that gets no further is over, whatever its length is said to be.
+    backend.handle(ended());
+    assert_eq!(backend.current().id, "b");
+
+    // Not so where the user went back to since.
+    let mut backend = plays_at_of_240(200.0);
+    backend.handle(ended());
+    backend.resolved(Some("https://stream/more"));
+    backend.plays_at(0.0);
+    backend.command(Command::SeekTo(30));
+    backend.plays_at(30.0);
+    backend.plays_at(90.0);
+    backend.io().elapsed += SEEK_SETTLES;
+    backend.plays_at(90.0);
+    backend.handle(ended());
+    assert_eq!((backend.current().id.as_str(), backend.resume_at), ("a", 90));
+
+    // One near its end is over, or of no known length.
+    let mut backend = plays_at_of_240(231.0);
+    backend.handle(ended());
+    assert_eq!(backend.current().id, "b");
+    let mut backend = plays_at_of_240(100.0);
+    backend.handle(Message::Mpv(mpv::Event::Duration(0.0)));
+    backend.handle(ended());
+    assert_eq!(backend.current().id, "b");
+}
+
+#[test]
+fn a_seek_to_the_end_ends_the_track() {
+    let ended = || Message::Mpv(mpv::Event::Ended { error: false });
+    for seeks in [vec![Command::SeekTo(239)], vec![Command::Seek(60); 3]] {
+        // mpv ends the file before it says where the seek led, or says where it was once more.
+        for stale in [false, true] {
+            let mut backend = plays_at_of_240(60.0);
+            seeks.iter().cloned().for_each(|seek| backend.command(seek));
+            if stale {
+                backend.handle(Message::Mpv(mpv::Event::Position(60.2)));
+            }
+            backend.handle(ended());
+            assert_eq!(backend.current().id, "b");
+        }
+    }
+    // A stream lost by a seek goes on from there, and one lost later from where it was by then.
+    for (heard, second) in [(None, 120), (Some(120.0), 180), (Some(20.0), 180)] {
+        let mut backend = plays_at_of_240(60.0);
+        backend.command(Command::SeekTo(120));
+        if let Some(heard) = heard {
+            backend.handle(Message::Mpv(mpv::Event::Position(heard)));
+            backend.io().elapsed += SEEK_SETTLES;
+            backend.handle(Message::Mpv(mpv::Event::Position(180.0)));
+        }
+        backend.handle(ended());
+        assert_eq!((backend.current().id.as_str(), backend.resume_at), ("a", second));
+    }
+}
+
+#[test]
+fn a_file_mpv_plays_ends_where_it_ends() {
+    for error in [false, true] {
+        let mut backend = fresh(&settings());
+        backend.command(Command::PlayUrl("https://example.com/a.mp3".into()));
+        backend.handle(Message::Mpv(mpv::Event::Duration(240.0)));
+        backend.plays_at(100.0);
+        backend.handle(Message::Mpv(mpv::Event::Ended { error }));
+        assert!(backend.link_runs().is_empty() && !backend.awaiting_stream);
+    }
+}
+
+impl Backend<FakeIo> {
+    /// YouTube Music answers each mix asked for with these songs, until no other is, or this many were.
+    fn answers_mixes(&mut self, songs: &[(&str, &str)], most: usize) -> usize {
+        for asked in 0..most {
+            if self.mix_request.is_none() {
+                return asked;
+            }
+            self.answer_last(songs_of(songs));
+        }
+        most
+    }
+}
+
+#[test]
+fn a_song_whose_mix_is_itself_is_not_asked_about_without_end() {
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayId("a".into()));
+    backend.found("a", false);
+    backend.plays_at(1.0);
+    assert!(backend.answers_mixes(&[("a", "Song")], 50) < 50);
+    // With nothing else to play it plays again, each time after a handful of requests.
+    for _ in 0..5 {
+        assert_eq!(ids(&backend.queue()), ["a"]);
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+        assert_eq!(backend.current().id, "a");
+        let mut asked = 0;
+        while backend.queue().is_empty() {
+            asked += backend.answers_mixes(&[("a", "Song")], 50);
+            assert!(asked < 20, "asked {asked} times");
+            backend.handle(Message::Refill);
+        }
+        asked += backend.answers_mixes(&[("a", "Song")], 50);
+        assert!(asked < 20, "asked {asked} times");
+        // It plays, so that is no error.
+        assert!(backend.error().is_empty());
+        backend.found("a", false);
+    }
+}
+
+#[test]
+fn a_song_s_radio_plays_what_it_played_once_there_is_nothing_new() {
+    let songs = [("a", "Song"), ("b", "Second"), ("c", "Third")];
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayId("a".into()));
+    let mut played = Vec::new();
+    for _ in 0..9 {
+        assert!(backend.answers_mixes(&songs, 50) < 50);
+        backend.handle(Message::Refill);
+        assert!(backend.answers_mixes(&songs, 50) < 50);
+        played.push(backend.current().id.clone());
+        backend.command(Command::Next);
+    }
+    for id in ["a", "b", "c"] {
+        assert!(played.iter().filter(|played| *played == id).count() > 1, "{played:?}");
+    }
+    assert!(played.windows(2).all(|two| two[0] != two[1]), "{played:?}");
+}
+
+#[test]
+fn a_radio_of_disliked_songs_asks_ever_less_often() {
+    for link in [false, true] {
+        let settings = settings();
+        settings.lock().set("disliked", vec!["a", "b", "p1"]);
+        let mut backend = fresh(&settings);
+        if link {
+            backend.command(Command::Submit(PLAYLIST.into()));
+            backend.fetched(playlist_of_one());
+        } else {
+            backend.set_seeds(vec![track("a", "A", "X")]);
+            backend.chain = true;
+            backend.set_mode();
+            backend.radio().set_chain_seed(track("a", "A", "X"));
+            backend.command(Command::TogglePause);
+        }
+        for refills in 1..=8 {
+            assert!(backend.answers_mixes(&[("a", "A"), ("b", "B")], 50) < 50);
+            assert_eq!(backend.io().refills.len(), refills);
+            backend.handle(Message::Refill);
+        }
+        assert_eq!(backend.io().refills.last(), Some(&Duration::from_secs(30)));
+        assert_eq!(backend.error(), "YouTube Music returned no tracks.");
+        // N asks at once, and a mix with something to play ends it.
+        backend.command(Command::Next);
+        backend.answer_last(songs_of(&[("c", "C")]));
+        assert_eq!((backend.current().id.as_str(), backend.error()), ("c", ""));
     }
 }
 

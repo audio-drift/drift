@@ -29,6 +29,8 @@ pub const RADIO_PER_SEED: usize = 5;
 pub const CHAIN_PER_SEED: usize = 10;
 /// A mood or genre's radio returns to its curated songs sooner, so it doesn't drift out of it.
 pub const GENRE_RADIO_PER_SEED: usize = 2;
+/// After this many mixes in a row with nothing new a song's radio may repeat what it played.
+pub const CHAIN_EMPTY_MIXES: usize = 3;
 
 /// What the radio is playing from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub struct AddRadio {
     pub added: usize,
     /// The current track, known only by its id, got its title from the mix.
     pub named_current: bool,
+    /// There was nothing new for long enough that the seen set was forgotten: what was heard may come again.
+    pub forgotten: bool,
 }
 
 /// The seed rotation and the queue of upcoming tracks.
@@ -175,9 +179,10 @@ impl<R: RandomSource> RadioQueue<R> {
 
     /// Queues up to [`Mode::per_seed`] tracks of `seed`'s mix that are new:
     /// not the seed, not seen (by [`song_key`]), not disliked. Once a whole
-    /// pass found nothing new, the seen set is forgotten so the radio may
-    /// repeat rather than stop. In [`Mode::Chain`] the next seed becomes the
-    /// newest queued track, or a random one of this mix if none was new.
+    /// pass found nothing new, or in [`Mode::Chain`] [`CHAIN_EMPTY_MIXES`] in
+    /// a row, the seen set is forgotten so the radio may repeat rather than
+    /// stop. In [`Mode::Chain`] the next seed becomes the newest queued track,
+    /// or a random one of this mix if none was new.
     pub fn add_radio(&mut self, seed: &Track, mix: &[Track]) -> AddRadio {
         let mut update = AddRadio::default();
         let per_seed = self.mode.per_seed();
@@ -195,17 +200,24 @@ impl<R: RandomSource> RadioQueue<R> {
                 }
                 continue;
             }
-            if self.disliked.contains(&track.id) || !self.seen.insert(song_key(track)) {
+            // The one playing isn't to follow itself once the seen set was forgotten.
+            if track.id == self.current.id || self.disliked.contains(&track.id) || !self.seen.insert(song_key(track)) {
                 continue;
             }
             self.queue.push_back(track.clone());
             update.added += 1;
         }
         let chain = self.mode == Mode::Chain;
-        self.empty_mixes = if update.added > 0 || chain { 0 } else { self.empty_mixes + 1 };
-        if self.empty_mixes > 0 && self.empty_mixes >= self.seeds.len() {
+        self.empty_mixes = if update.added > 0 { 0 } else { self.empty_mixes + 1 };
+        let enough = if chain { CHAIN_EMPTY_MIXES } else { self.seeds.len() };
+        if self.empty_mixes > 0 && self.empty_mixes >= enough {
             self.seen.clear();
+            if chain {
+                // A song whose mixes are only itself would otherwise be queued over and over.
+                self.seen.extend(self.queue.iter().map(song_key));
+            }
             self.empty_mixes = 0;
+            update.forgotten = true;
         }
         if chain && update.added > 0 {
             self.chain_seed = self.queue.back().cloned().unwrap_or_default();

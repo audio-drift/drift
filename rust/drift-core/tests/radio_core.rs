@@ -2,7 +2,9 @@
 //! fixtures and run against both JSON backends.
 #![forbid(unsafe_code)]
 
-use drift_core::{Genre, Mode, RadioQueue, SplitMix64, Track, is_link, link_id, merge_genres, simd, song_key};
+use drift_core::{
+    CHAIN_EMPTY_MIXES, Genre, Mode, RadioQueue, SplitMix64, Track, is_link, link_id, merge_genres, simd, song_key,
+};
 
 struct Backend {
     entries: fn(&[u8]) -> Vec<Track>,
@@ -280,6 +282,33 @@ fn chain_radio_follows_the_newest_track() {
     radio.add_radio(&seed, &mix_of(3));
     assert!(["m0", "m1", "m2"].contains(&radio.chain_seed().id.as_str()));
     assert_eq!(radio.mode(), Mode::Chain);
+}
+
+#[test]
+fn a_chain_with_nothing_new_left_repeats_what_was_heard() {
+    let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(5));
+    let seed = Track::new("s", "Seed", "A");
+    assert!(radio.queue_seed(&seed));
+    assert!(!radio.add_radio(&seed, &mix_of(4)).forgotten);
+    for _ in 0..3 {
+        radio.pop_next();
+    }
+    // "s", "m0" and "m1" were heard; "m2" and "m3" are still to come.
+    for _ in 1..CHAIN_EMPTY_MIXES {
+        let update = radio.add_radio(&seed, &mix_of(4));
+        assert_eq!((update.added, update.forgotten), (0, false));
+    }
+    assert!(radio.add_radio(&seed, &mix_of(4)).forgotten);
+    assert_eq!(radio.add_radio(&seed, &mix_of(4)).added, 2);
+    let ids: Vec<&str> = radio.queue().iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["m2", "m3", "m0", "m1"]);
+
+    // The one playing doesn't follow itself.
+    let mut radio = RadioQueue::new(Mode::Chain, SplitMix64::new(5));
+    radio.set_current(Track::new("m1", "Mix 1", "C"));
+    radio.add_radio(&seed, &mix_of(3));
+    let ids: Vec<&str> = radio.queue().iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["m0", "m2"]);
 }
 
 #[test]

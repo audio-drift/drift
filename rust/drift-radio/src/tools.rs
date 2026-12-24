@@ -366,16 +366,25 @@ pub fn site_error(stderr: &[u8]) -> String {
 
 /// True if yt-dlp didn't get through to YouTube, or YouTube had trouble of its own, so the same run may
 /// work in a while. yt-dlp names the cause in English, whatever language the system's own error is in:
-/// "(caused by TransportError(…))", against "(caused by <HTTPError 404: Not Found>)" for a bad link.
+/// "(caused by TransportError(…))", against "(caused by <HTTPError 404: Not Found>)" for a bad link. Its
+/// errors of TLS are transport errors too, as behind a hotel's login page, under names of their own.
 pub fn unreachable(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .filter(|line| line.trim_start().starts_with("ERROR:"))
         .filter_map(|line| line.rsplit_once("(caused by "))
         .any(|(_, cause)| {
-            ["TransportError(", "ProxyError(", "IncompleteRead", "<IncompleteRead", "<HTTPError 5"]
-                .iter()
-                .any(|known| cause.starts_with(known))
+            [
+                "TransportError(",
+                "ProxyError(",
+                "SSLError(",
+                "CertificateVerifyError(",
+                "IncompleteRead",
+                "<IncompleteRead",
+                "<HTTPError 5",
+            ]
+            .iter()
+            .any(|known| cause.starts_with(known))
         })
 }
 
@@ -539,6 +548,10 @@ mod tests {
               10061] \xcf\xee\xe4 (caused by TransportError('[WinError 10061] \xcf\xee\xe4'))\nnull\n"
         ));
         assert!(unreachable(b"ERROR: [youtube:tab] PLx: x (caused by <HTTPError 503: Service Unavailable>)\n"));
+        assert!(unreachable(b"ERROR: [youtube] a: x (caused by SSLError('[SSL: UNEXPECTED_EOF_WHILE_READING] x'))\n"));
+        assert!(unreachable(
+            b"ERROR: [youtube] a: x (caused by CertificateVerifyError('certificate verify failed'))\n"
+        ));
         assert!(!unreachable(
             b"ERROR: [youtube:tab] PLx: Unable to download API page: HTTP Error 400: Bad Request (caused by \
               <HTTPError 400: Bad Request>)\nnull\n"

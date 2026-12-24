@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use drift_core::{
-    Artist, Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tile, Track, is_link, simd, song_key,
-    video_link_id,
+    AddRadio, Artist, Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tile, Track, is_link, simd,
+    song_key, video_link_id,
 };
 use serde_json::{Value, json};
 
@@ -94,6 +94,10 @@ const MORE_LINKS: u32 = 2;
 const DIRECT_MISSES: u32 = 3;
 /// How long the links all come from yt-dlp, as they did before direct links, once direct rests.
 const DIRECT_REST: Duration = Duration::from_secs(60 * 60);
+/// A stream that ends more seconds than this before the track does was cut off.
+const CUT_SHORT: i64 = 10;
+/// Positions this soon after a seek may still be from before it.
+const SEEK_SETTLES: Duration = Duration::from_secs(3);
 /// Pixels a side of the photo on an artist's card.
 pub const PHOTO: u32 = 240;
 
@@ -101,6 +105,8 @@ pub const PHOTO: u32 = 240;
 const PICTURES_AT_ONCE: usize = 24;
 /// Says in the `last/genre` setting that its playlist is an album.
 const ALBUM: &str = "album";
+/// What the window says while the track waits for YouTube to be reached.
+const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -413,12 +419,16 @@ pub enum Message {
     Mpv(mpv::Event),
     /// The wait after a failed mix lookup, or a failed load of a playlist or genre, is over.
     Refill,
+    /// The wait with this token, after YouTube couldn't be reached for a link, is over.
+    LookAgain(u64),
     /// A cover arrived.
     Cover(String, Option<Arc<Cover>>),
     /// A picture of an artist or a release arrived, by its address and the size it was asked for in.
     Picture((String, u32), Option<Arc<Cover>>),
     /// The demo's clock.
     Tick,
+    /// This newer yt-dlp than Drift's own was downloaded, to be put in its place.
+    YtdlpDownloaded(String),
     /// The update of Drift's own yt-dlp ended.
     YtdlpUpdated(tools::YtdlpUpdate),
 }
@@ -460,9 +470,13 @@ pub trait Io {
     fn browsers(&self) -> Vec<String>;
     /// The command that updates yt-dlp, for the window to show; empty when Drift updates it itself.
     fn ytdlp_update(&self) -> String;
-    /// Looks for a newer yt-dlp than the one that came with Drift (Windows') and puts it in its place;
-    /// how it went comes as [`Message::YtdlpUpdated`]. False if there is none of Drift's own.
+    /// Looks for a newer yt-dlp than the one that came with Drift (Windows') and downloads it, which comes
+    /// as [`Message::YtdlpDownloaded`], or as [`Message::YtdlpUpdated`] if there is none to install.
+    /// False if there is none of Drift's own.
     fn update_ytdlp(&mut self) -> bool;
+    /// Puts the one downloaded, this version, in the old one's place, while no yt-dlp runs; how it went
+    /// comes as [`Message::YtdlpUpdated`].
+    fn install_ytdlp(&mut self, version: &str);
     /// Kills the run of [`resolve`](Self::resolve) or [`find_links`](Self::find_links), or stops
     /// that of [`direct_links`](Self::direct_links) after the video it is on.
     fn kill_resolve(&mut self);
@@ -473,6 +487,8 @@ pub trait Io {
     fn mpv_load(&mut self, number: u64, url: &str, paused: bool);
     /// Sends [`Message::Refill`] after `delay`.
     fn refill_after(&mut self, delay: Duration);
+    /// Sends [`Message::LookAgain`] with this token after `delay`.
+    fn look_again_after(&mut self, token: u64, delay: Duration);
     /// Fetches a cover; it comes as [`Message::Cover`].
     fn fetch_cover(&mut self, id: &str);
     /// Fetches a picture of this many pixels a side; it comes as [`Message::Picture`].
@@ -512,6 +528,19 @@ impl Run {
         }
         ahead.is_some_and(|ahead| now.duration_since(self.started).as_secs() >= ahead as u64)
     }
+}
+
+/// How far an update of Drift's own yt-dlp has got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum YtdlpStage {
+    /// None is under way.
+    Idle,
+    /// A newer one is looked for and downloaded, while the old one goes on working.
+    Downloading,
+    /// This version waits for the last yt-dlp to end.
+    Downloaded(String),
+    /// It takes the old one's place.
+    Installing,
 }
 
 /// What a genre request in flight is for.
@@ -654,6 +683,15 @@ pub struct Backend<I: Io> {
     refused_links: HashMap<String, u32>,
     streams: HashMap<String, Stream>,
     awaiting_stream: bool,
+    /// YouTube couldn't be reached: no link is looked for until the [`Message::LookAgain`] with this token.
+    look_again: Option<u64>,
+    /// How many times in a row it couldn't.
+    unreached: u32,
+    /// The video it was last waited for, and whether YouTube said something about another since.
+    lost: Option<String>,
+    other_since: bool,
+    /// Where the current track was as its link was last looked for anew, after mpv couldn't play it on.
+    looked_at: Option<i64>,
 
     playlist_url: String,
     /// What the playlist or genre loading took over from; it goes on if that can't be loaded.
@@ -668,6 +706,10 @@ pub struct Backend<I: Io> {
     failures: u32,
     play_failures: u32,
     mix_seed: Track,
+    /// That song was queued itself as its mix was asked for.
+    seed_queued: bool,
+    /// The mixes bring nothing, though what was heard may come again.
+    exhausted: bool,
     chain: bool,
     radio: RadioQueue<SplitMix64>,
     current: Track,
@@ -683,6 +725,8 @@ pub struct Backend<I: Io> {
     loads: u64,
     /// That load's file has yet to start, so a position that comes is the one's before it.
     starting: bool,
+    /// It is a page mpv hasn't opened yet, with a yt-dlp of its own.
+    opening_page: bool,
     /// The current track has ended or failed, or mpv went away with it.
     ended: bool,
     resuming: bool,
@@ -700,8 +744,12 @@ pub struct Backend<I: Io> {
     signed_out_retry: Option<(u64, String, bool)>,
     /// yt-dlp's last run failed in a way a newer yt-dlp fixes, and the window says so.
     ytdlp_outdated: bool,
-    /// Drift's own yt-dlp is being updated: no other yt-dlp starts until that ends.
-    ytdlp_updating: bool,
+    /// The update of Drift's own yt-dlp.
+    ytdlp_stage: YtdlpStage,
+    /// The old one fails, so what needs yt-dlp waits for the new one from the start.
+    ytdlp_awaited: bool,
+    /// The playlist loading waits for that, too; its yt-dlp has yet to start.
+    fetch_held: bool,
     /// When Drift last looked for a newer yt-dlp of its own.
     ytdlp_checked: Option<Instant>,
     /// That found it the latest already, or made it so.
@@ -711,6 +759,8 @@ pub struct Backend<I: Io> {
     duration: i64,
     volume: i64,
     resume_at: i64,
+    /// The second last sought to, and when, until mpv gets there.
+    sought: Option<(i64, Instant)>,
     cover: Option<(String, Arc<Cover>)>,
     /// Covers of the tracks a skip or P reaches next, so they show at once.
     covers: HashMap<String, Arc<Cover>>,
@@ -793,6 +843,11 @@ impl<I: Io> Backend<I> {
             refused_links: HashMap::new(),
             streams: HashMap::new(),
             awaiting_stream: false,
+            look_again: None,
+            unreached: 0,
+            lost: None,
+            other_since: false,
+            looked_at: None,
             playlist_url,
             kept: None,
             load_failures: 0,
@@ -803,6 +858,8 @@ impl<I: Io> Backend<I> {
             failures: 0,
             play_failures: 0,
             mix_seed: Track::default(),
+            seed_queued: false,
+            exhausted: false,
             chain: false,
             radio,
             current: Track::default(),
@@ -814,6 +871,7 @@ impl<I: Io> Backend<I> {
             loaded_stream: false,
             loads: 0,
             starting: false,
+            opening_page: false,
             ended: false,
             resuming: false,
             normalize,
@@ -823,7 +881,9 @@ impl<I: Io> Backend<I> {
             cookies_chosen: false,
             signed_out_retry: None,
             ytdlp_outdated: false,
-            ytdlp_updating: false,
+            ytdlp_stage: YtdlpStage::Idle,
+            ytdlp_awaited: false,
+            fetch_held: false,
             ytdlp_checked: None,
             ytdlp_latest: false,
             quality: String::new(),
@@ -831,6 +891,7 @@ impl<I: Io> Backend<I> {
             duration: 0,
             volume,
             resume_at: 0,
+            sought: None,
             cover: None,
             covers: HashMap::new(),
             cover_requests: HashSet::new(),
@@ -923,6 +984,16 @@ impl<I: Io> Backend<I> {
                 self.load_retry_due = false;
                 if self.load_failures > 0 { self.reload() } else { self.refill() }
             }
+            Message::LookAgain(token) => {
+                if self.look_again.take_if(|due| *due == token).is_some() {
+                    if self.ytdlp_held() {
+                        // Only YouTube's player can look for it, and may have been out of reach.
+                        self.missed_direct.remove(&self.current.id);
+                    }
+                    self.resolve_next();
+                }
+            }
+            Message::YtdlpDownloaded(version) => self.ytdlp_stage = YtdlpStage::Downloaded(version),
             Message::YtdlpUpdated(result) => self.ytdlp_updated(result),
             Message::Cover(id, cover) => self.cover_fetched(id, cover),
             Message::Picture(key, picture) => self.picture_fetched(key, picture),
@@ -931,6 +1002,8 @@ impl<I: Io> Backend<I> {
                 self.emit(changed::POSITION);
             }
         }
+        // Any of these may have ended the last yt-dlp a new one waits for.
+        self.install_ytdlp();
     }
 
     /// Runs a command.
@@ -1002,8 +1075,15 @@ impl<I: Io> Backend<I> {
             Command::RemoveQueued(id, row) => self.remove_queued(&id, row),
             Command::Undo => self.undo(),
             Command::RowCovers(on) => self.show_row_covers(on),
-            Command::Seek(seconds) => self.seek(seconds),
-            Command::SeekTo(seconds) => self.seek_to(seconds),
+            // A stream cut off there is another matter than one cut off where it was before.
+            Command::Seek(seconds) => {
+                self.looked_at = None;
+                self.seek(seconds);
+            }
+            Command::SeekTo(seconds) => {
+                self.looked_at = None;
+                self.seek_to(seconds);
+            }
             Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
             Command::SetVolume(volume) => self.set_volume(volume),
             Command::SetNormalize(on) => self.set_normalize(on),
@@ -1041,8 +1121,8 @@ impl<I: Io> Backend<I> {
         &mut self.radio
     }
 
-    /// As `Backend::addRadio`, for tests.
-    pub fn add_radio(&mut self, seed: &Track, mix: &[Track]) {
+    /// Queues what is new in `seed`'s mix, as `Backend::addRadio`.
+    pub fn add_radio(&mut self, seed: &Track, mix: &[Track]) -> AddRadio {
         self.radio.set_current(self.current.clone());
         let update = self.radio.add_radio(seed, mix);
         if update.named_current {
@@ -1061,6 +1141,7 @@ impl<I: Io> Backend<I> {
             }
         }
         self.queue_changed();
+        update
     }
 
     /// The status line.
@@ -1151,7 +1232,7 @@ impl<I: Io> Backend<I> {
     /// Saves where the track is, as `~Backend` does.
     pub fn shutdown(&mut self) {
         if !self.current.id.is_empty() && !self.demo {
-            self.settings.lock().set("last/position", self.position.max(self.resume_at));
+            self.settings.lock().set("last/position", self.at());
         }
         self.io.kill_fetch();
         self.io.kill_resolve();
@@ -1231,6 +1312,7 @@ impl<I: Io> Backend<I> {
         self.chain = false;
         self.set_mode();
         self.failures = 0;
+        self.exhausted = false;
         self.load_failures = 0;
         self.waiting = false;
         self.resuming = false;
@@ -1990,7 +2072,8 @@ impl<I: Io> Backend<I> {
     fn fetch_playlist(&mut self) {
         let token = self.token();
         self.fetch = Some(token);
-        if !self.ytdlp_updating {
+        self.fetch_held = self.ytdlp_held();
+        if !self.fetch_held {
             self.io.fetch_playlist(token, &self.playlist_url);
         }
     }
@@ -2106,16 +2189,29 @@ impl<I: Io> Backend<I> {
             Err(_) => Vec::new(),
         };
         if !mix.is_empty() {
-            if std::mem::take(&mut self.failures) >= MAX_FAILURES {
-                self.set_error("", false);
-            }
             let seed = self.mix_seed.clone();
-            self.add_radio(&seed, &mix);
-            self.refill();
-            return;
+            // Looked at first: the track it may start asks for a mix of its own.
+            let seed_queued = self.seed_queued;
+            let update = self.add_radio(&seed, &mix);
+            let new = update.added > 0 || seed_queued;
+            // Nothing new, though what was heard may come again: asking on at once would never end.
+            let ask_on = new || !self.exhausted;
+            self.exhausted = !new && (self.exhausted || update.forgotten);
+            if ask_on {
+                if std::mem::take(&mut self.failures) >= MAX_FAILURES {
+                    self.set_error("", false);
+                }
+                self.refill();
+                return;
+            }
+            if !self.radio.queue().is_empty() {
+                // The next track asks again.
+                return;
+            }
         }
         self.failures += 1;
-        if self.failures >= MAX_FAILURES {
+        // Songs that were all heard or disliked are no error while one of them plays.
+        if self.failures >= MAX_FAILURES && (mix.is_empty() || self.waiting) {
             let error = match &result {
                 Err(e) => arg(&self.tr("Couldn't reach YouTube Music: %1"), &[e]),
                 Ok(_) => self.tr("YouTube Music returned no tracks."),
@@ -2140,7 +2236,8 @@ impl<I: Io> Backend<I> {
         };
         self.fetch_mix(&seed);
         // A disliked playlist song still leads its mix, it just isn't played itself.
-        if self.radio.queue_seed(&seed) {
+        self.seed_queued = self.radio.queue_seed(&seed);
+        if self.seed_queued {
             self.queue_changed();
         }
     }
@@ -2278,6 +2375,8 @@ impl<I: Io> Backend<I> {
         self.radio.set_current(self.current.clone());
         self.play = Play::default();
         self.resume_at = 0;
+        self.looked_at = None;
+        self.lost = None;
         {
             let c = &self.current;
             let mut set = vec![
@@ -2322,9 +2421,12 @@ impl<I: Io> Backend<I> {
 
     fn load_current(&mut self) {
         self.awaiting_stream = false;
+        self.sought = None;
         let now = self.io.now();
+        // The page is for mpv's own yt-dlp, which mustn't run while that one is replaced either.
+        let page = self.ytdlp_stage != YtdlpStage::Installing;
         if let Some(stream) = self.streams.get(&self.current.id)
-            && (stream.url.is_empty() || stream.expiry > now)
+            && if stream.url.is_empty() { page } else { stream.expiry > now }
         {
             // A resolved stream starts at once; a track yt-dlp failed on gets mpv's own try at its page.
             self.loaded_stream = !stream.url.is_empty();
@@ -2335,10 +2437,18 @@ impl<I: Io> Backend<I> {
             return;
         }
         // mpv would run a yt-dlp of its own on the watch page; the track waits for ours instead.
-        self.streams.remove(&self.current.id);
+        if self.streams.remove(&self.current.id).is_some_and(|stream| stream.url.is_empty()) {
+            // YouTube refuses the player's links for it, which another try at once doesn't mend.
+            self.missed_direct.insert(self.current.id.clone());
+        } else if self.ytdlp_held() {
+            self.missed_direct.remove(&self.current.id);
+        }
         self.set_quality(String::new());
         self.awaiting_stream = true;
+        // It is looked for at once, though YouTube couldn't be reached a moment ago.
+        self.look_again = None;
         self.loaded_stream = false;
+        self.opening_page = false;
         self.ended = false;
         self.io.mpv_command(json!(["stop"]));
         self.io.mpv_command(json!(["set_property", "pause", self.paused]));
@@ -2354,6 +2464,8 @@ impl<I: Io> Backend<I> {
     fn load(&mut self, url: &str) {
         self.loads += 1;
         self.starting = true;
+        self.opening_page = !self.loaded_stream || self.current.id == FILE;
+        self.sought = None;
         self.ended = false;
         self.io.mpv_load(self.loads, url, self.paused);
     }
@@ -2415,7 +2527,22 @@ impl<I: Io> Backend<I> {
     /// takes the slower way and judges what yt-dlp said of that one video.
     fn links_ended(&mut self, token: u64, outcome: &Outcome) {
         let Some(run) = self.resolving.take_if(|run| run.token == token) else { return };
-        if !run.ids.is_empty() {
+        if let Outcome::Finished { stderr, .. } = outcome {
+            // Why there is no link for one of the others is an answer of YouTube's, too.
+            let text = String::from_utf8_lossy(stderr);
+            for id in run.ids.iter().skip(1) {
+                let its = format!("ERROR: [youtube] {id}: ");
+                if text.lines().any(|line| line.starts_with(&its) && !tools::unreachable(line.as_bytes())) {
+                    self.reached(id);
+                }
+            }
+        }
+        if let (Some(id), Outcome::Finished { stderr, .. }) = (run.ids.first(), outcome)
+            && tools::unreachable(stderr)
+            && self.unreachable(id)
+        {
+            // Every other link is looked for later, too.
+        } else if !run.ids.is_empty() {
             let why = match outcome {
                 Outcome::FailedToStart => "couldn't start it".to_owned(),
                 Outcome::Finished { stderr, .. } => tools::site_error(stderr),
@@ -2440,13 +2567,64 @@ impl<I: Io> Backend<I> {
         if ids.is_empty() {
             return;
         }
-        self.direct_misses += ids.len() as u32;
+        // While yt-dlp is replaced, none says whether it was the network, and there is no one to rest for.
+        if !self.ytdlp_held() {
+            self.direct_misses += ids.len() as u32;
+        }
         self.missed_direct.extend(ids);
         if self.direct_misses >= DIRECT_MISSES {
             self.direct_misses = 0;
             self.direct_rest = Some(self.io.now() + DIRECT_REST);
             let line = format!("no link for {DIRECT_MISSES} videos in a row, yt-dlp finds them all for an hour");
             crate::log::note("direct", &line);
+        }
+    }
+
+    /// yt-dlp couldn't get through to YouTube for this video's link: no link is looked for in a while, and a
+    /// track waiting for one keeps its place, as the next would fare no better. False if YouTube said
+    /// something about another since the last such wait for this one, whose own trouble it is then.
+    fn unreachable(&mut self, id: &str) -> bool {
+        if self.other_since && self.lost.as_deref() == Some(id) {
+            return false;
+        }
+        self.lost = Some(id.to_owned());
+        self.other_since = false;
+        // The player was out of reach as well, which is no reason to do without it.
+        if self.missed_direct.contains(id) {
+            self.direct_misses = 0;
+            self.direct_rest = None;
+        }
+        self.missed_direct.clear();
+        self.missed_links.clear();
+        let wait = self.look_later();
+        crate::log::note("yt-dlp", &format!("couldn't reach YouTube, looking for links again in {wait} s"));
+        if self.awaiting_stream {
+            self.set_error(&self.tr(UNREACHABLE), true);
+            // That it got no further with the last link was the network's doing.
+            self.looked_at = None;
+        }
+        true
+    }
+
+    /// Looks for links again only in this many seconds, more each time until YouTube is [`reached`].
+    ///
+    /// [`reached`]: Self::reached
+    fn look_later(&mut self) -> u64 {
+        self.unreached += 1;
+        let wait = 5 * u64::from(self.unreached.min(6));
+        let token = self.token();
+        self.look_again = Some(token);
+        self.io.look_again_after(token, Duration::from_secs(wait));
+        wait
+    }
+
+    /// YouTube said something about this video, a link or why there is none, so it can be reached.
+    fn reached(&mut self, id: &str) {
+        self.unreached = 0;
+        if self.lost.as_deref() == Some(id) {
+            self.lost = None;
+        } else {
+            self.other_since = true;
         }
     }
 
@@ -2476,11 +2654,22 @@ impl<I: Io> Backend<I> {
                         self.resolve_next();
                         return;
                     }
+                    let unreachable = tools::unreachable(&stderr);
+                    if unreachable && self.unreachable(id) {
+                        if retry.is_some() {
+                            self.signed_out_retry_ended(id, false, true);
+                        }
+                        self.resolve_next();
+                        return;
+                    }
                     age_restricted = tools::age_restricted(&stderr);
-                    let outdated = tools::ytdlp_outdated(&stderr);
-                    if outdated && retry.is_none() && self.update_ytdlp(YTDLP_RECHECK) {
-                        // The track waits for the new yt-dlp, which resolves it again.
+                    // yt-dlp asks to be updated when it has no network, too.
+                    let outdated = !unreachable && tools::ytdlp_outdated(&stderr);
+                    if outdated && retry.is_none() && self.update_ytdlp(YTDLP_RECHECK, true) {
+                        // The track waits for the new yt-dlp, which resolves it again. YouTube's player may
+                        // have links for the next ones.
                         self.set_status(&self.tr("Updating yt-dlp…"));
+                        self.resolve_next();
                         return;
                     }
                     if retry.is_none() && self.signed_in() {
@@ -2524,6 +2713,7 @@ impl<I: Io> Backend<I> {
         }
         if pending {
             if age_restricted {
+                self.reached(id);
                 self.drop_unplayable(id);
             } else {
                 self.stream_resolved(id, url, quality);
@@ -2645,33 +2835,56 @@ impl<I: Io> Backend<I> {
     }
 
     /// Starts the update of Drift's own yt-dlp (Windows'), unless one ran less than `every` ago;
-    /// true while it runs. Other yt-dlp runs wait for it.
-    fn update_ytdlp(&mut self, every: Duration) -> bool {
-        if self.ytdlp_updating {
-            return true;
+    /// true while it runs. The old one goes on working until the new one is there, unless that is
+    /// `awaited`: then yt-dlp's other runs wait for it from now on.
+    fn update_ytdlp(&mut self, every: Duration, awaited: bool) -> bool {
+        if self.ytdlp_stage == YtdlpStage::Idle {
+            let now = self.io.now();
+            if self.demo || self.ytdlp_checked.is_some_and(|at| now.duration_since(at) < every) {
+                return false;
+            }
+            self.ytdlp_checked = Some(now);
+            if !self.io.update_ytdlp() {
+                return false;
+            }
+            crate::log::note("yt-dlp", "looking for a newer one");
+            self.ytdlp_stage = YtdlpStage::Downloading;
         }
-        let now = self.io.now();
-        if self.demo || self.ytdlp_checked.is_some_and(|at| now.duration_since(at) < every) {
-            return false;
-        }
-        self.ytdlp_checked = Some(now);
-        if !self.io.update_ytdlp() {
-            return false;
-        }
-        crate::log::note("yt-dlp", "looking for a newer one");
-        self.ytdlp_updating = true;
-        if self.fetch.is_some() {
-            // The playlist's yt-dlp can't run on while it is replaced: it starts over with the new
-            // one, and what the killed run still answers is for a token no one waits for.
+        self.ytdlp_awaited |= awaited;
+        if awaited && self.fetch.is_some() && !self.fetch_held {
+            // The playlist starts over with the new one, and what the killed run still answers is for
+            // a token no one waits for.
             self.io.kill_fetch();
             self.fetch = Some(self.token());
+            self.fetch_held = true;
         }
         true
     }
 
+    /// No yt-dlp may start: the old one is about to be replaced, or fails anyway.
+    fn ytdlp_held(&self) -> bool {
+        self.ytdlp_awaited || matches!(self.ytdlp_stage, YtdlpStage::Downloaded(_) | YtdlpStage::Installing)
+    }
+
+    /// Puts a yt-dlp that was downloaded in the old one's place, once none runs: Windows moves no folder a
+    /// program runs from.
+    fn install_ytdlp(&mut self) {
+        let YtdlpStage::Downloaded(version) = &self.ytdlp_stage else { return };
+        let looking = self.resolving.as_ref().is_some_and(|run| !run.direct);
+        let listing = self.fetch.is_some() && !self.fetch_held;
+        if !(looking || listing || self.opening_page) {
+            self.io.install_ytdlp(version);
+            self.ytdlp_stage = YtdlpStage::Installing;
+        }
+    }
+
     /// The update ended: tracks the old yt-dlp failed on are tried again with the new one.
     fn ytdlp_updated(&mut self, result: tools::YtdlpUpdate) {
-        self.ytdlp_updating = false;
+        self.ytdlp_stage = YtdlpStage::Idle;
+        self.ytdlp_awaited = false;
+        self.look_again = None;
+        // What YouTube said before a download that took minutes tells nothing of the network now.
+        self.lost = None;
         let updating = self.tr("Updating yt-dlp…");
         match result {
             tools::YtdlpUpdate::Updated(version) => {
@@ -2692,7 +2905,7 @@ impl<I: Io> Backend<I> {
         if self.status == updating {
             self.set_status("");
         }
-        if self.fetch.is_some() {
+        if std::mem::take(&mut self.fetch_held) && self.fetch.is_some() {
             self.set_status(&self.tr("Loading playlist…"));
             self.fetch_playlist();
         }
@@ -2785,6 +2998,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn stream_resolved(&mut self, id: &str, url: String, quality: String) {
+        self.reached(id);
+        if self.awaiting_stream && id == self.current.id && self.error == self.tr(UNREACHABLE) {
+            self.set_error("", false);
+        }
         // A failed track is kept too, or resolve_next would start yt-dlp for it again at once.
         if !id.is_empty() {
             let expiry = self.io.now() + STREAM_LIFE;
@@ -2797,7 +3014,13 @@ impl<I: Io> Backend<I> {
     }
 
     fn resolve_next(&mut self) {
-        if self.resolving.is_some() || self.demo || self.ytdlp_updating {
+        if self.resolving.is_some() || self.demo || self.look_again.is_some() {
+            return;
+        }
+        let now = self.io.now();
+        // While yt-dlp is replaced, only YouTube's player is asked, resting or not.
+        let held = self.ytdlp_held();
+        if held && (self.signed_in() || !self.direct) {
             return;
         }
         // Until a watch URL plays, mpv's own yt-dlp is running; a second one doubles the peak memory.
@@ -2805,7 +3028,6 @@ impl<I: Io> Backend<I> {
             return;
         }
         // Only links a skip, P or undo can still reach are worth keeping.
-        let now = self.io.now();
         let (current, queue, history) = (&self.current, self.radio.queue(), &self.history);
         let undone = self.undo.as_ref().map(|undo| &undo.track().id);
         let reachable = |id: &str| {
@@ -2824,16 +3046,33 @@ impl<I: Io> Backend<I> {
         if wanted.is_empty() && ready > LINKS_LEFT {
             return;
         }
-        let next = queue.iter().take(LINKS_AHEAD).filter(|t| !self.streams.contains_key(&t.id));
+        // With YouTube out of reach for the track waiting, the next ones are asked about, too, their links
+        // had already or not: an answer about any says it isn't the network.
+        let doubted = self.awaiting_stream && !self.other_since && self.lost.as_ref() == Some(&current.id);
+        let next = queue.iter().take(LINKS_AHEAD).filter(|t| doubted || !self.streams.contains_key(&t.id));
         wanted.extend(next.map(|t| t.id.clone()));
-        let Some(first) = wanted.first() else { return };
+        if held {
+            wanted.retain(|id| !self.missed_direct.contains(id));
+        }
+        let Some(first) = wanted.first() else {
+            if held && self.awaiting_stream {
+                // An update may take minutes, and the player may only have been out of reach.
+                self.look_later();
+                self.looked_at = None;
+            }
+            return;
+        };
         // Signed in, each goes the slower way, which finds every format a Premium account gets.
         // Signed out, YouTube's player is asked first, then yt-dlp the quick way, then the slower one.
-        if self.signed_in() || self.missed_links.contains(first) {
+        if self.signed_in() || (!held && self.missed_links.contains(first)) {
+            if doubted && self.signed_in() && wanted.len() > 1 {
+                // One at a time, the next one goes first. Signed out, the quick run asked about both.
+                wanted.remove(0);
+            }
             wanted.truncate(1);
         } else {
             let first_missed_direct = self.missed_direct.contains(first);
-            let direct = self.direct_on(now);
+            let direct = self.direct_on(now) || held;
             if direct && !first_missed_direct {
                 wanted.retain(|id| !self.missed_direct.contains(id));
                 let token = self.token();
@@ -2857,26 +3096,62 @@ impl<I: Io> Backend<I> {
         self.resolving = Some(Run { token, ids: wanted, started: now, direct: false });
     }
 
+    /// The second the current track is at, or is to go on from.
+    fn at(&self) -> i64 {
+        match self.sought {
+            _ if self.resume_at > 0 => self.resume_at,
+            Some((second, _)) => second,
+            None => self.position,
+        }
+    }
+
     fn track_ended(&mut self, failed: bool) {
+        let at = self.at();
         if !failed {
+            // mpv calls a stream whose connection was lost ended, too.
+            if at + CUT_SHORT < self.duration {
+                crate::log::note("mpv", &format!("{} stopped at {at} of {} s", self.current.id, self.duration));
+                if self.look_anew(at) {
+                    return;
+                }
+            }
             self.ended = true;
             self.play_next();
             return;
         }
         let how = if self.loaded_stream { "its stream" } else { "its page" };
         crate::log::note("mpv", &format!("{} failed to play from {how}", self.current.id));
-        if self.loaded_stream {
+        if self.loaded_stream && self.ytdlp_stage != YtdlpStage::Installing {
             // The link went bad after it was found (they expire after a few hours); try the page instead.
             self.loaded_stream = false;
             self.streams.remove(&self.current.id);
             let url = tools::watch_url(&self.current.id);
             // From where it stopped, or where it was to start.
-            self.resume_at = self.position.max(self.resume_at);
+            self.resume_at = at;
             self.load(&url);
             self.set_quality(String::new());
             return;
         }
-        self.skip_failed();
+        // yt-dlp has had its say on a track it found nothing for. Of another it is asked now: with no
+        // network this one is no worse than the next.
+        let judged = self.streams.get(&self.current.id).is_some_and(|stream| stream.url.is_empty());
+        if judged || !self.look_anew(at) {
+            self.skip_failed();
+        }
+    }
+
+    /// Looks for another link for the current track, which goes on from `at` with it. False if it got no
+    /// further with the last one looked for so, or is no video.
+    fn look_anew(&mut self, at: i64) -> bool {
+        if self.current.id == FILE || self.looked_at.is_some_and(|before| at <= before + CUT_SHORT) {
+            return false;
+        }
+        self.looked_at = Some(at);
+        self.streams.remove(&self.current.id);
+        self.load_current();
+        self.resume_at = at;
+        self.resolve_next();
+        true
     }
 
     /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
@@ -2911,6 +3186,10 @@ impl<I: Io> Backend<I> {
             mpv::Event::Position(_) if self.starting || self.awaiting_stream => {}
             mpv::Event::Position(value) => {
                 let position = value as i64;
+                let now = self.io.now();
+                self.opening_page = false;
+                self.sought
+                    .take_if(|(second, at)| position.abs_diff(*second) <= 1 || now.duration_since(*at) >= SEEK_SETTLES);
                 if self.resume_at > 0 {
                     let at = std::mem::take(&mut self.resume_at);
                     self.seek_to(at);
@@ -2919,9 +3198,9 @@ impl<I: Io> Backend<I> {
                 }
                 if position > 0 {
                     self.play_failures = 0;
-                    // Between resolves and playlists, so that no yt-dlp runs while it is replaced.
+                    // Between resolves and playlists: it asks the old one its version.
                     if self.resolving.is_none() && self.fetch.is_none() {
-                        self.update_ytdlp(YTDLP_CHECK_EVERY);
+                        self.update_ytdlp(YTDLP_CHECK_EVERY, false);
                     }
                     if self.error_clears_on_play {
                         self.set_error("", false);
@@ -2936,6 +3215,7 @@ impl<I: Io> Backend<I> {
                 }
             }
             mpv::Event::Duration(value) => {
+                self.opening_page &= self.starting;
                 if value as i64 != self.duration {
                     self.duration = value as i64;
                     self.emit(changed::DURATION);
@@ -2953,8 +3233,14 @@ impl<I: Io> Backend<I> {
                     self.emit(changed::VOLUME);
                 }
             }
-            mpv::Event::Ended { error } => self.track_ended(error),
+            // The track before's, as this one has yet to be loaded.
+            mpv::Event::Ended { .. } if self.awaiting_stream => {}
+            mpv::Event::Ended { error } => {
+                self.opening_page = false;
+                self.track_ended(error);
+            }
             mpv::Event::Failed(failure) => {
+                self.opening_page = false;
                 let message = match failure {
                     Failure::NotInstalled if cfg!(target_os = "macos") => {
                         self.tr("mpv isn't installed. Install it with: brew install mpv")
@@ -3030,13 +3316,22 @@ impl<I: Io> Backend<I> {
             self.ytdlp_checked = None;
         }
         self.failures = 0;
+        self.exhausted = false;
         self.play_failures = 0;
+        self.unreached = 0;
         self.set_error("", false);
-        if self.radio.has_seeds() {
-            self.play_next();
-        } else if self.load_failures > 0 {
-            self.waiting = true;
+        let failed = self.load_failures > 0 && !self.radio.has_seeds();
+        if failed {
             self.reload();
+        }
+        if self.radio.has_seeds() || !self.radio.queue().is_empty() {
+            self.play_next();
+        } else if failed || self.fetch.is_some() || self.genre_request.is_some() {
+            // The first song of the playlist or genre plays as soon as it has loaded.
+            self.waiting = true;
+            if self.status.is_empty() {
+                self.set_status(&self.tr("Finding the next track…"));
+            }
         }
     }
 
@@ -3061,7 +3356,7 @@ impl<I: Io> Backend<I> {
             && matches!(&self.undo, Some(Undoable::Disliked { track, .. }) if track.id == id);
         if id != FILE && !again {
             let like = self.likes.position(&id).zip(self.likes.get(&id).cloned());
-            let position = self.position.max(self.resume_at);
+            let position = self.at();
             let (track, play) = (self.current.clone(), self.play);
             self.set_undo(Some(Undoable::Disliked { track, position, play, like }));
         }
@@ -3137,6 +3432,7 @@ impl<I: Io> Backend<I> {
 
     fn fetch_mix(&mut self, seed: &Track) {
         self.mix_seed = seed.clone();
+        self.seed_queued = false;
         let token = self.token();
         self.mix_request = Some(token);
         let body = json!({"videoId": seed.id, "playlistId": format!("RDAMVM{}", seed.id), "isAudioOnly": true});
@@ -3213,6 +3509,9 @@ impl<I: Io> Backend<I> {
     fn seek(&mut self, seconds: i64) {
         if !self.current.id.is_empty() {
             self.play.at = None;
+            if !self.awaiting_stream {
+                self.sought = Some(((self.at() + seconds).max(0), self.io.now()));
+            }
             self.io.mpv_command(json!(["seek", seconds, "relative"]));
         }
     }
@@ -3223,6 +3522,7 @@ impl<I: Io> Backend<I> {
             self.resume_at = seconds;
         } else if !self.current.id.is_empty() {
             self.play.at = None;
+            self.sought = Some((seconds, self.io.now()));
             self.io.mpv_command(json!(["seek", seconds, "absolute"]));
         }
     }
@@ -3543,10 +3843,23 @@ impl Io for RealIo {
     fn update_ytdlp(&mut self) -> bool {
         #[cfg(windows)]
         if tools::own_ytdlp().is_some() {
-            self.post_back(|| Message::YtdlpUpdated(crate::ytdlp::update()));
+            self.post_back(|| match crate::ytdlp::download() {
+                Ok(version) => Message::YtdlpDownloaded(version),
+                Err(result) => Message::YtdlpUpdated(result),
+            });
             return true;
         }
         false
+    }
+
+    fn install_ytdlp(&mut self, version: &str) {
+        #[cfg(windows)]
+        {
+            let version = version.to_owned();
+            self.post_back(move || Message::YtdlpUpdated(crate::ytdlp::install_downloaded(&version)));
+        }
+        #[cfg(not(windows))]
+        let _ = version;
     }
 
     fn mpv_command(&mut self, args: Value) {
@@ -3584,6 +3897,13 @@ impl Io for RealIo {
         self.post_back(move || {
             thread::sleep(delay);
             Message::Refill
+        });
+    }
+
+    fn look_again_after(&mut self, token: u64, delay: Duration) {
+        self.post_back(move || {
+            thread::sleep(delay);
+            Message::LookAgain(token)
         });
     }
 
