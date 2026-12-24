@@ -8,7 +8,23 @@ Drift is an Omarchy desktop app that also ships for Windows and macOS: endless Y
 
 Fable thinks, Opus does. A session on Claude Fable plans the work, makes the decisions, writes the briefs and reviews what comes back: the diff, the checks' output, a build's log, what a search found, a draft. It runs nothing that changes anything; what it runs itself only reads (`git diff`, `git status`, a file, a log).
 
-Everything else is done by subagents on Opus 5.5 (the `Agent` tool with `model: "opus"`, `claude-opus-5-5`), in the task's worktree: every edit, to code, docs, catalogs and workflows alike, and also setting up the worktree, the tests, clippy and builds, searches through the code, the git and `gh` work the user has asked for, and anything written for someone else to read. A brief says what to do, where, and what to report back; when the review finds something wrong, Fable sends it back with what to fix instead of fixing it.
+Everything else is done by subagents on Opus 5.5 (the `Agent` tool with `model: "opus"`, `claude-opus-5-5`), in the task's worktree: every edit, to code, docs, catalogs and workflows alike, and also setting up the worktree, the tests, clippy and builds, searches through the code, the git and `gh` work the user has asked for, and anything written for someone else to read. When the review finds something wrong, Fable sends it back with what to fix instead of fixing it.
+
+**A brief** is all the subagent knows of the task, so it fills in each line:
+
+```text
+Goal: <what the user asked for, in their words, and what will be true when it is done>
+Not in this task: <what to leave alone, and decisions already made, with why>
+Where: <the worktree's full path and its branch; what is uncommitted there already>
+Read first: CLAUDE.md, <the files in architecture/ that its table names>, <the code to start from>
+May change: <files or parts; anything else is reported, not touched>
+Done when: <each case and what must come of it; the narrowest command that shows it, and that it failed before>
+Report: what changed and where, each case with its command and real output, what was not checked, what turned up on the way
+```
+
+Only one agent at a time edits a worktree. A brief that only looks for something says so and leaves out "May change".
+
+**A second pair of eyes.** After a change to how Drift behaves, whoever leads the session sends it to the `checker` agent (`.claude/agents/checker.md`) before telling the user it is done. The brief gives it what was asked, the worktree and what is out of scope, but not how the author explains the change or whether they think it is right. Nobody edits the worktree while it checks. Texts, documents and changes that only move code don't need it.
 
 ## Worktrees
 
