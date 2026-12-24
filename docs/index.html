@@ -1,12 +1,26 @@
 <!doctype html>
-<!-- Where Discord's "Listen along in Drift" button leads (GitHub Pages, master /docs):
-     ?room=<room id> brings the visitor's own Drift into that room as drift://join/<room>;
-     without one, ?v=<video id> is handed to it as drift://play/<id>. -->
+<!-- Where a link to a track leads, Discord's "Listen in Drift" button included (GitHub Pages, master /docs).
+     On a computer ?v=<video id> is handed to the visitor's own Drift as drift://play/<id>, or, with
+     ?room=<room id>, brings it into that room as drift://join/<room>; who has no Drift can download it.
+     On a phone, where there is no Drift, the track is offered on YouTube Music and nothing is opened.
+     The song's title and artist come from YouTube's oEmbed; without them the heading stays "Drift".
+     The og: tags are the same for every track, as what draws link previews runs no JavaScript. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Drift</title>
+<meta name="description" content="Endless YouTube Music radio for Windows, macOS and Linux.">
+<meta name="theme-color" content="#121212">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Drift">
+<meta property="og:title" content="Listen in Drift">
+<meta property="og:description" content="Endless YouTube Music radio for Windows, macOS and Linux.">
+<meta property="og:image" content="https://audio-drift.github.io/drift/icon.png">
+<meta property="og:image:width" content="512">
+<meta property="og:image:height" content="512">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="icon.png">
 <style>
   :root { color-scheme: dark; }
   body {
@@ -16,48 +30,105 @@
   }
   main { width: min(360px, calc(100% - 32px)); text-align: center; }
   img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 12px; background: #1e1e1e; }
-  h1 { font-size: 22px; margin: 20px 0 4px; }
+  h1 { font-size: 22px; line-height: 1.3; margin: 20px 0 4px; overflow-wrap: anywhere; }
   p { margin: 0 0 20px; color: #a0a0a0; }
+  #artist { min-height: 1.5em; margin-bottom: 8px; overflow-wrap: anywhere; }
+  #artist:not([hidden]) + #hint { font-size: 14px; color: #808080; }
   a { display: block; margin-top: 10px; padding: 12px; border-radius: 10px; color: #e6e6e6; text-decoration: none; background: #242424; }
   a.main { background: #7aa2f7; color: #121212; font-weight: 600; }
   a:hover { filter: brightness(1.1); }
+  [hidden] { display: none; }
 </style>
 </head>
 <body>
 <main>
   <img id="cover" alt="" hidden>
   <h1 id="title">Drift</h1>
+  <p id="artist" hidden></p>
   <p id="hint"></p>
   <a id="open" class="main" hidden></a>
   <a id="music" hidden></a>
-  <a id="download" href="https://github.com/audio-drift/drift/releases/latest"></a>
+  <a id="download" href="https://github.com/audio-drift/drift/releases/latest">Download Drift</a>
 </main>
 <script>
   const ru = navigator.language.startsWith("ru");
   const text = ru
     ? { open: "Открыть в Drift", music: "Слушать в YouTube Music", download: "Скачать Drift",
-        hint: "Открываем трек в Drift… Если ничего не произошло, Drift не установлен.",
+        windows: "Скачать Drift для Windows", mac: "Скачать Drift для macOS", about: "Что такое Drift?",
+        hint: "Открываем трек в Drift… Если ничего не произошло, Drift ещё не установлен: скачайте его и нажмите «Открыть в Drift».",
+        phone: "Drift — музыкальный плеер для Windows, macOS и Linux. Откройте эту ссылку на компьютере, чтобы послушать трек там.",
         none: "Бесконечное радио YouTube Music по вашему плейлисту." }
     : { open: "Open in Drift", music: "Listen on YouTube Music", download: "Download Drift",
-        hint: "Opening the track in Drift… If nothing happens, Drift isn't installed.",
+        windows: "Download Drift for Windows", mac: "Download Drift for macOS", about: "What is Drift?",
+        hint: "Opening the track in Drift… If nothing happens, Drift isn't installed yet: download it, then press “Open in Drift”.",
+        phone: "Drift is a music player for Windows, macOS and Linux. Open this link on a computer to hear the song there.",
         none: "Endless YouTube Music radio from one of your playlists." };
   const id = new URLSearchParams(location.search).get("v") || "";
   const room = new URLSearchParams(location.search).get("room") || "";
   const el = name => document.getElementById(name);
+  const show = (name, label, href) => {
+    el(name).textContent = label;
+    el(name).href = href;
+    el(name).hidden = false;
+  };
+
+  const agent = navigator.userAgent;
+  // An iPad that asks for the desktop site says it is a Mac, but no Mac has a touch screen.
+  const phone = navigator.userAgentData?.mobile === true || /Android|iPhone|iPad|iPod/.test(agent)
+    || (/Macintosh/.test(agent) && navigator.maxTouchPoints > 1);
+
+  const repo = "https://github.com/audio-drift/drift";
+  const latest = repo + "/releases/latest";
+  if (phone) show("download", text.about, repo);
+  else if (/Windows/.test(agent)) show("download", text.windows, latest + "/download/Drift-setup-x64.exe");
+  else if (/Macintosh/.test(agent)) show("download", text.mac, latest + "/download/Drift-macos.dmg");
+  else show("download", text.download, latest);
+
+  // The title and artist are someone else's text: they only ever go in through textContent.
+  async function nameSong(retry) {
+    const watch = "https://www.youtube.com/watch?v=" + id;
+    let answer;
+    try {
+      answer = await fetch("https://www.youtube.com/oembed?format=json&url=" + encodeURIComponent(watch));
+    } catch {
+      // Handing the link to the system may make a browser drop the request, so it is made once more.
+      if (retry) setTimeout(nameSong, 1000, false);
+      return;
+    }
+    try {
+      if (answer.status !== 200) return; // 401 when the video's owner turned embedding off
+      const song = await answer.json();
+      const artist = song.author_name.replace(/ - Topic$/, "").trim();
+      let title = song.title.trim();
+      for (const dash of [" - ", " – ", " — "]) {
+        const prefix = artist + dash;
+        if (title.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()) {
+          title = title.slice(prefix.length).trim();
+          break;
+        }
+      }
+      if (!title || !artist) return;
+      el("title").textContent = title;
+      el("artist").textContent = artist;
+      document.title = title + " · Drift";
+    } catch { /* the page does without */ }
+  }
+
   document.documentElement.lang = ru ? "ru" : "en";
-  el("download").textContent = text.download;
   if (/^[A-Za-z0-9_-]{11}$/.test(id)) {
-    const link = /^[a-f0-9]{32}$/.test(room) ? "drift://join/" + room : "drift://play/" + id;
     el("cover").src = "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
     el("cover").hidden = false;
-    el("hint").textContent = text.hint;
-    el("open").textContent = text.open;
-    el("open").href = link;
-    el("open").hidden = false;
-    el("music").textContent = text.music;
-    el("music").href = "https://music.youtube.com/watch?v=" + id;
-    el("music").hidden = false;
-    location.href = link;
+    el("artist").hidden = false; // empty until the name comes, so that the buttons stay where they are
+    el("hint").textContent = phone ? text.phone : text.hint;
+    show("music", text.music, "https://music.youtube.com/watch?v=" + id);
+    nameSong(true);
+    if (phone) {
+      el("music").className = "main";
+    } else {
+      const link = /^[a-f0-9]{32}$/.test(room) ? "drift://join/" + room : "drift://play/" + id;
+      show("open", text.open, link);
+      location.href = link;
+    }
   } else {
     el("hint").textContent = text.none;
   }

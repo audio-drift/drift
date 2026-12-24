@@ -48,4 +48,4 @@ pub use parse::{
 };
 pub use queue::{AddRadio, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};
-pub use text::{is_link, link_id, song_key, video_link_id};
+pub use text::{is_link, is_video_id, link_id, share_link, song_key, video_link_id};

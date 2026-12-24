@@ -16,7 +16,11 @@ There are two windows, `MainWindow` and the mini player, `MiniWindow` (I key), a
 
 ## Rows and pages that change under the mouse
 
-Up next's rows are changed in place (`sync`), so the buttons under the mouse stay as covers and likes come, and after songs change rows a press on them does nothing for 300 ms (`settling`), as it was meant for the song before. Home's songs work the same way (`home-moved`), as a play counted may move them, and one that left its place between the press and the release isn't played. The page takes no presses for 300 ms after another one opened, whatever opened it, or the moods came while Home shows (`hold-content`): the second press of a double click would hit what came under the mouse, and may start another radio. The menu, the player, the keys and the wheel go on working. The undo bar shows for 8 seconds after each `changed::UNDO` with something to undo, and Z works only while it does.
+Up next's rows are changed in place (`sync`), so the buttons under the mouse stay as covers and likes come, and after songs change rows a press on them does nothing for 300 ms (`settling`), as it was meant for the song before. Home's songs work the same way (`home-moved`), as a play counted may move them, and one that left its place between the press and the release isn't played. The page takes no presses for 300 ms after another one opened, whatever opened it, or the moods came while Home shows (`hold-content`): the second press of a double click would hit what came under the mouse, and may start another radio. The menu, the player, the keys and the wheel go on working. The undo bar shows for 8 seconds after each `changed::UNDO` with something to undo, and Z works only while it does. "Link copied" (`LinkCopier`, the C key) is another, shorter message, as it has nothing to undo; the mini player has it in the artist's line.
+
+## The link to the track
+
+C and the chain button copy the track's `share_link` (`drift-core`), without the engine. Slint gives an app no clipboard, only text fields, so each window has one out of sight (`LinkCopier`). With the menu, the button shows only where the player has room for it.
 
 ## The single instance and the platforms
 

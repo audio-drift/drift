@@ -72,6 +72,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | X | Never play this track again |
 | Z | Undo a removal from Up next or "never play again", while the bar offers it |
 | H | Like this track, or take the like back |
+| C | Copy a link to this track, for a friend with or without Drift |
 | F | Liked songs and their radio |
 | A | This track's artist, or back to Up next |
 | ← → | Seek 10 seconds |
