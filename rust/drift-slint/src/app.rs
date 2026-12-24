@@ -351,7 +351,12 @@ impl App {
         set_offer(&window, &self.offer.borrow());
         self.paint(&window);
         copy(&window, &view, true);
-        let (section, tab) = tab_to_reopen(self.tab.get(), &view);
+        let last = self.tab.get();
+        let (mut section, tab) = tab_to_reopen(last, &view);
+        // Its page is gone, and the track alone is where the layout rests.
+        if section != last.0 && section == Section::UpNext && staged(self.layout()) {
+            section = Section::Track;
+        }
         window.set_section(section);
         window.set_tab(tab);
         let _ = window.show();
@@ -1537,6 +1542,21 @@ fn suggest(window: &MainWindow, view: &Snapshot) {
     }
 }
 
+/// The same as something in the snapshot changed: what was picked stays picked, the search for what was typed too.
+/// Enter never plays another song than the picked one: with that gone it searches, or does nothing.
+fn suggest_again(window: &MainWindow, view: &Snapshot) {
+    let pick = window.get_offer_pick();
+    let typed = !window.get_field_text().trim().is_empty();
+    let picked = window.get_suggestions().row_data(index(pick)).filter(|_| pick < window.get_offered());
+    suggest(window, view);
+    let same = |row: Suggestion| picked.as_ref().is_some_and(|p| (&p.id, p.genre) == (&row.id, row.genre));
+    let now = window.get_suggestions().iter().position(same).and_then(|at| i32::try_from(at).ok());
+    // Before anything is picked it is the first, whichever that is.
+    let gone = if pick <= 0 && !typed { 0 } else { -1 };
+    window.set_suggested(now.unwrap_or(gone));
+    window.set_search_picked(typed && now.is_none());
+}
+
 /// The title as the poster has it: a word a line, or more where there are more words than lines, in capitals. Each
 /// line is filled for as much of the track as it has of the letters.
 fn poster_lines(title: &str) -> Vec<PosterLine> {
@@ -1825,7 +1845,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if window.get_layout() == WindowLayout::OneLine
         && changed(changed::MOST_PLAYED | changed::LIKES | changed::GENRES | changed::ROW_COVERS)
     {
-        suggest(window, view);
+        suggest_again(window, view);
     }
     // A window just built doesn't offer what the user did before it.
     if !all && view.changed(changed::UNDO) {
@@ -2252,6 +2272,265 @@ mod tests {
                 assert_eq!(screen.click_on("Pause"), "pause", "{width}x{height}");
             }
         });
+    }
+
+    #[test]
+    fn typing_goes_on_after_another_app() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let active = |on| {
+                screen.window.window().dispatch_event(WindowEvent::WindowActiveChanged(on));
+                screen.settle();
+            };
+            active(true);
+            screen.window.window().dispatch_event(WindowEvent::PointerExited);
+            screen.key("/");
+            screen.key("a");
+            screen.settle();
+            active(false);
+            active(true);
+            screen.key("b");
+            assert_eq!(screen.window.get_field_text(), "ab");
+            screen.key(Key::Escape);
+            assert_eq!(screen.key(" "), "pause");
+        });
+    }
+
+    #[test]
+    fn a_double_click_in_the_corners_menu_picks_once() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            screen.window.on_set_normalize(tells(&screen.heard, "normalize"));
+            for name in ["Search", "Settings"] {
+                screen.click_on("Menu");
+                let (x, y) = screen.spot(name);
+                screen.click(x, y);
+                update_timers_and_animations();
+                assert!(!screen.click(x, y).contains("normalize"), "{name}");
+                screen.wait(301);
+                if name == "Search" {
+                    screen.key("k");
+                    assert_eq!(screen.window.get_field_text(), "k");
+                    screen.key(Key::Escape);
+                }
+            }
+            assert!(screen.window.get_settings());
+        });
+    }
+
+    #[test]
+    fn errors_stay_clear_of_the_track_alone() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            window.set_crashed(true);
+            window.set_update_version("9".into());
+            let title = "A very long name of a song that goes on and on and on, with Somebody Else";
+            let error = "Something is wrong".to_owned();
+            let changed = changed::CURRENT | changed::ERROR | changed::UNDO;
+            screen.hear(&Snapshot {
+                error,
+                changed,
+                ..Snapshot { undo: undoable("Song", false).undo, ..plays("a", title, "Somebody") }
+            });
+            for height in [440, 680] {
+                window.window().set_size(PhysicalSize::new(600, height));
+                screen.settle();
+                let end = screen.find("Drift 9 is out").expect("the update").max_y();
+                let first = poster_lines(title)[0].text.to_string();
+                let under = match layout {
+                    WindowLayout::Quiet => title,
+                    WindowLayout::Poster => first.as_str(),
+                    _ => "",
+                };
+                for name in [under, "Undo"].into_iter().filter(|name| !name.is_empty()) {
+                    let top = screen.find(name).unwrap_or_else(|| panic!("no {name}")).min_y();
+                    assert!(top >= end - 1.0, "{name} at {top}, not under {end}, {height}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn the_one_line_keeps_its_search_in_a_low_window() {
+        let screen = alone(WindowLayout::OneLine);
+        screen.window.window().set_size(PhysicalSize::new(600, 440));
+        screen.key("/");
+        screen.key("s");
+        screen.settle();
+        let place = screen.find("Search YouTube Music").expect("the search");
+        assert!(place.max_y() <= 440.0, "{place:?}");
+        assert_eq!(screen.click_on("Search YouTube Music"), "submit s");
+    }
+
+    #[test]
+    fn what_comes_late_leaves_the_pick() {
+        let screen = alone(WindowLayout::OneLine);
+        let weak = screen.window.as_weak();
+        screen.window.on_suggest(move || suggest(&weak.upgrade().expect("the window"), &Snapshot::default()));
+        screen.key("/");
+        for key in ["c", "h", "i"] {
+            screen.key(key);
+        }
+        let genres = vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }];
+        screen.hear(&Snapshot { genres: genres.into(), changed: changed::GENRES, ..Snapshot::default() });
+        assert!(screen.find("Chill").is_some());
+        assert_eq!(screen.key(Key::Return), "submit chi");
+    }
+
+    #[test]
+    fn a_song_from_outside_leaves_no_field_over_the_track() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            screen.key("/");
+            screen.key("q");
+            screen.hear(&Snapshot { results: songs("r"), changed: changed::RESULTS, ..Snapshot::default() });
+            screen.settle();
+            window.window().dispatch_event(WindowEvent::PointerExited);
+            // As a drift:// link does.
+            screen.hear(&Snapshot { changed: changed::RESULTS, ..Snapshot::default() });
+            screen.settle();
+            assert_eq!((window.get_section(), screen.key(" ").as_str()), (Section::Track, "pause"));
+            if layout == WindowLayout::Poster {
+                assert!(screen.find("LIGHTS").is_some());
+            }
+            screen.key(Key::Escape);
+            assert_eq!(window.get_section(), Section::UpNext);
+        });
+    }
+
+    #[test]
+    fn a_long_title_stays_in_its_place_in_quiet() {
+        let screen = alone(WindowLayout::Quiet);
+        let window = &screen.window;
+        window.window().set_size(PhysicalSize::new(600, 440));
+        window.set_crashed(true);
+        window.set_update_version("9".into());
+        let title = "A very long name of a song that goes on and on and on, with Somebody Else and more, live from a very large hall";
+        let error = "Something is wrong".to_owned();
+        let changed = changed::CURRENT | changed::ERROR;
+        screen.hear(&Snapshot { error, changed, ..plays("a", title, "Somebody") });
+        window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(300.0, 5.0) });
+        screen.settle();
+        screen.settle();
+        let end = screen.find("Drift 9 is out").expect("the update").max_y() as usize;
+        let place = screen.find(title).expect("the title");
+        assert!(place.min_y() as usize >= end && place.max_y() < 440.0, "{place:?}");
+        // No letter is drawn between the line and the title's place, and some are in it.
+        let shot = window.window().take_snapshot().expect("a picture");
+        let row = |y: usize| &shot.as_slice()[y * 600 + 40..y * 600 + 560];
+        let plain = |y: usize| row(y).iter().all(|pixel| *pixel == row(end + 1)[0]);
+        assert!((end + 1..place.min_y() as usize).all(plain));
+        assert!(!(place.min_y() as usize..place.max_y() as usize).all(plain));
+    }
+
+    #[test]
+    fn the_one_lines_pick_is_kept_as_the_room_changes() {
+        let error = |text: &str| Snapshot { error: text.into(), changed: changed::ERROR, ..Snapshot::default() };
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        window.window().set_size(PhysicalSize::new(600, 440));
+        screen.hear(&error("Something is wrong"));
+        screen.key("/");
+        screen.key("s");
+        screen.settle();
+        let offered = window.get_offered();
+        assert!(offered < 5, "{offered}");
+        assert!(screen.find("Search YouTube Music").expect("the search").max_y() <= 440.0);
+        for _ in 0..5 {
+            screen.key(Key::DownArrow);
+        }
+        // The error goes by itself, and there is room for more.
+        screen.hear(&error(""));
+        screen.settle();
+        // Slint takes the line away as it next goes through the window, to draw it.
+        screen.read();
+        assert!(window.get_offered() > offered);
+        assert_eq!(window.get_offer_pick(), window.get_offered());
+        screen.hear(&error("Something is wrong"));
+        screen.settle();
+        screen.read();
+        assert_eq!(window.get_offer_pick(), window.get_offered());
+        assert_eq!(screen.key(Key::Return), "submit s");
+    }
+
+    #[test]
+    fn a_picked_song_that_goes_gives_its_place_to_no_other() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        let late = Snapshot {
+            likes: songs("bcdefgh"),
+            most_played: songs("cbh"),
+            changed: changed::MOST_PLAYED,
+            ..Snapshot::default()
+        };
+        // The fifth is pushed out: nothing is picked, and with something typed the search is.
+        screen.key("/");
+        update_timers_and_animations();
+        for _ in 0..4 {
+            screen.key(Key::DownArrow);
+        }
+        screen.hear(&late);
+        assert_eq!((window.get_offer_pick(), screen.key(Key::Return).as_str()), (-1, ""));
+        screen.key(Key::DownArrow);
+        assert_eq!(screen.key(Key::Return), "liked c");
+        screen.key("/");
+        screen.key("s");
+        for _ in 0..4 {
+            screen.key(Key::DownArrow);
+        }
+        screen.hear(&late);
+        assert_eq!(screen.key(Key::Return), "submit s");
+        // Before anything is picked, the first is, also when it is another one.
+        window.set_field_text("".into());
+        screen.key(Key::Escape);
+        screen.key("/");
+        update_timers_and_animations();
+        screen.hear(&Snapshot { most_played: songs("h"), likes: songs("h"), ..late });
+        assert_eq!(screen.key(Key::Return), "liked h");
+    }
+
+    #[test]
+    fn escape_on_the_track_goes_to_up_next_at_once() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            screen.hear(&Snapshot { results: songs("r"), changed: changed::RESULTS, ..Snapshot::default() });
+            screen.show(Section::Track);
+            window.invoke_focus_content();
+            screen.key(Key::Escape);
+            assert_eq!(window.get_section(), Section::UpNext);
+        });
+    }
+
+    #[test]
+    fn the_poster_leaves_room_for_the_menus_button() {
+        let screen = alone(WindowLayout::Poster);
+        screen.hear(&plays("a", "Supercalifragilistic", "Somebody"));
+        for width in [600, 1000] {
+            screen.window.window().set_size(PhysicalSize::new(width, 680));
+            screen.settle();
+            let (word, menu) =
+                (screen.find("SUPERCALIFRAGILISTIC").expect("it"), screen.find("Menu").expect("the menu"));
+            assert!(word.max_x() <= menu.min_x(), "{word:?} {menu:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_opens_again_on_the_track_when_its_page_is_gone() {
+        OffScreen::start();
+        let app = demo();
+        app.settings.lock().set(LAYOUT, "quiet");
+        for (last, opens) in
+            [(Section::Artist, Section::Track), (Section::UpNext, Section::UpNext), (Section::Liked, Section::Liked)]
+        {
+            app.tab.set((last, 0));
+            app.show();
+            assert_eq!(app.window().expect("the window").get_section(), opens, "{last:?}");
+            app.window.take();
+        }
+        uninstall();
     }
 
     #[test]

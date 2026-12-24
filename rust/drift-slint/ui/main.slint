@@ -1690,16 +1690,25 @@ export component MainWindow inherits Window {
     // Where to go once something plays, or a page is left.
     property <Section> rest: root.staged ? Section.track : Section.up-next;
     property <bool> menu-open;
-    // The search field was asked for where the track is alone, and has not lost the keyboard since.
+    // The search field was asked for where the track is alone, and the keyboard hasn't gone back to the window since.
+    // Another app taking the keyboard leaves it: a field hidden then would get the keys back unseen, and lose them.
     property <bool> field-asked;
     property <bool> asking: root.showing-track && root.layout == WindowLayout.one-line;
     // The mouse is in the window, or the keyboard in the field.
-    property <bool> awake: stage.has-hover || field-area.has-hover || corner.has-hover || field.has-focus || root.menu-open;
+    property <bool> awake: stage.has-hover || field-area.has-hover || corner.has-hover || field.has-focus || root.menu-open
+        || menu-settling.running;
     property <bool> field-shown: !root.showing-track || root.asking || field.has-focus || root.field-asked || !root.has-track
         || (root.layout == WindowLayout.quiet && root.awake);
-    // The picked one of the suggestions; the last, after them, is the search for what was typed.
-    property <int> suggested;
-    property <int> offers: root.suggestions.length + (root.is-blank(field.text) ? 0 : 1);
+    // Where the lines on errors, a crash and updates end, and what is under them may start.
+    property <length> below: body.y;
+    // How many of the suggestions there is room for.
+    out property <int> offered: min(root.suggestions.length, max(1, floor((root.height - root.below - 88px) / 48px) - 1));
+    // The picked one of them, -1 for none, or the search for what was typed, which comes after them. The search is not
+    // kept as a row, as how many there is room for changes.
+    in-out property <int> suggested;
+    in-out property <bool> search-picked;
+    property <int> offers: root.offered + (root.is-blank(field.text) ? 0 : 1);
+    out property <int> offer-pick: root.search-picked ? root.offered : min(root.suggested, root.offers - 1);
     property <bool> offering: root.asking && field.has-focus;
     property <float> played: root.duration > 0 ? clamp(root.position / root.duration, 0, 1) : 0;
     property <string> clocks: root.clock(root.position) + " / " + root.clock(root.duration);
@@ -1775,6 +1784,17 @@ export component MainWindow inherits Window {
         Palette.color-scheme = Theme.light ? ColorScheme.light : ColorScheme.dark;
     }
 
+    // Something was picked in the corner's menu: the second press of a double click would hit what was under it.
+    menu-settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; }
+    }
+    function menu-picked() {
+        menu-settling.running = true;
+        menu-settling.restart();
+    }
+
     function focus-search() {
         root.menu-open = false;
         // It takes the keyboard only while it shows.
@@ -1791,6 +1811,7 @@ export component MainWindow inherits Window {
 
     function offer() {
         root.suggested = 0;
+        root.search-picked = false;
         if root.asking {
             root.suggest();
         }
@@ -1798,7 +1819,7 @@ export component MainWindow inherits Window {
 
     // Plays what the one line offers there, or searches for what was typed.
     function take(index: int) {
-        if index >= root.suggestions.length {
+        if index >= root.offered {
             root.do-submit();
             return;
         }
@@ -1914,6 +1935,10 @@ export component MainWindow inherits Window {
         if !root.searching {
             if root.section == Section.results {
                 root.section = root.rest;
+                // The list that had the keyboard is gone.
+                if !field.has-focus {
+                    content.focus();
+                }
             }
             return;
         }
@@ -2043,6 +2068,11 @@ export component MainWindow inherits Window {
     link := LinkCopier { text: root.share-link; }
 
     content := FocusScope {
+        changed has-focus => {
+            if self.has-focus {
+                root.field-asked = false;
+            }
+        }
         // Ctrl+F or Ctrl+L, Esc and Down in the search field come first, whoever has the keyboard.
         capture-key-pressed(event) => {
             if event.modifiers.control && !event.modifiers.alt
@@ -2067,7 +2097,7 @@ export component MainWindow inherits Window {
                     content.focus();
                 } else if root.showing-artist {
                     root.shut-artist();
-                } else if root.searching {
+                } else if root.searching && !root.showing-track {
                     root.close-results();
                 } else {
                     // The track alone and Up next take turns.
@@ -2076,7 +2106,8 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if root.offering && (event.text == Key.DownArrow || event.text == Key.UpArrow) {
-                root.suggested = clamp(root.suggested + (event.text == Key.DownArrow ? 1 : -1), 0, max(root.offers - 1, 0));
+                root.suggested = clamp(root.offer-pick + (event.text == Key.DownArrow ? 1 : -1), 0, max(root.offers - 1, 0));
+                root.search-picked = root.suggested >= root.offered && root.offers > root.offered;
                 return accept;
             }
             if event.text == Key.DownArrow && field.has-focus && root.searching {
@@ -2156,7 +2187,10 @@ export component MainWindow inherits Window {
                         letter-spacing: -0.02 * self.font-size;
                         wrap: word-wrap;
                         overflow: elide;
-                        max-height: 4.2 * self.font-size;
+                        // Below the lines on errors and updates, with the artist and the buttons under it.
+                        // Centred, a longer text would start above its place.
+                        vertical-alignment: top;
+                        height: min(self.preferred-height, max(1.4 * self.font-size, min(4.2 * self.font-size, root.height - root.below - 144px)));
                     }
                     if root.artist != "" || root.status != "": HorizontalLayout {
                         padding-top: 8px;
@@ -2226,10 +2260,10 @@ export component MainWindow inherits Window {
 
             // Its name in letters as large as fit, which the theme's colour fills as it plays.
             if root.layout == WindowLayout.poster: poster := Rectangle {
-                // Half the window, so that the picture shows beside it, or all of it when there is none.
-                property <length> across: Theme.has-backdrop ? root.width * 0.49 : root.width - 80px;
+                // Half the window, so that the picture shows beside it, or up to the menu's button when there is none.
+                property <length> across: Theme.has-backdrop ? root.width * 0.49 : root.width - 136px;
                 // Below the lines on errors and updates.
-                property <length> top: root.error != "" || root.crashed || root.update-version != "" ? 124px : 32px;
+                property <length> top: root.error != "" || root.crashed || root.update-version != "" ? root.below : 32px;
                 // The widest line at 100 px says how large the letters may be.
                 property <length> letters: min(280px, 100px * (self.across / max(1px, measure.preferred-width)),
                     (root.height - 128px - self.top) / (max(1, root.poster-lines.length) * 0.9));
@@ -2358,9 +2392,10 @@ export component MainWindow inherits Window {
                     height: self.preferred-height;
 
                     for offer[index] in root.suggestions: Rectangle {
-                        height: 48px;
+                        visible: index < root.offered;
+                        height: self.visible ? 48px : 0px;
                         border-radius: min(Theme.radius, 10px);
-                        background: index == root.suggested || offer-touch.has-hover ? Theme.pressed : transparent;
+                        background: index == root.offer-pick || offer-touch.has-hover ? Theme.pressed : transparent;
                         accessible-role: button;
                         accessible-label: offer.title;
                         offer-touch := TouchArea {
@@ -2398,12 +2433,12 @@ export component MainWindow inherits Window {
                     if !root.is-blank(field.text): Rectangle {
                         height: 48px;
                         border-radius: min(Theme.radius, 10px);
-                        background: root.suggested == root.suggestions.length || search-touch.has-hover ? Theme.pressed : transparent;
+                        background: root.offer-pick == root.offered || search-touch.has-hover ? Theme.pressed : transparent;
                         accessible-role: button;
                         accessible-label: search-text.text;
                         search-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.take(root.suggestions.length); }
+                            clicked => { root.take(root.offered); }
                         }
                         Path {
                             x: 20px;
@@ -2894,7 +2929,7 @@ export component MainWindow inherits Window {
             }
 
             // Home, Up next, the liked songs, an artist's card or the search's results, one at a time in the space left.
-            Rectangle {
+            body := Rectangle {
                 vertical-stretch: 1;
                 visible: !root.showing-track;
 
@@ -3651,7 +3686,10 @@ export component MainWindow inherits Window {
         // The search field: over the page, or where the track is alone, over that.
         field-area := TouchArea {
             x: root.showing-track ? 40px : slot.absolute-position.x;
-            y: root.asking ? root.height * 0.27 : slot.absolute-position.y;
+            // The one line moves up for what it offers in a low window.
+            y: root.asking
+                ? max(root.below, min(root.height * 0.27, root.offering ? root.height - 88px - root.offers * 48px : root.height))
+                : slot.absolute-position.y;
             width: root.asking ? min(560px, root.width * 0.58) : root.showing-track ? min(400px, root.width * 0.6) : slot.width;
             height: root.asking ? 68px : 36px;
             visible: root.field-shown;
@@ -3670,15 +3708,17 @@ export component MainWindow inherits Window {
                 accepted => {
                     if !root.asking {
                         root.do-submit();
-                    } else if root.offers > 0 {
-                        root.take(min(root.suggested, root.offers - 1));
+                    } else if root.offer-pick >= 0 {
+                        root.take(root.offer-pick);
                     }
                 }
                 edited => { root.offer(); }
                 changed has-focus => {
                     if !self.has-focus {
-                        root.field-asked = false;
-                    } else if root.asking {
+                        return;
+                    }
+                    root.field-asked = root.showing-track;
+                    if root.asking {
                         root.start-asking();
                     }
                 }
@@ -3967,7 +4007,7 @@ export component MainWindow inherits Window {
         if root.undoing: Rectangle {
             x: root.classic ? 24px : root.menu-width + 20px;
             // Where the track is alone its name is at the bottom.
-            y: root.showing-track ? 64px : root.height - (root.classic ? 0px : root.player-height) - self.height - 12px;
+            y: root.showing-track ? root.below : root.height - (root.classic ? 0px : root.player-height) - self.height - 12px;
             width: root.width - self.x - (root.classic ? 24px : 20px);
             height: 48px;
             border-radius: min(Theme.radius, 8px);
@@ -4018,7 +4058,7 @@ export component MainWindow inherits Window {
         // Said for a moment, above the undo bar when that is there.
         if link.copied: Rectangle {
             x: (root.width - self.width) / 2;
-            y: root.showing-track ? (root.undoing ? 120px : 64px)
+            y: root.showing-track ? root.below + (root.undoing ? 56px : 0px)
                 : root.height - (root.classic ? 0px : root.player-height) - self.height - (root.undoing ? 68px : 12px);
             width: copied-text.preferred-width + 32px;
             height: 36px;
@@ -4081,30 +4121,43 @@ export component MainWindow inherits Window {
                 padding: 8px;
                 if !root.showing-track: MenuRow {
                     text: Tr.tr("The track");
-                    clicked => { root.open(Section.track); }
+                    clicked => {
+                        root.menu-picked();
+                        root.open(Section.track);
+                    }
                 }
                 MenuRow {
                     text: Tr.tr("Up next");
                     key: root.showing-track ? "Esc" : "";
                     current: root.showing-up-next;
-                    clicked => { root.open(Section.up-next); }
+                    clicked => {
+                        root.menu-picked();
+                        root.open(Section.up-next);
+                    }
                 }
                 MenuRow {
                     text: Tr.tr("Liked");
                     key: "F";
                     current: root.showing-liked;
-                    clicked => { root.open(Section.liked); }
+                    clicked => {
+                        root.menu-picked();
+                        root.open(Section.liked);
+                    }
                 }
                 MenuRow {
                     text: Tr.tr("Home");
                     key: "G";
                     current: root.showing-home;
-                    clicked => { root.open(Section.home); }
+                    clicked => {
+                        root.menu-picked();
+                        root.open(Section.home);
+                    }
                 }
                 if root.searching: MenuRow {
                     text: Tr.tr("Search results");
                     current: root.showing-results;
                     clicked => {
+                        root.menu-picked();
                         root.menu-open = false;
                         root.open-results(root.tab);
                     }
@@ -4113,6 +4166,7 @@ export component MainWindow inherits Window {
                     text: root.card-name;
                     current: root.showing-artist;
                     clicked => {
+                        root.menu-picked();
                         root.menu-open = false;
                         if !root.showing-artist {
                             root.show-artist();
@@ -4122,17 +4176,24 @@ export component MainWindow inherits Window {
                 MenuRow {
                     text: Tr.tr("Search");
                     key: "/";
-                    clicked => { root.focus-search(); }
+                    clicked => {
+                        root.menu-picked();
+                        root.focus-search();
+                    }
                 }
                 MenuRow {
                     text: Tr.tr("Settings");
                     key: "T";
-                    clicked => { root.toggle-settings(); }
+                    clicked => {
+                        root.menu-picked();
+                        root.toggle-settings();
+                    }
                 }
                 MenuRow {
                     text: Tr.tr("Mini player");
                     key: "I";
                     clicked => {
+                        root.menu-picked();
                         root.menu-open = false;
                         root.shrink();
                     }
@@ -4140,7 +4201,10 @@ export component MainWindow inherits Window {
                 MenuRow {
                     text: Tr.tr("Keyboard shortcuts");
                     key: "?";
-                    clicked => { root.show-help(); }
+                    clicked => {
+                        root.menu-picked();
+                        root.show-help();
+                    }
                 }
             }
         }
@@ -4546,6 +4610,9 @@ export component MainWindow inherits Window {
                 }
             }
         }
+
+        // Over the panels too, which open under the mouse from the corner's menu.
+        TouchArea { enabled: menu-settling.running; }
     }
 }
 
