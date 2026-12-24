@@ -2685,11 +2685,17 @@ fn a_genre_resumed_offline_is_asked_for_again() {
 
 #[test]
 fn a_song_s_link_plays_the_song() {
-    let mut backend = playing();
-    backend.command(Command::Submit("https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=x".into()));
-    assert_eq!(backend.current().id, "dQw4w9WgXcQ");
-    assert!(backend.io().fetches.is_empty());
-    assert!(backend.view().chain);
+    for link in [
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=x",
+        "https://audio-drift.github.io/drift/?v=dQw4w9WgXcQ",
+        "drift://play/dQw4w9WgXcQ",
+    ] {
+        let mut backend = playing();
+        backend.command(Command::Submit(link.into()));
+        assert_eq!(backend.current().id, "dQw4w9WgXcQ", "{link}");
+        assert!(backend.io().fetches.is_empty(), "{link}");
+        assert!(backend.view().chain, "{link}");
+    }
 }
 
 #[test]

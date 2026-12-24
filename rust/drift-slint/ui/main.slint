@@ -149,6 +149,8 @@ global Icons {
     out property <string> play: "M 4 1.5 L 14 8 L 4 14.5 Z";
     out property <string> pause: "M 3 2 L 7 2 L 7 14 L 3 14 Z M 9 2 L 13 2 L 13 14 L 9 14 Z";
     out property <string> next: "M 12 2 L 14 2 L 14 14 L 12 14 Z M 2 2 L 2 14 L 11 8 Z";
+    // Two links of a chain.
+    out property <string> link: "M 6.5 9.5 A 3 3 0 0 0 10.74 9.5 L 13.4 6.84 A 3 3 0 0 0 9.16 2.6 L 7.9 3.86 M 9.5 6.5 A 3 3 0 0 0 5.26 6.5 L 2.6 9.16 A 3 3 0 0 0 6.84 13.4 L 8.1 12.14";
     out property <string> home: "M 2 7.5 L 8 2 L 14 7.5 L 14 14 L 10 14 L 10 9.5 L 6 9.5 L 6 14 L 2 14 Z";
     // A list, and what plays from it.
     out property <string> queue: "M 1.5 3.5 L 14.5 3.5 M 1.5 8 L 8.5 8 M 1.5 12.5 L 8.5 12.5 M 11 7.5 L 15 10.25 L 11 13 Z";
@@ -166,11 +168,11 @@ export global Shortcuts {
         return key == "i" || key == "t" || key == "?" || key == "g" || key == "f";
     }
 
-    // Held down, these act once: N, P, X, H and Z would skip, dislike, like or bring back a track every few
+    // Held down, these act once: N, P, X, H, Z and C would skip, dislike, like, bring back or copy a track every few
     // dozen milliseconds, and the others open something, so their repeats would close it again, or reach the
     // window that has just taken this one's place and swap straight back.
     public pure function once(key: string) -> bool {
-        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "a"
+        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "c" || key == "a"
             || self.opens(key);
     }
 
@@ -201,6 +203,42 @@ export global Mute {
             return 0;
         }
         return max(self.unmuted-volume, 5);
+    }
+}
+
+// Copies the track's link. Slint reaches the clipboard only through a text field, so there is one out of sight.
+component LinkCopier inherits Rectangle {
+    // Empty when there is nothing to copy.
+    in property <string> text;
+    // It was copied just now.
+    out property <bool> copied: time.running;
+
+    public function copy() {
+        if root.text == "" {
+            return;
+        }
+        input.select-all();
+        input.copy();
+        time.running = true;
+        time.restart();
+    }
+    public function hide() {
+        time.running = false;
+    }
+    time := Timer {
+        interval: 2.5s;
+        running: false;
+        triggered => { self.running = false; }
+    }
+
+    width: 0px;
+    height: 0px;
+    visible: false;
+    input := TextInput {
+        text: root.text;
+        single-line: false;
+        read-only: true;
+        accessible-role: none;
     }
 }
 
@@ -1418,6 +1456,8 @@ export component MainWindow inherits Window {
     in property <int> background-dim: 60;
     // What can be taken back, for the bar that offers it.
     in property <string> undo-text;
+    // What C copies, "" for a track without a link.
+    in property <string> share-link;
 
     // What's typed in the search field.
     in-out property <string> field-text <=> field.text;
@@ -1792,6 +1832,8 @@ export component MainWindow inherits Window {
         background: Theme.background.with-alpha(Theme.backdrop-dim);
     }
 
+    link := LinkCopier { text: root.share-link; }
+
     content := FocusScope {
         // Ctrl+F or Ctrl+L, Esc and Down in the search field come first, whoever has the keyboard.
         capture-key-pressed(event) => {
@@ -1844,6 +1886,7 @@ export component MainWindow inherits Window {
             if key == "x" { root.dislike(); return accept; }
             if key == "z" && root.undoing { root.undo(); return accept; }
             if key == "h" { root.toggle-like(); return accept; }
+            if key == "c" { link.copy(); return accept; }
             if key == "f" { root.open(root.showing-liked ? Section.up-next : Section.liked); return accept; }
             if key == "a" {
                 if root.showing-artist {
@@ -2117,12 +2160,20 @@ export component MainWindow inherits Window {
                             key: "X";
                             clicked => { root.dislike(); }
                         }
+                        IconButton {
+                            outline: Icons.link;
+                            enabled: root.share-link != "";
+                            tip: Tr.tr("Copy a link to this track");
+                            key: "C";
+                            clicked => { link.copy(); }
+                        }
                         Rectangle { horizontal-stretch: 1; }
                         VolumeControl {
-                            min-width: 112px;
+                            // At its narrowest the window has no room for the number.
+                            min-width: self.numbered ? 112px : 72px;
                             max-width: 172px;
                             horizontal-stretch: 1;
-                            numbered: true;
+                            numbered: root.width >= 640px;
                             volume: root.volume;
                             set-volume(volume) => { root.set-volume(volume); }
                             toggle-mute => { root.toggle-mute(); }
@@ -3145,6 +3196,8 @@ export component MainWindow inherits Window {
                     property <length> middle: 4 * 36px + 44px + 4 * self.gap;
                     // As wide on the left as on the right where there is room, so Play is in the window's middle.
                     property <length> side: max(164px, (self.width - self.middle) / 2 - 16px);
+                    // In a narrow window the link's button would take the title's place; C copies there too.
+                    property <bool> roomy: self.side >= 204px;
 
                     // The track, which opens Up next, and over that its artists, each of whom opens their own card.
                     TouchArea {
@@ -3253,6 +3306,16 @@ export component MainWindow inherits Window {
                         width: controls.side;
                         alignment: end;
                         spacing: 4px;
+                        if controls.roomy: VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                outline: Icons.link;
+                                enabled: root.share-link != "";
+                                tip: Tr.tr("Copy a link to this track");
+                                key: "C";
+                                clicked => { link.copy(); }
+                            }
+                        }
                         VerticalLayout {
                             alignment: center;
                             IconButton {
@@ -3268,7 +3331,7 @@ export component MainWindow inherits Window {
                             alignment: center;
                             VolumeControl {
                                 height: 36px;
-                                width: min(152px, controls.side - 80px);
+                                width: min(152px, controls.side - (controls.roomy ? 120px : 80px));
                                 volume: root.volume;
                                 set-volume(volume) => { root.set-volume(volume); }
                                 toggle-mute => { root.toggle-mute(); }
@@ -3342,6 +3405,28 @@ export component MainWindow inherits Window {
             TouchArea { enabled: settling.running; }
         }
 
+        // Said for a moment, above the undo bar when that is there.
+        if link.copied: Rectangle {
+            x: (root.width - self.width) / 2;
+            y: root.height - (root.classic ? 0px : root.player-height) - self.height - (root.undoing ? 68px : 12px);
+            width: copied-text.preferred-width + 32px;
+            height: 36px;
+            border-radius: min(Theme.radius, 8px);
+            background: Theme.background.with-alpha(1);
+
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border;
+            }
+            // Clicks on it stay on it.
+            TouchArea { }
+            copied-text := Label {
+                text: Tr.tr("Link copied");
+            }
+        }
+
         if root.help: Rectangle {
             background: Theme.background.with-alpha(0.85);
 
@@ -3390,6 +3475,10 @@ export component MainWindow inherits Window {
                         Row {
                             KeyLabel { text: "H"; }
                             Label { text: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track"); }
+                        }
+                        Row {
+                            KeyLabel { text: "C"; }
+                            Label { text: Tr.tr("Copy a link to this track"); }
                         }
                         Row {
                             KeyLabel { text: "F"; }
@@ -3749,6 +3838,8 @@ export component MiniWindow inherits Window {
     in property <bool> waiting;
     // What can be taken back.
     in property <string> undo-text;
+    // What C copies, "" for a track without a link.
+    in property <string> share-link;
 
     callback toggle-pause;
     callback next;
@@ -3769,11 +3860,12 @@ export component MiniWindow inherits Window {
 
     // What was done last can be taken back.
     out property <bool> undoing: undo-time.running;
-    property <bool> failed: !root.undoing && root.error != "";
+    property <bool> failed: !link.copied && !root.undoing && root.error != "";
     // With a track, a status gives way to the artist once it was read: some are set for as long as the track plays.
     property <bool> telling: root.status != "" && (!root.has-track || root.waiting || status-time.running);
     // The artist, unless there is something to say.
-    out property <string> line: root.undoing ? root.undo-text
+    out property <string> line: link.copied ? Tr.tr("Link copied")
+        : root.undoing ? root.undo-text
         : root.failed ? root.error
         : root.telling ? root.status
         : root.artist;
@@ -3791,6 +3883,7 @@ export component MiniWindow inherits Window {
 
     // Offers to take back what `undo-text` says, for eight seconds from now.
     public function show-undo() {
+        link.hide();
         undo-time.running = true;
         undo-time.restart();
     }
@@ -3822,6 +3915,8 @@ export component MiniWindow inherits Window {
     default-font-size: 15px;
     forward-focus: content;
 
+    link := LinkCopier { text: root.share-link; }
+
     content := FocusScope {
         key-pressed(event) => {
             let key = root.latin(event.text);
@@ -3839,6 +3934,7 @@ export component MiniWindow inherits Window {
             if key == "x" { root.dislike(); return accept; }
             if key == "z" && root.undoing { root.undo(); return accept; }
             if key == "h" { root.toggle-like(); return accept; }
+            if key == "c" { link.copy(); return accept; }
             if key == "m" { root.set-volume(Mute.toggled(root.volume)); return accept; }
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "r" { root.set-repeat(!root.repeat); return accept; }
@@ -3925,7 +4021,7 @@ export component MiniWindow inherits Window {
                         Label {
                             horizontal-stretch: 1;
                             text: root.line;
-                            color: root.undoing ? Theme.text : root.failed ? Theme.error : Theme.text-muted;
+                            color: root.undoing || link.copied ? Theme.text : root.failed ? Theme.error : Theme.text-muted;
                             font-size: 13px;
                             overflow: elide;
 
@@ -3935,7 +4031,7 @@ export component MiniWindow inherits Window {
                                 clicked => { root.expand(""); }
                             }
                         }
-                        if root.undoing: KeyLabel {
+                        if root.undoing && !link.copied: KeyLabel {
                             text: Tr.tr("Undo");
                             font-size: 13px;
                             accessible-role: button;
@@ -3945,7 +4041,7 @@ export component MiniWindow inherits Window {
                                 clicked => { root.undo(); }
                             }
                         }
-                        if root.undoing: KeyLabel {
+                        if root.undoing && !link.copied: KeyLabel {
                             text: "Z";
                             font-size: 13px;
                         }

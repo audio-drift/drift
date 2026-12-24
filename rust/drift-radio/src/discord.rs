@@ -18,6 +18,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use drift_core::share_link;
 use serde_json::{Value, json};
 
 use crate::engine::{Snapshot, changed};
@@ -62,7 +63,7 @@ fn activity(id: &str, title: &str, artist: &str, position: i64, duration: i64, n
         // Discord takes two buttons at most, and only web links: the first is docs/index.html,
         // which passes the track on to the viewer's own Drift as drift://play/<id>.
         "buttons": [
-            {"label": "Listen in Drift", "url": format!("https://audio-drift.github.io/drift/?v={id}")},
+            {"label": "Listen in Drift", "url": share_link(id)},
             {"label": "Listen on YouTube Music", "url": format!("https://music.youtube.com/watch?v={id}")},
         ],
     });

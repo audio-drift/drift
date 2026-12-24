@@ -175,20 +175,37 @@ pub fn link_id(link: &str) -> String {
     if is_video_id(id) { id.to_owned() } else { String::new() }
 }
 
-fn is_video_id(id: &str) -> bool {
+/// Whether this is a YouTube video's id, rather than the made-up one of a file played with `--play`.
+pub fn is_video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// The video id in a YouTube or YouTube Music link to one song or video, or ""
+/// The web link to a track: the page (`docs/index.html`) that opens it in the visitor's Drift.
+///
+/// ```
+/// use drift_core::{share_link, video_link_id};
+/// assert_eq!(share_link("pRpeEdMmmQ0"), "https://audio-drift.github.io/drift/?v=pRpeEdMmmQ0");
+/// assert_eq!(video_link_id(&share_link("pRpeEdMmmQ0")), "pRpeEdMmmQ0");
+/// ```
+pub fn share_link(id: &str) -> String {
+    format!("https://audio-drift.github.io/drift/?v={id}")
+}
+
+/// The video id in a YouTube, YouTube Music or Drift link to one song or video, or ""
 /// for anything else. A link that names a playlist too is the playlist's.
 ///
 /// ```
 /// use drift_core::video_link_id;
+/// assert_eq!(video_link_id("drift://play/pRpeEdMmmQ0"), "pRpeEdMmmQ0");
 /// assert_eq!(video_link_id("https://music.youtube.com/watch?v=pRpeEdMmmQ0&si=x"), "pRpeEdMmmQ0");
 /// assert_eq!(video_link_id("https://youtu.be/pRpeEdMmmQ0?t=5"), "pRpeEdMmmQ0");
 /// assert_eq!(video_link_id("https://www.youtube.com/watch?v=pRpeEdMmmQ0&list=PL1"), "");
 /// ```
 pub fn video_link_id(link: &str) -> String {
+    let opened = link_id(link);
+    if !opened.is_empty() {
+        return opened;
+    }
     let link = link.trim();
     let Some(rest) = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")) else {
         return String::new();
@@ -203,6 +220,7 @@ pub fn video_link_id(link: &str) -> String {
     }
     let id = match host.to_ascii_lowercase().as_str() {
         "youtu.be" => Some(path),
+        "audio-drift.github.io" if path == "drift" || path == "drift/index.html" => value("v"),
         "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
             if path == "watch" {
                 value("v")
@@ -246,6 +264,12 @@ mod tests {
             "https://m.youtube.com/shorts/a_c-efghijk/",
             "https://www.youtube.com/live/a_c-efghijk?feature=share",
             "https://music.youtube.com/watch?v=a_c-efghijk&list=",
+            " https://audio-drift.github.io/drift/?v=a_c-efghijk ",
+            "http://Audio-Drift.github.io/drift?v=a_c-efghijk",
+            "https://audio-drift.github.io/drift/index.html?v=a_c-efghijk#t",
+            // Someone's room, which this Drift can't join, and the song that played there.
+            "https://audio-drift.github.io/drift/?v=a_c-efghijk&room=0123456789abcdef0123456789abcdef",
+            " DRIFT://play/a_c-efghijk/ ",
         ] {
             assert_eq!(video_link_id(link), "a_c-efghijk", "{link}");
         }
@@ -255,6 +279,13 @@ mod tests {
             "https://www.youtube.com/@channel",
             "https://youtube.com.example.com/watch?v=a_c-efghijk",
             "https://example.com/watch?v=a_c-efghijk",
+            "https://audio-drift.github.io/drift/",
+            "https://audio-drift.github.io/drift/?v=short",
+            "https://audio-drift.github.io/other/?v=a_c-efghijk",
+            "https://audio-drift.github.io.example.com/drift/?v=a_c-efghijk",
+            "drift://play/short",
+            "drift://join/a_c-efghijk",
+            "a song https://youtu.be/a_c-efghijk",
             "a_c-efghijk",
             "https://",
         ] {

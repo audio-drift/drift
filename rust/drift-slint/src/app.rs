@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use drift_core::{Artist, Tile, Track, is_link, link_id};
+use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
 use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, PHOTO, Undo, changed};
@@ -998,7 +998,7 @@ impl App {
         wire_player!(self, window);
         // Not from inside the window's own callback.
         window.on_shrink(|| slint::Timer::single_shot(Duration::ZERO, || with_app(App::shrink)));
-        window.on_is_link(|text| is_link(&text));
+        window.on_is_link(|text| is_link(&text) || !video_link_id(&text).is_empty());
         window.on_is_blank(|text| text.trim().is_empty());
 
         let send = |make: fn() -> Command| {
@@ -1541,6 +1541,11 @@ fn waits(status: &str) -> bool {
     status.ends_with('…')
 }
 
+/// The link C copies, or nothing for a file, which has none.
+fn link_to_share(track: &Track) -> String {
+    if is_video_id(&track.id) { share_link(&track.id) } else { String::new() }
+}
+
 /// What the undo bar says was done.
 fn undo_text(tr: &Tr, undo: &Undo) -> SharedString {
     if undo.title.is_empty() {
@@ -1591,6 +1596,7 @@ macro_rules! copy_player {
             window.set_has_track(!view.current.id.is_empty());
             window.set_track_title(view.current.title.as_str().into());
             window.set_artist(view.current.artist.as_str().into());
+            window.set_share_link(link_to_share(&view.current).into());
         }
         if changed(changed::CURRENT | changed::PLAYING) {
             window.set_playing(view.playing);
@@ -1787,7 +1793,8 @@ mod tests {
 
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{
-        EventLoopProxy, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, update_timers_and_animations,
+        Clipboard, EventLoopProxy, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
+        update_timers_and_animations,
     };
     use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, LogicalRect, WindowInner};
     use slint::{EventLoopError, LogicalPosition, PhysicalSize, PlatformError};
@@ -1836,6 +1843,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// What the test's windows put into the clipboard.
+        static COPIED: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
     /// Windows that are never on a screen, and a clock the test moves.
     struct OffScreen {
         clock: Rc<Cell<Duration>>,
@@ -1858,6 +1870,12 @@ mod tests {
 
         fn duration_since_start(&self) -> Duration {
             self.clock.get()
+        }
+
+        fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+            if clipboard == Clipboard::DefaultClipboard {
+                COPIED.set(text.to_owned());
+            }
         }
 
         fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -3078,6 +3096,83 @@ mod tests {
         assert_eq!(screen.window.get_field_text(), "z");
     }
 
+    const LINK: &str = "https://audio-drift.github.io/drift/?v=pRpeEdMmmQ0";
+
+    /// This track plays now.
+    fn plays(id: &str, title: &str, artist: &str) -> Snapshot {
+        Snapshot { current: Track::new(id, title, artist), changed: changed::CURRENT, ..Snapshot::default() }
+    }
+
+    #[test]
+    fn c_and_the_chain_copy_the_track_s_link() {
+        const BUTTON: &str = "Copy a link to this track";
+        for classic in [false, true] {
+            let run = move || {
+                let screen = Screen::laid_out(classic);
+                screen.window.window().set_size(PhysicalSize::new(if classic { 600 } else { 1000 }, 560));
+                screen.hear(&plays("file", "A film", ""));
+                screen.key("c");
+                screen.click_on(BUTTON);
+                assert_eq!((COPIED.take().as_str(), screen.find("Link copied")), ("", None));
+
+                screen.hear(&plays("pRpeEdMmmQ0", "A song", "Somebody"));
+                let ways: [fn(&Screen<MainWindow>) -> String; 2] =
+                    [|screen| screen.key("c"), |screen| screen.click_on(BUTTON)];
+                for copy in ways {
+                    copy(&screen);
+                    assert_eq!(COPIED.take(), LINK);
+                    assert!(screen.find("Link copied").is_some());
+                    // It isn't the undo bar.
+                    assert_eq!(screen.key("z"), "");
+                    screen.wait(2501);
+                    assert_eq!(screen.find("Link copied"), None);
+                }
+                // A press on the message doesn't reach the song under it.
+                let view = Snapshot { upcoming: songs("abcdefghijkl"), ..plays("pRpeEdMmmQ0", "A song", "Somebody") };
+                copy(&screen.window, &view, true);
+                screen.settle();
+                screen.key("c");
+                assert_eq!(screen.click_on("Link copied"), "");
+                COPIED.take();
+                // The narrowest window has room for the player with it.
+                screen.window.window().set_size(PhysicalSize::new(600, 560));
+                screen.settle();
+                let outside = |(_, place): &(String, LogicalRect)| place.max_x() > 600.0;
+                assert_eq!(screen.read().into_iter().find(outside), None);
+                // On a Russian keyboard; another track's link after this one's; once however long it is held.
+                screen.hear(&plays("a_b-c_d-e_f", "Another", "Somebody"));
+                screen.key("с");
+                assert!(COPIED.take().ends_with("?v=a_b-c_d-e_f"));
+                screen.repeat("c");
+                assert_eq!(COPIED.take(), "");
+                // A letter in the search field, whose own copying is left alone.
+                screen.key("/");
+                screen.key("c");
+                assert_eq!((COPIED.take().as_str(), screen.window.get_field_text().as_str()), ("", "c"));
+            };
+            // Slint keeps a platform per thread.
+            std::thread::spawn(run).join().expect("the window copies");
+        }
+    }
+
+    #[test]
+    fn the_mini_player_copies_the_link_and_says_so() {
+        let screen = Screen::mini();
+        screen.key("c");
+        assert_eq!((COPIED.take().as_str(), screen.window.get_line().as_str()), ("", "Artist"));
+        screen.hear(&plays("pRpeEdMmmQ0", "Song", "Artist"));
+        screen.hear(&undoable("Song", true));
+        screen.key("c");
+        assert_eq!(COPIED.take(), LINK);
+        assert_eq!(screen.window.get_line(), "Link copied");
+        screen.wait(2501);
+        assert_eq!(screen.window.get_line(), "Last track won't play again");
+        // What can be taken back is said at once.
+        screen.key("c");
+        screen.hear(&undoable("", false));
+        assert_eq!(screen.window.get_line(), "Removed from Up next");
+    }
+
     #[test]
     fn the_undo_bar_says_what_it_undoes() {
         let screen = Screen::new();
@@ -3123,6 +3218,7 @@ mod tests {
             ("h", "like"),
             ("x", "dislike"),
             ("z", "undo"),
+            ("c", ""),
             ("m", "volume 0"),
             ("r", "repeat true"),
             ("l", "normalize false"),
