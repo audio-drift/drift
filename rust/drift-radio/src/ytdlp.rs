@@ -22,9 +22,11 @@ const LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
 const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/";
 const ARCHIVE: &str = "yt-dlp_win.zip";
 const EXE: &str = "yt-dlp.exe";
+/// The extension of the zip downloaded, beside the folder ([`sibling`]).
+const ARCHIVED: &str = "new.zip";
 /// GitHub's API wants one.
 const USER_AGENT: &str = "drift";
-/// How long the zip, some 25 MB, may take to come: no other yt-dlp runs meanwhile.
+/// How long the zip, some 25 MB, may take to come.
 const DOWNLOAD: Duration = Duration::from_secs(10 * 60);
 /// How long yt-dlp may take to say its version: Windows looks a new program over first.
 const VERSION: Duration = Duration::from_secs(30);
@@ -62,33 +64,52 @@ fn version(exe: &Path) -> Option<String> {
     tools::version(&exe.to_path_buf(), VERSION).ok().filter(|version| !version.is_empty())
 }
 
-/// Looks for a yt-dlp newer than Drift's own and puts it in its place, on the calling thread.
-/// Nothing may run the old one meanwhile: Windows moves no folder a program runs from.
-pub fn update() -> YtdlpUpdate {
+/// The folder of Drift's own yt-dlp.
+fn own_folder() -> Result<PathBuf, String> {
     let folder = tools::own_ytdlp().and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let Some(folder) = folder else { return YtdlpUpdate::Failed("Drift has none of its own".into()) };
-    update_folder(&folder).unwrap_or_else(YtdlpUpdate::Failed)
+    folder.ok_or_else(|| "Drift has none of its own".into())
 }
 
-fn update_folder(folder: &Path) -> Result<YtdlpUpdate, String> {
+/// Looks for a yt-dlp newer than Drift's own and downloads it, on the calling thread, while the old one may
+/// go on running. The version for [`install_downloaded`], or how the update ended without one.
+pub fn download() -> Result<String, YtdlpUpdate> {
+    match own_folder().and_then(|folder| download_beside(&folder)) {
+        Ok(Some(version)) => Ok(version),
+        Ok(None) => Err(YtdlpUpdate::UpToDate),
+        Err(why) => Err(YtdlpUpdate::Failed(why)),
+    }
+}
+
+/// Puts the zip [`download`] got, of this version, in the place of Drift's own yt-dlp, on the calling thread.
+/// Nothing may run the old one meanwhile: Windows moves no folder a program runs from.
+pub fn install_downloaded(version: &str) -> YtdlpUpdate {
+    let installed = own_folder().and_then(|folder| {
+        let archive = sibling(&folder, ARCHIVED);
+        // What it says its version is has to be the release's, or the next look would get the zip again.
+        let runs = |exe: &Path| self::version(exe).is_some_and(|says| !updater::is_newer(version, &says));
+        let installed = install(&archive, &folder, runs);
+        let _ = fs::remove_file(&archive);
+        installed
+    });
+    match installed {
+        Ok(()) => YtdlpUpdate::Updated(version.to_owned()),
+        Err(why) => YtdlpUpdate::Failed(why),
+    }
+}
+
+/// Downloads the latest yt-dlp's zip beside `folder` and says its version; none if the one there is as new.
+fn download_beside(folder: &Path) -> Result<Option<String>, String> {
     // One that doesn't run at all has no version, and any release is newer than that.
     let current = version(&folder.join(EXE)).unwrap_or_default();
     let json = crate::net::get(LATEST, USER_AGENT, Duration::from_secs(30))
         .and_then(|mut response| response.body_mut().read_to_vec().map_err(|e| e.to_string()))?;
     let latest = latest(&json).ok_or("GitHub's answer names no release with yt-dlp_win.zip")?;
     if !updater::is_newer(&latest.version, &current) {
-        return Ok(YtdlpUpdate::UpToDate);
+        return Ok(None);
     }
-    let archive = sibling(folder, "new.zip");
-    updater::download(&latest.archive, USER_AGENT, DOWNLOAD, &archive, &latest.sha256, || {})
+    updater::download(&latest.archive, USER_AGENT, DOWNLOAD, &sibling(folder, ARCHIVED), &latest.sha256, || {})
         .map_err(|e| e.why().to_owned())?;
-    // What it says its version is has to be the release's, or the next look would get the zip again.
-    let installed = install(&archive, folder, |exe| {
-        version(exe).is_some_and(|version| !updater::is_newer(&latest.version, &version))
-    });
-    let _ = fs::remove_file(&archive);
-    installed?;
-    Ok(YtdlpUpdate::Updated(latest.version))
+    Ok(Some(latest.version))
 }
 
 /// Unpacks `archive` beside `folder` and puts that in the folder's place, if `runs` says so of the
@@ -152,7 +173,7 @@ fn mend_folder(folder: &Path) {
     for left in ["new", "old"] {
         let _ = fs::remove_dir_all(sibling(folder, left));
     }
-    for left in ["new.zip", "new.part"] {
+    for left in [ARCHIVED, "new.part"] {
         let _ = fs::remove_file(sibling(folder, left));
     }
 }

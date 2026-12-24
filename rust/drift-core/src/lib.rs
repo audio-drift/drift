@@ -46,6 +46,6 @@ pub use parse::{
     parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio,
     parse_search, parse_track_artists,
 };
-pub use queue::{AddRadio, Mode, RadioQueue};
+pub use queue::{AddRadio, CHAIN_EMPTY_MIXES, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};
 pub use text::{is_link, is_video_id, link_id, share_link, song_key, video_link_id};
