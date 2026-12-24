@@ -22,16 +22,22 @@ three that match best, which makes any word, such as soundcloud or 90s
 eurodance, a genre of its own.
 
 Press H (or the heart) to like the track playing. Liked songs are listed under
-Liked (F): pick one for endless radio like it, take one off with its heart, or
-press "Play all", where they take turns as a playlist's songs do. They stay on
+Liked (F): pick one for endless radio like it, take one off with its cross, or
+play "Radio from all of them", where they take turns as a playlist's songs do. They stay on
 your computer, in `likes.json` beside the settings (`~/.config/drift`,
 `%APPDATA%\drift` on Windows, `~/Library/Application Support/drift` on macOS).
 
-The menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
+The window has two layouts, picked under Layout in Settings (T): Classic, the
+default, with the track and its controls on top and tabs under them, and
+Spotify-like, with a menu on the left and the player along the bottom. Both do
+the same, and the keys are the same.
+
+In the Spotify-like layout the menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
 search's results and an artist join them while they are open. In a narrow window
 it is icons alone, which say their names under the mouse. The player stays along the bottom whatever page is open, and a click on its cover
 opens Up next. The field on top searches or takes a link, and "Play my playlist"
-on Home starts the last playlist again.
+on Home starts the last playlist again. Its Liked page has hearts for the crosses,
+and "Play all" for the radio from all of them.
 
 An artist's name, under the track playing and in Liked, opens the artist, each
 of several their own (A opens the first): their most played songs, albums and
@@ -85,7 +91,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 
 ## Themes and background
 
-T (or Settings in the menu) opens Settings, which also has the switches for
+T (or the gear) opens Settings, which also has the switches for
 loudness and Discord and the YouTube account. Drift comes with eight themes: its
 own dark one, Light, OLED, Nord, Catppuccin Mocha, Gruvbox, Tokyo Night and Rosé
 Pine. Under them, the window's background: the theme's
@@ -124,7 +130,8 @@ and macOS when Settings opens, or with Reload.
 
 ## Mini player
 
-Press I (or the button at the player's right end) and a small window takes the
+Press I (or the button beside the gear, at the player's right end in the
+Spotify-like layout) and a small window takes the
 place of Drift's: the track with its cover, the heart, pause, next and the progress bar.
 I, Esc or its last button brings the full window back as it was. The playback
 keys work in both. Drag the mini player by anything that isn't a button or the

@@ -144,6 +144,11 @@ fn hyprland() -> Option<String> {
     std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().filter(|s| !s.is_empty())
 }
 
+/// Whether the system has a rounding of its own for windows to follow.
+pub fn has_rounding() -> bool {
+    hyprland().is_some()
+}
+
 /// Hyprland's effective rounding, which themes and personal overrides can
 /// both set; `None` without Hyprland, or if hyprctl doesn't answer in half a second.
 pub fn rounding() -> Option<u32> {
@@ -172,7 +177,7 @@ fn rounding_of(answer: &serde_json::Value) -> Option<u32> {
 
 /// The rounding until [`rounding`] says, or where it says nothing: sharp on Hyprland, whose own default that is.
 pub fn default_radius() -> u32 {
-    if hyprland().is_some() { 0 } else { RADIUS }
+    if has_rounding() { 0 } else { RADIUS }
 }
 
 /// The look now.

@@ -45,15 +45,38 @@ use crate::{
     Theme, ThemeCard, Tr, UpRow,
 };
 
-/// The sides of the covers' places in `main.slint`: on Up next, in the player, in the lists, on Home and in the
+/// The sides of the covers' places in `main.slint` that both layouts share: in the player, in the lists and in the
 /// mini player.
-const LARGE_COVER: f32 = 220.0;
 const PLAYER_COVER: f32 = 52.0;
 const ROW_COVER: f32 = 36.0;
-const HOME_COVER: f32 = 48.0;
-const ARTIST_COVER: f32 = 40.0;
-const ARTIST_PHOTO: f32 = 96.0;
 const MINI_COVER: f32 = 56.0;
+
+/// The sides of those that differ by layout.
+struct Sides {
+    /// The track's cover: beside the controls, or on Up next.
+    track: f32,
+    /// The liked songs' on Home, and an artist's releases'.
+    home: f32,
+    /// The artists' tiles'.
+    artist: f32,
+    /// The photo on an artist's card.
+    photo: f32,
+}
+
+impl Sides {
+    fn of(window: &MainWindow) -> Self {
+        if window.get_classic() {
+            Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 }
+        } else {
+            Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 }
+        }
+    }
+}
+
+/// The window's layout: [`MENU_LAYOUT`], or the classic one for anything else.
+const LAYOUT: &str = "layout";
+/// The menu on the left and the player along the bottom.
+const MENU_LAYOUT: &str = "spotify-like";
 
 /// The theme's id.
 const THEME: &str = "theme";
@@ -293,6 +316,11 @@ impl App {
         self.wire(&window);
         self.engine.send(Command::RowCovers(true));
         let view = self.engine.snapshot();
+        window.set_classic(self.classic());
+        // The classic layout has no button for the playlist played last, but its link.
+        if self.classic() {
+            window.set_field_text(view.playlist_url.as_str().into());
+        }
         window.set_windows(cfg!(windows));
         window.set_version(crate::VERSION.into());
         window.set_drops(!cfg!(target_os = "linux"));
@@ -645,7 +673,9 @@ impl App {
         theme.set_volume_fill(color(palette.progress.unwrap_or(themes::fade(palette.text, 0.8))));
         theme.set_volume_knob(color(palette.progress.unwrap_or(palette.text)));
         theme.set_like(color(palette.like.unwrap_or(accent)));
-        theme.set_radius(palette.radius.unwrap_or(look.radius) as f32);
+        // The classic layout's corners are only rounded where the system says so.
+        let radius = if self.classic() && !theme::has_rounding() { 0 } else { look.radius };
+        theme.set_radius(palette.radius.unwrap_or(radius) as f32);
         theme.set_light(palette.light);
     }
 
@@ -745,7 +775,34 @@ impl App {
         }
     }
 
-    /// The theme picked in Appearance.
+    /// The window has the classic layout, rather than the one with a menu.
+    fn classic(&self) -> bool {
+        self.settings.lock().string(LAYOUT) != MENU_LAYOUT
+    }
+
+    /// The layout picked in Settings: the window changes at once, on the page it shows.
+    fn set_classic(&self, classic: bool) {
+        if classic == self.classic() {
+            return;
+        }
+        self.settings.lock().set(LAYOUT, if classic { "classic" } else { MENU_LAYOUT });
+        if let Some(window) = self.window() {
+            window.set_classic(classic);
+            let view = self.engine.snapshot();
+            let (field, link) = (window.get_field_text(), view.playlist_url.as_str());
+            // The last playlist's link is in the classic layout's field, and behind a button on the other's Home.
+            if classic && field.is_empty() {
+                window.set_field_text(link.into());
+            } else if !classic && field == link {
+                window.set_field_text(SharedString::new());
+            }
+            // The covers have other sizes there.
+            copy(&window, &view, true);
+        }
+        self.paint_windows();
+    }
+
+    /// The theme picked in Settings.
     fn pick_theme(&self, id: &str) {
         self.settings.lock().set(THEME, id);
         self.repaint();
@@ -999,6 +1056,12 @@ impl App {
             }
             if let Some(window) = weak.upgrade() {
                 window.set_discord(on);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_set_classic(move |classic| {
+            if let Some(app) = app.upgrade() {
+                app.set_classic(classic);
             }
         });
         let app = Rc::downgrade(self);
@@ -1421,6 +1484,7 @@ fn tiles(tiles: &[Tile], view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32)
 fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
     let none = Artist::default();
     let artist = view.artist.as_deref().unwrap_or(&none);
+    let sides = Sides::of(window);
     window.set_card_open(view.artist.is_some());
     window.set_card_loading(view.loading_artist);
     window.set_card_name(artist.name.as_str().into());
@@ -1428,7 +1492,7 @@ fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
     window.set_card_plays(!artist.playlist.is_empty());
     let photo = view.picture(&artist.photo, PHOTO);
     window.set_card_has_photo(photo.is_some());
-    let photo = photo.map(|photo| picture(photo, pixels(window.window(), ARTIST_PHOTO)));
+    let photo = photo.map(|photo| picture(photo, pixels(window.window(), sides.photo)));
     window.set_card_photo(photo.unwrap_or_default());
     if all {
         window.set_card_songs(model(Vec::new()));
@@ -1444,10 +1508,10 @@ fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
         sync(shown, songs);
     }
     if let Some(shown) = window.get_card_releases().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.releases, view, shown, pixels(window.window(), HOME_COVER)));
+        sync(shown, tiles(&artist.releases, view, shown, pixels(window.window(), sides.home)));
     }
     if let Some(shown) = window.get_card_similar().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.similar, view, shown, pixels(window.window(), ARTIST_COVER)));
+        sync(shown, tiles(&artist.similar, view, shown, pixels(window.window(), sides.artist)));
     }
 }
 
@@ -1573,7 +1637,8 @@ macro_rules! copy_player {
 /// Copies what changed in a snapshot into the full window; `all` for a window just built.
 fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     let changed = |bits: u32| all || view.changed(bits);
-    copy_player!(window, view, changed, LARGE_COVER);
+    let sides = Sides::of(window);
+    copy_player!(window, view, changed, sides.track);
     let row_side = pixels(window.window(), ROW_COVER);
     if changed(changed::COVER) {
         let small = view.cover.as_ref().map(|(_, cover)| picture(cover, pixels(window.window(), PLAYER_COVER)));
@@ -1600,7 +1665,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::LIKED_ARTISTS | changed::PICTURES)
         && let Some(shown) = window.get_liked_artists().as_any().downcast_ref::<VecModel<HomeSong>>()
     {
-        sync(shown, tiles(&view.liked_artists, view, shown, pixels(window.window(), ARTIST_COVER)));
+        sync(shown, tiles(&view.liked_artists, view, shown, pixels(window.window(), sides.artist)));
     }
     if changed(changed::LIKES | changed::LIKED_ARTISTS | changed::ROW_COVERS)
         && let Some(shown) = window.get_likes().as_any().downcast_ref::<VecModel<LikedRow>>()
@@ -1634,7 +1699,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::MOST_PLAYED | changed::ROW_COVERS)
         && let Some(shown) = window.get_most_played().as_any().downcast_ref::<VecModel<HomeSong>>()
     {
-        let songs = home_songs(view, shown, pixels(window.window(), HOME_COVER));
+        let songs = home_songs(view, shown, pixels(window.window(), sides.home));
         let moves = moves(shown, &songs, |song| &song.id);
         sync(shown, songs);
         if moves {
@@ -1888,6 +1953,65 @@ mod tests {
             screen.wait(held);
             assert_eq!((screen.release(x, y).as_str(), window.get_section()), ("", Section::Home), "{held} ms");
         }
+    }
+
+    #[test]
+    fn the_classic_layout_has_tabs_and_the_track_on_top() {
+        let screen = Screen::classic();
+        let view = Snapshot {
+            current: Track::new("a", "Song", "Artist"),
+            upcoming: vec![Track::new("b", "Next", "Other")].into(),
+            likes: vec![Track::new("c", "Loved", "Third")].into(),
+            ..Snapshot::default()
+        };
+        copy(&screen.window, &view, true);
+        screen.settle();
+        // The track's controls are over the tabs, and the tabs over the page.
+        let top = |name: &str| screen.find(name).unwrap_or_else(|| panic!("no {name}")).min_y();
+        assert!(top("Song") < top("Never play this track again"));
+        assert!(top("Never play this track again") < top("Liked"));
+        assert!(top("Liked") < top("Next"));
+
+        screen.click_on("Liked");
+        assert_eq!(screen.window.get_section(), Section::Liked);
+        screen.settle();
+        assert!(screen.find("Loved").is_some());
+        screen.click_on("Mini player");
+        // The search's results are tabs too, and the keyboard goes through them.
+        let found = vec![Track::new("d", "Found", "Fourth"), Track::new("e", "Second", "Fifth")];
+        screen.hear(&Snapshot { results: found.into(), changed: changed::RESULTS, ..view });
+        screen.settle();
+        assert_eq!(screen.window.get_section(), Section::Results);
+        assert!(screen.find("Found  ·  Fourth").is_some());
+        screen.key(Key::DownArrow);
+        assert_eq!(screen.window.get_picked(), 1);
+    }
+
+    #[test]
+    fn the_layout_changes_in_settings_and_is_kept() {
+        OffScreen::start();
+        let app = demo();
+        app.show();
+        let window = app.window().expect("the full window");
+        assert!(window.get_classic(), "the classic layout comes first");
+        assert_eq!(window.get_cover().size().width, 144);
+
+        window.set_section(Section::Liked);
+        window.set_field_text("kept".into());
+        window.invoke_set_classic(false);
+        assert!(!window.get_classic());
+        assert_eq!(window.get_cover().size().width, 220);
+        assert_eq!((window.get_section(), window.get_field_text().as_str()), (Section::Liked, "kept"));
+        assert_eq!(app.settings.lock().string(LAYOUT), MENU_LAYOUT);
+
+        // The next window opens in it.
+        app.window.take();
+        app.show();
+        let window = app.window().expect("another window");
+        assert!(!window.get_classic());
+        window.invoke_set_classic(true);
+        assert!(window.get_classic() && app.classic());
+        uninstall();
     }
 
     #[test]
@@ -2629,10 +2753,20 @@ mod tests {
     }
 
     impl Screen<MainWindow> {
-        /// The full window, 600 px wide, on Up next.
+        /// The full window with a menu, 600 px wide, on Up next.
         fn new() -> Self {
+            Self::laid_out(false)
+        }
+
+        /// The same in the classic layout.
+        fn classic() -> Self {
+            Self::laid_out(true)
+        }
+
+        fn laid_out(classic: bool) -> Self {
             let clock = OffScreen::start();
             let window = MainWindow::new().expect("a window off screen");
+            window.set_classic(classic);
             window.window().set_size(PhysicalSize::new(600, 560));
             window.set_section(Section::UpNext);
             window.show().expect("shown off screen");

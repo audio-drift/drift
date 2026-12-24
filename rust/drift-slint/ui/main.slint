@@ -1,4 +1,6 @@
-// Drift's window, laid out as music players usually are: the menu on the left
+// Drift's window, in one of two layouts (`classic`). The classic one is a
+// single column: the search row, the track with its controls, tabs, and the
+// page. The other is laid out as music players usually are: the menu on the left
 // (icons alone in a narrow window), the player along the bottom, and between
 // them the search field, the error, crash and update lines, and one page: Home
 // (the liked songs played most, and the moods and genres), Up next, the liked
@@ -210,6 +212,8 @@ component Label inherits Text {
 // The search field. std-widgets' LineEdit takes its colours from the style alone,
 // so this one is drawn here, in the theme's: its text, background and selection.
 component SearchField inherits Rectangle {
+    // Without the magnifier.
+    in property <bool> plain;
     in property <string> placeholder-text;
     in-out property <string> text <=> input.text;
     out property <bool> has-focus: input.has-focus;
@@ -231,9 +235,9 @@ component SearchField inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 6px;
-        spacing: 10px;
+        spacing: root.plain ? 4px : 10px;
 
-        Rectangle {
+        if !root.plain: Rectangle {
             width: 14px;
             Path {
                 width: 14px;
@@ -438,6 +442,40 @@ component Chip inherits Rectangle {
     }
 }
 
+// A tab of the classic layout.
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    // The most it takes, for a name of any length.
+    in property <length> widest: 400px;
+    callback clicked;
+
+    preferred-width: min(label.preferred-width + 28px, root.widest);
+    height: 40px;
+    background: touch.has-hover ? Theme.hover-soft : transparent;
+
+    label := Text {
+        width: min(self.preferred-width, root.width - 8px);
+        text: root.text;
+        font-weight: 500;
+        color: root.current ? Theme.accent : Theme.text-muted;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.current: Rectangle {
+        y: root.height - self.height;
+        height: 2px;
+        background: Theme.accent;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // A hint over a control the pointer rests on, with its key; `align` -1 puts
 // it at the control's left edge, 0 centered, 1 at its right edge.
 component Tip inherits Rectangle {
@@ -447,10 +485,12 @@ component Tip inherits Rectangle {
     in property <int> align;
     // The control's width, to line up with it.
     in property <length> anchor-width;
+    // How far down it shows, under a control with no room above; 0 for over it.
+    in property <length> below;
     property <bool> shown;
 
     x: root.align < 0 ? 0 : root.align > 0 ? root.anchor-width - self.width : (root.anchor-width - self.width) / 2;
-    y: -self.height - 6px;
+    y: root.below > 0px ? root.below : -self.height - 6px;
     width: tip-row.preferred-width;
     height: tip-row.preferred-height;
     visible: root.shown && root.hovering && root.text != "";
@@ -563,6 +603,7 @@ component IconButton inherits Rectangle {
     in property <int> tip-align;
     // No hint over it, where there is no room for one.
     in property <bool> quiet;
+    in property <bool> tip-below;
     callback clicked;
 
     property <color> ink: !root.enabled ? Theme.disabled : root.primary ? Theme.accent-foreground : root.active ? root.active-color : Theme.text;
@@ -609,6 +650,7 @@ component IconButton inherits Rectangle {
         key: root.key;
         align: root.tip-align;
         anchor-width: root.width;
+        below: root.tip-below ? root.height + 6px : 0px;
         hovering: touch.has-hover;
     }
 }
@@ -628,6 +670,8 @@ component HeartButton inherits IconButton {
 // The volume: the speaker mutes and unmutes, the bar sets it, the wheel anywhere on it turns it.
 component VolumeControl inherits Rectangle {
     in property <int> volume;
+    // The number stands beside the bar, rather than in a hint over it.
+    in property <bool> numbered;
     callback set-volume(int);
     callback toggle-mute;
 
@@ -661,7 +705,7 @@ component VolumeControl inherits Rectangle {
 
         bar := Rectangle {
             min-width: 32px;
-            max-width: 112px;
+            max-width: root.numbered ? 96px : 112px;
             horizontal-stretch: 1;
             accessible-role: slider;
             accessible-label: Tr.tr("Volume");
@@ -707,13 +751,20 @@ component VolumeControl inherits Rectangle {
                 }
             }
 
-            Tip {
+            if !root.numbered: Tip {
                 text: root.volume + "%";
                 anchor-width: parent.width;
                 hovering: bar-touch.has-hover;
             }
         }
 
+        if root.numbered: Text {
+            width: 36px;
+            text: root.volume + "%";
+            color: Theme.text-muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -971,6 +1022,8 @@ component HomeCard inherits Rectangle {
     in property <bool> current;
     // An artist, whose card opens, rather than something to play.
     in property <bool> person;
+    // As the classic layout has it: a small cover, and nothing behind it.
+    in property <bool> plain;
     // The songs have just changed places, and a press now was meant for the one that was here before.
     in property <bool> settling;
     // Names the song. Not called if it has left this place since the press.
@@ -980,9 +1033,9 @@ component HomeCard inherits Rectangle {
     property <string> pressed-song;
 
     height: 48px;
-    border-radius: min(Theme.radius, 6px);
+    border-radius: min(Theme.radius, root.plain ? 4px : 6px);
     clip: true;
-    background: touch.has-hover ? Theme.control-hover : Theme.card;
+    background: root.plain ? (touch.has-hover ? Theme.hover-soft : transparent) : touch.has-hover ? Theme.control-hover : Theme.card;
     accessible-role: button;
     accessible-label: root.song.artist != "" ? root.song.title + ", " + root.song.artist : root.song.title;
 
@@ -1001,27 +1054,27 @@ component HomeCard inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.person ? 4px : 0px;
+        padding-left: root.plain ? 6px : root.person ? 4px : 0px;
         padding-right: 10px;
-        spacing: root.person ? 10px : 12px;
+        spacing: root.plain ? 8px : root.person ? 10px : 12px;
         VerticalLayout {
             alignment: center;
             SmallCover {
-                width: root.person ? 40px : 48px;
+                width: root.plain ? 36px : root.person ? 40px : 48px;
                 height: self.width;
                 // The card's own corners, but for an artist.
-                border-radius: root.person && Theme.radius > 0px ? 20px : 0px;
-                outline: root.person ? Icons.artist : "";
+                border-radius: root.person && !root.plain && Theme.radius > 0px ? 20px : 0px;
+                outline: root.person && !root.plain ? Icons.artist : "";
                 has-cover: root.song.has-cover;
                 cover: root.song.cover;
-                playable: touch.has-hover && !root.person;
+                playable: touch.has-hover && !root.person && !root.plain;
             }
         }
         TwoLines {
             horizontal-stretch: 1;
             title: root.song.title;
             details: root.song.artist;
-            current: root.current;
+            current: root.current && !root.plain;
         }
     }
 }
@@ -1285,6 +1338,9 @@ component KeyLabel inherits Label {
 }
 
 export component MainWindow inherits Window {
+    // The layout: the classic one, a single column with the track on top and tabs under it, or the one most music
+    // players have, with a menu on the left and the player along the bottom.
+    in property <bool> classic: true;
     // The engine's snapshot.
     in property <bool> has-track;
     in property <string> track-id;
@@ -1422,6 +1478,7 @@ export component MainWindow inherits Window {
     // An issue on GitHub, filled in, in the browser.
     callback report-bug;
     callback dismiss-crash;
+    callback set-classic(bool);
     callback pick-theme(string);
     callback set-background(string);
     // A picture from disk, through the system's file dialog.
@@ -1451,8 +1508,10 @@ export component MainWindow inherits Window {
     property <bool> showing-artists: root.tab == 2;
     // Where the artist's card was opened from, and closing it goes back to.
     property <Section> artist-from: Section.up-next;
-    changed showing-liked => {
-        if root.showing-liked {
+    // The classic layout's rows have no covers.
+    property <bool> liked-covers: root.showing-liked && !root.classic;
+    changed liked-covers => {
+        if root.liked-covers {
             root.open-liked();
         }
     }
@@ -1471,8 +1530,8 @@ export component MainWindow inherits Window {
     property <length> menu-width: root.wide ? 208px : 64px;
     property <length> player-height: 96px;
     // A page's width, clear of the scroll bar, and how many songs, releases or artists stand side by side there.
-    property <length> room: root.width - root.menu-width - 54px;
-    out property <int> tiles-across: root.room >= 720px ? 4 : 2;
+    property <length> room: root.classic ? root.width - 48px : root.width - root.menu-width - 54px;
+    out property <int> tiles-across: root.classic || root.room >= 720px ? 4 : 2;
     property <length> tile-width: (root.room - (root.tiles-across - 1) * 8px) / root.tiles-across;
     // The rows of liked artists are the other side's to make.
     changed tiles-across => { root.rescaled(); }
@@ -1712,8 +1771,8 @@ export component MainWindow inherits Window {
     }
 
     title: root.track-title != "" ? root.track-title + " — Drift" : "Drift";
-    preferred-width: 1000px;
-    preferred-height: 680px;
+    preferred-width: root.classic ? 720px : 1000px;
+    preferred-height: root.classic ? 560px : 680px;
     min-width: 600px;
     min-height: 440px;
     background: Theme.background;
@@ -1811,29 +1870,58 @@ export component MainWindow inherits Window {
             reject
         }
 
-        // The page and what is over it, between the menu and the window's edge, down to the player.
+        // The page and what is over it: between the menu and the window's edge, down to the player, or in the classic
+        // layout the whole window.
         VerticalLayout {
-            x: root.menu-width;
+            x: root.classic ? 0px : root.menu-width;
             y: 0;
-            width: root.width - root.menu-width;
-            height: root.height - root.player-height;
-            padding-left: 20px;
-            padding-right: 20px;
-            padding-top: 16px;
-            padding-bottom: 8px;
-            spacing: 12px;
+            width: root.width - self.x;
+            height: root.classic ? root.height : root.height - root.player-height;
+            padding-left: root.classic ? 24px : 20px;
+            padding-right: self.padding-left;
+            padding-top: root.classic ? 24px : 16px;
+            padding-bottom: root.classic ? 24px : 8px;
+            spacing: root.classic ? 16px : 12px;
 
             HorizontalLayout {
                 spacing: 12px;
 
                 field := SearchField {
-                    placeholder-text: Tr.tr("Search for a song or paste a link");
+                    plain: root.classic;
+                    placeholder-text: root.classic ? Tr.tr("Playlist link or song search") : Tr.tr("Search for a song or paste a link");
                     accepted => { root.do-submit(); }
                 }
-                if !root.is-blank(field.text): Button {
+                if root.classic || !root.is-blank(field.text): Button {
                     primary: true;
                     text: root.is-link(field.text) ? Tr.tr("Start radio") : Tr.tr("Search");
+                    enabled: !root.is-blank(field.text);
                     clicked => { root.do-submit(); }
+                }
+                if root.classic: IconButton {
+                    // A small window in the corner of a large one.
+                    icon: "M 8 8 L 12.5 8 L 12.5 11 L 8 11 Z";
+                    outline: "M 1.5 3 L 14.5 3 L 14.5 13 L 1.5 13 Z";
+                    tip: Tr.tr("Mini player");
+                    key: "I";
+                    tip-align: 1;
+                    clicked => { root.shrink(); }
+                }
+                if root.classic: IconButton {
+                    outline: Icons.gear;
+                    active: root.settings;
+                    tip: Tr.tr("Settings");
+                    key: "T";
+                    tip-align: 1;
+                    clicked => { root.toggle-settings(); }
+                }
+                // The shortcuts, for the mouse too.
+                if root.classic: Button {
+                    flat: true;
+                    min-width: 36px;
+                    max-width: 36px;
+                    text: "?";
+                    accessible-label: Tr.tr("Show shortcuts");
+                    clicked => { root.show-help(); }
                 }
             }
 
@@ -1888,8 +1976,237 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // The track: its cover, and beside it what it is, where it is and the controls.
+            if root.classic: HorizontalLayout {
+                spacing: 20px;
+
+                Rectangle {
+                    width: 144px;
+                    height: 144px;
+                    background: Theme.card;
+                    clip: true;
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+                    TouchArea {
+                        enabled: root.has-track;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-pause(); }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        if root.has-track: Label {
+                            text: root.from-playlist ? (root.source != "" ? root.source : Tr.tr("From your playlist")) : Tr.tr("Radio");
+                            color: Theme.accent;
+                            font-size: 13px;
+                            overflow: elide;
+                        }
+                        // Loading and the like, out of the way of the title.
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.status;
+                            horizontal-alignment: right;
+                            font-size: 13px;
+                            color: Theme.text-faint;
+                            overflow: elide;
+                        }
+                    }
+                    Label {
+                        text: root.track-title != "" ? root.track-title : Tr.tr("Paste a playlist link or search for a song");
+                        font-size: 20px;
+                        font-weight: 600;
+                        overflow: elide;
+                        // One line for a track (the window's title has all of it), two for the hint.
+                        wrap: root.has-track ? no-wrap : word-wrap;
+                        max-height: root.has-track ? 28px : 54px;
+                    }
+                    if root.artist != "" || root.quality != "": HorizontalLayout {
+                        spacing: 12px;
+                        ArtistLinks {
+                            horizontal-stretch: 1;
+                            font-size: 15px;
+                            singers: root.singers;
+                            clicked(name) => {
+                                root.open-artist-of(root.track-id, name);
+                                root.show-artist();
+                            }
+                        }
+                        // The stream's codec and bitrate.
+                        if root.quality != "": Label {
+                            text: root.quality;
+                            font-size: 13px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Clock {
+                            text: root.clock(classic-seek.shown);
+                        }
+                        classic-seek := SeekBar {
+                            horizontal-stretch: 1;
+                            value: root.position;
+                            maximum: max(1, root.duration);
+                            enabled: root.duration > 0;
+                            seek(seconds) => { root.seek-to(seconds); }
+                        }
+                        Clock {
+                            text: root.clock(root.duration);
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        IconButton {
+                            icon: "M 2 2 L 4 2 L 4 14 L 2 14 Z M 14 2 L 14 14 L 5 8 Z";
+                            enabled: root.has-previous;
+                            tip: Tr.tr("Previous track");
+                            key: "P";
+                            tip-align: -1;
+                            clicked => { root.previous(); }
+                        }
+                        IconButton {
+                            primary: true;
+                            width: 56px;
+                            height: 36px;
+                            border-radius: min(Theme.radius, self.height / 2);
+                            icon: root.playing ? Icons.pause : Icons.play;
+                            enabled: root.has-track;
+                            tip: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                            key: "Space";
+                            clicked => { root.toggle-pause(); }
+                        }
+                        IconButton {
+                            icon: Icons.next;
+                            enabled: root.has-track;
+                            tip: Tr.tr("Next track");
+                            key: "N";
+                            clicked => { root.next(); }
+                        }
+                        Rectangle { width: 8px; }
+                        IconButton {
+                            // Two arrows round a loop, with a 1 in it.
+                            outline: "M 1.5 9 L 1.5 5 Q 1.5 2.5 4 2.5 L 14 2.5 M 12 0.75 L 14 2.5 L 12 4.25 M 14.5 7 L 14.5 11 Q 14.5 13.5 12 13.5 L 2 13.5 M 4 11.75 L 2 13.5 L 4 15.25 M 6.75 6.5 L 8.5 5.5 L 8.5 10.5";
+                            active: root.repeat;
+                            tip: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track");
+                            key: "R";
+                            clicked => { root.set-repeat(!root.repeat); }
+                        }
+                        HeartButton {
+                            liked: root.liked;
+                            enabled: root.has-track;
+                            clicked => { root.toggle-like(); }
+                        }
+                        IconButton {
+                            // A circle struck through.
+                            outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z M 3.4 3.4 L 12.6 12.6";
+                            enabled: root.has-track;
+                            tip: Tr.tr("Never play this track again");
+                            key: "X";
+                            clicked => { root.dislike(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        VolumeControl {
+                            min-width: 112px;
+                            max-width: 172px;
+                            horizontal-stretch: 1;
+                            numbered: true;
+                            volume: root.volume;
+                            set-volume(volume) => { root.set-volume(volume); }
+                            toggle-mute => { root.toggle-mute(); }
+                        }
+                    }
+                }
+            }
+
+            // Home, Up next, the liked songs, an open artist's card, and while there are search results, their tabs.
+            if root.classic: VerticalLayout {
+                HorizontalLayout {
+                    Tab {
+                        text: Tr.tr("Home");
+                        current: root.showing-home;
+                        clicked => { root.open(Section.home); }
+                    }
+                    Tab {
+                        text: Tr.tr("Up next");
+                        current: root.showing-up-next;
+                        clicked => { root.open(Section.up-next); }
+                    }
+                    Tab {
+                        text: Tr.tr("Liked");
+                        current: root.showing-liked;
+                        clicked => { root.open(Section.liked); }
+                    }
+                    if root.card-open: Tab {
+                        // Beside the search's tabs there is little room, and the other tabs' names stay whole.
+                        widest: root.searching ? 84px : 160px;
+                        text: root.card-name;
+                        current: root.showing-artist;
+                        clicked => {
+                            if !root.showing-artist {
+                                root.show-artist();
+                            }
+                        }
+                    }
+                    if root.card-open: VerticalLayout {
+                        alignment: center;
+                        CloseButton {
+                            accessible-label: Tr.tr("Close the artist");
+                            clicked => { root.shut-artist(); }
+                        }
+                    }
+                    if root.searching: Rectangle {
+                        width: 17px;
+                        Rectangle {
+                            width: 1px;
+                            height: 18px;
+                            background: Theme.pressed;
+                        }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Songs");
+                        current: root.showing-results && root.tab == 0;
+                        clicked => { root.open-results(0); }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Playlists");
+                        current: root.showing-results && root.showing-playlists;
+                        clicked => { root.open-results(1); }
+                    }
+                    if root.searching: Tab {
+                        text: Tr.tr("Artists");
+                        current: root.showing-results && root.showing-artists;
+                        clicked => { root.open-results(2); }
+                    }
+                    if root.searching: VerticalLayout {
+                        alignment: center;
+                        CloseButton {
+                            accessible-label: Tr.tr("Close search results");
+                            clicked => { root.close-results(); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
             // The page's name, what Drift is busy with, and what plays the whole page.
-            HorizontalLayout {
+            if !root.classic: HorizontalLayout {
                 height: 36px;
                 spacing: 12px;
 
@@ -1965,9 +2282,9 @@ export component MainWindow inherits Window {
                     spacing: 8px;
 
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: root.classic ? 12px : 8px;
                         height: 36px;
-                        VerticalLayout {
+                        if !root.classic: VerticalLayout {
                             alignment: center;
                             Chip {
                                 text: Tr.tr("Songs");
@@ -1975,7 +2292,7 @@ export component MainWindow inherits Window {
                                 clicked => { root.open-results(0); }
                             }
                         }
-                        VerticalLayout {
+                        if !root.classic: VerticalLayout {
                             alignment: center;
                             Chip {
                                 text: Tr.tr("Playlists");
@@ -1983,7 +2300,7 @@ export component MainWindow inherits Window {
                                 clicked => { root.open-results(1); }
                             }
                         }
-                        VerticalLayout {
+                        if !root.classic: VerticalLayout {
                             alignment: center;
                             Chip {
                                 text: Tr.tr("Artists");
@@ -2044,9 +2361,9 @@ export component MainWindow inherits Window {
 
                         results-list := ListView {
                             for row[index] in root.showing-playlists ? root.playlists : root.showing-artists ? root.artists : root.results: Rectangle {
-                                height: 48px;
+                                height: root.classic ? 40px : 48px;
                                 border-radius: min(4px, Theme.radius);
-                                background: results-scope.has-focus && index == root.picked ? Theme.hover
+                                background: results-scope.has-focus && index == root.picked ? (root.classic ? Theme.card : Theme.hover)
                                     : touch.has-hover ? Theme.hover-soft : transparent;
                                 touch := TouchArea {
                                     mouse-cursor: pointer;
@@ -2055,9 +2372,9 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     padding-left: 8px;
                                     // Clear of the scroll bar.
-                                    padding-right: 14px;
+                                    padding-right: root.classic ? 8px : 14px;
                                     spacing: 12px;
-                                    VerticalLayout {
+                                    if !root.classic: VerticalLayout {
                                         alignment: center;
                                         SmallCover {
                                             has-cover: row.has-cover;
@@ -2067,7 +2384,12 @@ export component MainWindow inherits Window {
                                             outline: root.showing-playlists ? Icons.queue : root.showing-artists ? Icons.artist : "";
                                         }
                                     }
-                                    TwoLines {
+                                    if root.classic: Label {
+                                        horizontal-stretch: 1;
+                                        text: row.details != "" ? row.title + "  ·  " + row.details : row.title;
+                                        overflow: elide;
+                                    }
+                                    if !root.classic: TwoLines {
                                         horizontal-stretch: 1;
                                         title: row.title;
                                         details: row.details;
@@ -2094,10 +2416,10 @@ export component MainWindow inherits Window {
 
                         width: parent.width;
                         alignment: start;
-                        spacing: 16px;
+                        spacing: root.classic ? 8px : 16px;
 
                         // Nothing has played yet: how to begin.
-                        if !root.has-track: Label {
+                        if !root.classic && !root.has-track: Label {
                             text: Tr.tr("Paste a playlist link or search for a song");
                             wrap: word-wrap;
                             font-size: 17px;
@@ -2111,15 +2433,15 @@ export component MainWindow inherits Window {
                         }
 
                         if root.most-played.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: root.classic ? 2px : 6px;
 
                             HorizontalLayout {
-                                padding-right: 14px;
+                                padding-right: root.classic ? 0px : 14px;
                                 spacing: 4px;
                                 Label {
                                     horizontal-stretch: 1;
                                     text: Tr.tr("Your most played");
-                                    font-size: 16px;
+                                    font-size: root.classic ? 15px : 16px;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
@@ -2150,6 +2472,7 @@ export component MainWindow inherits Window {
                                     x: mod(index, root.tiles-across) * (self.width + 8px);
                                     y: floor(index / root.tiles-across) * 56px;
                                     width: root.tile-width;
+                                    plain: root.classic;
                                     song: song;
                                     current: song.id == root.track-id;
                                     settling: home-settling.running;
@@ -2162,14 +2485,14 @@ export component MainWindow inherits Window {
                         }
 
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: root.classic ? 2px : 6px;
 
                             HorizontalLayout {
-                                padding-right: 14px;
+                                padding-right: root.classic ? 0px : 14px;
                                 spacing: 12px;
                                 Label {
                                     text: Tr.tr("Moods and genres");
-                                    font-size: 16px;
+                                    font-size: root.classic ? 15px : 16px;
                                     font-weight: 600;
                                 }
                                 // On this line, so that it moves nothing as it comes and goes.
@@ -2184,14 +2507,25 @@ export component MainWindow inherits Window {
                             }
 
                             for section[nth] in root.genres: VerticalLayout {
-                                spacing: 6px;
-                                padding-bottom: 10px;
+                                spacing: root.classic ? 4px : 6px;
+                                padding-bottom: root.classic ? 14px : 10px;
                                 Label {
                                     text: section.title;
                                     font-size: 13px;
                                     color: Theme.text-muted;
                                 }
-                                Rectangle {
+                                if root.classic: FlexboxLayout {
+                                    spacing: 6px;
+                                    for genre in section.genres: Button {
+                                        text: genre.title;
+                                        highlighted: genre.title == root.genre;
+                                        clicked => {
+                                            root.play-genre(genre.index);
+                                            root.open(Section.up-next);
+                                        }
+                                    }
+                                }
+                                if !root.classic: Rectangle {
                                     height: ceil(section.genres.length / home-list.genres-across) * 52px - 8px;
                                     for genre[index] in section.genres: GenreTile {
                                         x: mod(index, home-list.genres-across) * (self.width + 8px);
@@ -2223,26 +2557,42 @@ export component MainWindow inherits Window {
                     visible: root.showing-liked;
                     spacing: 8px;
 
-                    Label {
-                        text: root.likes.length == 0 ? Tr.tr("Press H or the heart while a track plays to keep it here")
-                            : !root.has-likes ? Tr.tr("Pick an artist to see their songs and albums")
-                            : root.liked-artists.length == 0 ? Tr.tr("Pick a song to play endless radio like it")
-                            : Tr.tr("An artist opens their card, a song plays radio like it");
-                        font-size: 13px;
-                        color: Theme.text-muted;
-                        overflow: elide;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        min-height: root.classic ? 36px : 0px;
+                        Label {
+                            horizontal-stretch: 1;
+                            text: root.likes.length == 0 ? Tr.tr("Press H or the heart while a track plays to keep it here")
+                                : !root.has-likes ? Tr.tr("Pick an artist to see their songs and albums")
+                                : root.liked-artists.length == 0 ? Tr.tr("Pick a song to play endless radio like it")
+                                : Tr.tr("An artist opens their card, a song plays radio like it");
+                            font-size: 13px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                        // The liked songs take turns, each followed by a few like it. The other layout has this over the page.
+                        if root.classic && root.has-likes: Button {
+                            flat: true;
+                            highlighted: true;
+                            text: Tr.tr("Radio from all of them");
+                            clicked => {
+                                root.play-likes();
+                                root.open(Section.up-next);
+                            }
+                        }
                     }
 
                     ListView {
                         vertical-stretch: 1;
                         for row in root.likes: Rectangle {
-                            height: row.artists > 0 ? 56px : 48px;
+                            height: row.artists > 0 && !root.classic ? 56px : 48px;
 
                             for column in row.artists: HomeCard {
                                 x: column * (self.width + 8px);
                                 y: 0;
                                 width: root.tile-width;
                                 person: true;
+                                plain: root.classic;
                                 song: root.liked-artists[row.first-artist + column];
                                 clicked(id) => {
                                     root.open-artist(id, self.song.title);
@@ -2263,9 +2613,9 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     padding-left: 8px;
                                     // Clear of the scroll bar.
-                                    padding-right: 14px;
+                                    padding-right: root.classic ? 8px : 14px;
                                     spacing: 12px;
-                                    VerticalLayout {
+                                    if !root.classic: VerticalLayout {
                                         alignment: center;
                                         SmallCover {
                                             has-cover: row.has-cover;
@@ -2278,7 +2628,7 @@ export component MainWindow inherits Window {
                                         alignment: center;
                                         Label {
                                             text: row.title;
-                                            color: row.id == root.track-id ? Theme.accent : Theme.text;
+                                            color: !root.classic && row.id == root.track-id ? Theme.accent : Theme.text;
                                             overflow: elide;
                                         }
                                         liked-artist := ArtistLinks {
@@ -2289,14 +2639,18 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
+                                    if root.classic: Label {
+                                        text: row.length;
+                                        color: Theme.text-faint;
+                                    }
                                     remove := RowButton {
-                                        outline: Icons.heart;
-                                        liked: true;
+                                        outline: root.classic ? "M 3.5 3.5 L 12.5 12.5 M 12.5 3.5 L 3.5 12.5" : Icons.heart;
+                                        liked: !root.classic;
                                         song: row.id;
                                         accessible-label: Tr.arg("Remove %1 from Liked", row.title);
                                         clicked(id) => { root.unlike(id); }
                                     }
-                                    Label {
+                                    if !root.classic: Label {
                                         min-width: 40px;
                                         text: row.length;
                                         horizontal-alignment: right;
@@ -2319,9 +2673,68 @@ export component MainWindow inherits Window {
                     card := VerticalLayout {
                         width: parent.width;
                         alignment: start;
-                        spacing: 16px;
+                        spacing: root.classic ? 12px : 16px;
 
-                        HorizontalLayout {
+                        if root.classic: HorizontalLayout {
+                            spacing: 16px;
+                            Rectangle {
+                                width: 88px;
+                                height: 88px;
+                                border-radius: min(Theme.radius * 4, 44px);
+                                background: Theme.card;
+                                clip: true;
+                                if root.card-has-photo: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.card-photo;
+                                    image-fit: ImageFit.cover;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Label {
+                                    text: root.card-name;
+                                    font-size: 20px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Label {
+                                    text: root.card-loading ? Tr.tr("Loading…") : root.card-details;
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                            if !root.card-loading: VerticalLayout {
+                                alignment: center;
+                                padding-right: root.card-plays ? 0px : 10px;
+                                HeartButton {
+                                    liked: root.card-liked;
+                                    tip: root.card-liked ? Tr.tr("Remove this artist from Liked") : Tr.tr("Like this artist");
+                                    key: "";
+                                    tip-align: 1;
+                                    tip-below: true;
+                                    clicked => { root.toggle-artist-like(); }
+                                }
+                            }
+                            // Mostly the artist's own songs take turns, each followed by a couple like it.
+                            if root.card-plays: VerticalLayout {
+                                alignment: center;
+                                padding-right: 10px;
+                                Button {
+                                    primary: true;
+                                    text: Tr.tr("Play");
+                                    accessible-label: Tr.arg("Play %1", root.card-name);
+                                    clicked => {
+                                        root.play-artist();
+                                        root.open(Section.up-next);
+                                    }
+                                }
+                            }
+                        }
+                        if !root.classic: HorizontalLayout {
                             padding-right: 14px;
                             spacing: 16px;
                             Rectangle {
@@ -2382,11 +2795,11 @@ export component MainWindow inherits Window {
                             spacing: 2px;
                             Label {
                                 text: Tr.tr("Top songs");
-                                font-size: 16px;
+                                font-size: root.classic ? 15px : 16px;
                                 font-weight: 600;
                             }
                             for song in root.card-songs: Rectangle {
-                                height: 48px;
+                                height: root.classic ? 36px : 48px;
                                 border-radius: min(4px, Theme.radius);
                                 background: song-touch.has-hover ? Theme.hover-soft : transparent;
                                 accessible-role: button;
@@ -2399,10 +2812,10 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 14px;
+                                    padding-left: root.classic ? 6px : 8px;
+                                    padding-right: root.classic ? 10px : 14px;
                                     spacing: 12px;
-                                    VerticalLayout {
+                                    if !root.classic: VerticalLayout {
                                         alignment: center;
                                         SmallCover {
                                             has-cover: song.has-cover;
@@ -2410,7 +2823,12 @@ export component MainWindow inherits Window {
                                             playable: song-touch.has-hover;
                                         }
                                     }
-                                    TwoLines {
+                                    if root.classic: Label {
+                                        horizontal-stretch: 1;
+                                        text: song.details != "" ? song.title + "  ·  " + song.details : song.title;
+                                        overflow: elide;
+                                    }
+                                    if !root.classic: TwoLines {
                                         horizontal-stretch: 1;
                                         title: song.title;
                                         details: song.details;
@@ -2421,10 +2839,10 @@ export component MainWindow inherits Window {
                         }
 
                         if root.card-releases.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: root.classic ? 2px : 6px;
                             Label {
                                 text: Tr.tr("Albums and singles");
-                                font-size: 16px;
+                                font-size: root.classic ? 15px : 16px;
                                 font-weight: 600;
                             }
                             Rectangle {
@@ -2433,6 +2851,7 @@ export component MainWindow inherits Window {
                                     x: mod(index, root.tiles-across) * (self.width + 8px);
                                     y: floor(index / root.tiles-across) * 56px;
                                     width: root.tile-width;
+                                    plain: root.classic;
                                     song: release;
                                     clicked(id) => {
                                         root.play-release(id);
@@ -2443,10 +2862,10 @@ export component MainWindow inherits Window {
                         }
 
                         if root.card-similar.length > 0: VerticalLayout {
-                            spacing: 6px;
+                            spacing: root.classic ? 2px : 6px;
                             Label {
                                 text: Tr.tr("Similar artists");
-                                font-size: 16px;
+                                font-size: root.classic ? 15px : 16px;
                                 font-weight: 600;
                             }
                             Rectangle {
@@ -2456,6 +2875,7 @@ export component MainWindow inherits Window {
                                     y: floor(index / root.tiles-across) * 56px;
                                     width: root.tile-width;
                                     person: true;
+                                    plain: root.classic;
                                     song: other;
                                     clicked(id) => {
                                         root.open-artist(id, other.title);
@@ -2472,7 +2892,7 @@ export component MainWindow inherits Window {
                     spacing: 24px;
 
                     // The track playing, where there is room for it beside the list.
-                    if root.wide && root.has-track: VerticalLayout {
+                    if !root.classic && root.wide && root.has-track: VerticalLayout {
                         width: 220px;
                         alignment: start;
                         spacing: 4px;
@@ -2522,14 +2942,14 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 8px;
                                 // Clear of the scroll bar.
-                                padding-right: 14px;
+                                padding-right: root.classic ? 8px : 14px;
                                 spacing: 12px;
                                 VerticalLayout {
                                     alignment: center;
                                     SmallCover {
                                         has-cover: row.has-cover;
                                         cover: row.cover;
-                                        playable: up-touch.has-hover;
+                                        playable: up-touch.has-hover && !root.classic;
                                     }
                                 }
                                 VerticalLayout {
@@ -2608,7 +3028,7 @@ export component MainWindow inherits Window {
         }
 
         // The menu. After the page, so that its hints lie over it.
-        Rectangle {
+        if !root.classic: Rectangle {
             x: 0;
             y: 0;
             width: root.menu-width;
@@ -2688,7 +3108,7 @@ export component MainWindow inherits Window {
         }
 
         // The player, the same on every page.
-        Rectangle {
+        if !root.classic: Rectangle {
             x: 0;
             y: root.height - self.height;
             width: root.width;
@@ -2873,9 +3293,9 @@ export component MainWindow inherits Window {
 
         // What can be taken back, for a few seconds, over the lists so that they don't move.
         if root.undoing: Rectangle {
-            x: root.menu-width + 20px;
-            y: root.height - root.player-height - self.height - 12px;
-            width: root.width - self.x - 20px;
+            x: root.classic ? 24px : root.menu-width + 20px;
+            y: root.height - (root.classic ? 0px : root.player-height) - self.height - 12px;
+            width: root.width - self.x - (root.classic ? 24px : 20px);
             height: 48px;
             border-radius: min(Theme.radius, 8px);
             // A theme's card may be see-through, and the rows mustn't show in the text.
@@ -3123,6 +3543,22 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        Heading { text: Tr.tr("Layout"); }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            Button {
+                                text: Tr.tr("Classic");
+                                highlighted: root.classic;
+                                clicked => { root.set-classic(true); }
+                            }
+                            Button {
+                                text: Tr.tr("Spotify-like");
+                                highlighted: !root.classic;
+                                clicked => { root.set-classic(false); }
+                            }
+                        }
+
+                        Rectangle { height: 6px; }
                         Heading { text: Tr.tr("Playback"); }
                         SwitchRow {
                             text: Tr.tr("Level the loudness of tracks");
