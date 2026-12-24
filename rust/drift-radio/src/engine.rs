@@ -107,6 +107,8 @@ const PICTURES_AT_ONCE: usize = 24;
 const ALBUM: &str = "album";
 /// What the window says while the track waits for YouTube to be reached.
 const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
+/// The setting with the ids of the album's songs still in Up next, in its order.
+const ALBUM_LEFT: &str = "last/albumLeft";
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
 const FILE: &str = "file";
 /// Pulls each track toward one loudness, about the -14 LUFS YouTube's own player aims for.
@@ -1232,7 +1234,14 @@ impl<I: Io> Backend<I> {
     /// Saves where the track is, as `~Backend` does.
     pub fn shutdown(&mut self) {
         if !self.current.id.is_empty() && !self.demo {
-            self.settings.lock().set("last/position", self.at());
+            let mut set = vec![("last/position", json!(self.at()))];
+            // Up next may have been changed since the track started. While `waiting`, what is saved may be another radio's.
+            if !self.waiting
+                && let Some(left) = self.album_left()
+            {
+                set.push((ALBUM_LEFT, json!(left)));
+            }
+            self.settings.lock().update(set, &[]);
         }
         self.io.kill_fetch();
         self.io.kill_resolve();
@@ -1881,24 +1890,39 @@ impl<I: Io> Backend<I> {
         }
     }
 
-    /// Queues an album's songs in its order, but for the disliked. An album resumed goes on after the song playing.
+    /// Queues an album's songs in its order, but for the disliked. An album resumed goes on with those that were left.
     fn queue_album(&mut self, songs: &[Track]) {
-        let heard = if !self.resuming {
-            0
-        } else if self.current.from_playlist {
-            songs.iter().position(|song| song.id == self.current.id).map_or(songs.len(), |index| index + 1)
-        } else {
-            // A song from a mix: the album was over.
-            songs.len()
-        };
+        for song in songs {
+            self.radio.mark_seen(song);
+        }
+        let left: Vec<&Track> = if self.resuming { self.left_of_album(songs) } else { songs.iter().collect() };
         // By the id, as an album of remixes has one song many times over.
         let mut ids = HashSet::new();
-        for (index, song) in songs.iter().enumerate() {
-            self.radio.mark_seen(song);
-            if ids.insert(&song.id) && index >= heard && !self.radio.is_disliked(&song.id) {
+        for song in left {
+            if ids.insert(&song.id) && !self.radio.is_disliked(&song.id) {
                 self.radio.push_back(song.clone());
             }
         }
+    }
+
+    /// The songs of the album resumed that were still to come at the last run, in Up next's order.
+    fn left_of_album<'a>(&self, songs: &'a [Track]) -> Vec<&'a Track> {
+        let settings = self.settings.lock();
+        if settings.contains(ALBUM_LEFT) {
+            let left = settings.strings(ALBUM_LEFT);
+            return left.iter().filter_map(|id| songs.iter().find(|song| song.id == *id)).collect();
+        }
+        // An older Drift saved only the song playing: those after it, or none if it isn't the album's.
+        let playing = songs.iter().position(|song| self.current.from_playlist && song.id == self.current.id);
+        // One heard may be on the album again further on.
+        let heard = &songs[..playing.map_or(songs.len(), |index| index + 1)];
+        songs.iter().filter(|song| heard.iter().all(|other| other.id != song.id)).collect()
+    }
+
+    /// The ids of the album's songs in Up next, for the next launch. `None` if no album has loaded.
+    fn album_left(&self) -> Option<Vec<&str>> {
+        let queue = self.radio.queue().iter().filter(|track| track.from_playlist);
+        (self.genre.album && self.radio.has_seeds()).then(|| queue.map(|track| track.id.as_str()).collect())
     }
 
     fn play_id(&mut self, id: &str) {
@@ -2394,6 +2418,12 @@ impl<I: Io> Backend<I> {
                 let mut genre = vec![&*g.title, &g.params, &g.query, &g.region, &g.playlist];
                 genre.extend(g.album.then_some(ALBUM));
                 set.push(("last/genre", json!(genre)));
+            }
+            if let Some(left) = self.album_left() {
+                set.push((ALBUM_LEFT, json!(left)));
+            } else if !(self.resuming && self.genre.album) {
+                // An album being resumed has yet to load, and needs what the last run saved.
+                remove.push(ALBUM_LEFT);
             }
             self.settings.lock().update(set, &remove);
         }

@@ -3681,6 +3681,8 @@ fn an_album_goes_on_at_the_next_launch() {
     let resumed = |id: &str, from_album: bool| {
         settings.lock().set("last/track", vec![id, "Song", "Кино"]);
         settings.lock().set("last/fromPlaylist", from_album);
+        // As an older Drift left them, which didn't save the songs still to come.
+        settings.lock().remove("last/albumLeft");
         let mut backend = fresh(&settings);
         backend.command(Command::Resume);
         backend.answer_last(songs_of(&ALBUM_SONGS));
@@ -3688,11 +3690,95 @@ fn an_album_goes_on_at_the_next_launch() {
         backend
     };
     assert_eq!(ids(&resumed("a5", true).queue()), ["a6", "a7"]);
+    // The album has it twice.
+    assert_eq!(ids(&resumed("a4", true).queue()), ["a5", "a6", "a7"]);
     // From a song of a mix, the album was over: more mixes follow, not the album again.
     let mut backend = resumed("x1", false);
     assert!(backend.queue().is_empty());
     backend.answer_last(songs_of(&[("a2", "Two (First Remix)"), ("x2", "Other 2")]));
     assert_eq!(ids(&backend.queue()), ["x2"]);
+}
+
+/// Quits, and has the next launch play on and load the album.
+fn relaunched(mut backend: Backend<FakeIo>) -> Backend<FakeIo> {
+    backend.shutdown();
+    let mut next = fresh(&backend.settings);
+    next.command(Command::Resume);
+    assert_eq!((next.current().id.as_str(), next.queue().len()), (backend.current().id.as_str(), 0));
+    next.answer_last(songs_of(&ALBUM_SONGS));
+    assert_eq!((next.current().id.as_str(), next.genre()), (backend.current().id.as_str(), "Album"));
+    next
+}
+
+/// On the album's a4, with the rest of it and two songs of a mix up next.
+fn with_album_and_mix() -> Backend<FakeIo> {
+    let mut backend = with_album();
+    for _ in 0..3 {
+        backend.command(Command::Next);
+    }
+    backend.answer_last(songs_of(&[("x1", "Other 1"), ("x2", "Other 2")]));
+    assert_eq!(backend.current().id, "a4");
+    assert_eq!(ids(&backend.queue()), ["a5", "a6", "a7", "x1", "x2"]);
+    backend
+}
+
+#[test]
+fn an_album_goes_on_after_a_song_of_a_mix_played_amid_it() {
+    let mut backend = with_album_and_mix();
+    backend.command(Command::PlayNext("x1".into(), 3));
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "x1");
+    let backend = relaunched(backend);
+    assert_eq!(ids(&backend.queue()), ["a5", "a6", "a7"]);
+    // Quitting again before the next song loses nothing, nor does it before the album has loaded.
+    let backend = relaunched(backend);
+    assert_eq!(ids(&backend.queue()), ["a5", "a6", "a7"]);
+    let mut unloaded = fresh(&backend.settings);
+    unloaded.command(Command::Resume);
+    assert_eq!(ids(&relaunched(unloaded).queue()), ["a5", "a6", "a7"]);
+}
+
+#[test]
+fn an_album_goes_on_after_a_song_of_the_radio_before() {
+    let mut backend = with_album();
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "a");
+    assert_eq!(ids(&relaunched(backend).queue()), ["a1", "a2", "a3", "a4", "a5", "a6", "a7"]);
+}
+
+#[test]
+fn an_album_goes_on_after_a_later_song_of_it_played_first() {
+    let mut backend = with_album();
+    backend.command(Command::PlayNext("a7".into(), 5));
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "a7");
+    assert_eq!(ids(&relaunched(backend).queue()), ["a2", "a3", "a4", "a5", "a6"]);
+}
+
+#[test]
+fn an_album_goes_on_as_up_next_was_left() {
+    // Changed since the track started.
+    let mut backend = with_album_and_mix();
+    backend.command(Command::PlayNext("a7".into(), 2));
+    backend.command(Command::RemoveQueued("a5".into(), 1));
+    let backend = relaunched(backend);
+    assert_eq!(ids(&backend.queue()), ["a7", "a6"]);
+    // A song disliked since stays out.
+    backend.settings.lock().set("disliked", vec!["a7"]);
+    assert_eq!(ids(&relaunched(backend).queue()), ["a6"]);
+}
+
+#[test]
+fn an_album_that_was_over_does_not_come_back() {
+    let mut backend = with_album_and_mix();
+    for _ in 0..4 {
+        backend.command(Command::Next);
+    }
+    assert_eq!(backend.current().id, "x1");
+    let mut backend = relaunched(backend);
+    assert!(backend.queue().is_empty());
+    backend.answer_last(songs_of(&[("a2", "Two (First Remix)"), ("x3", "Other 3")]));
+    assert_eq!(ids(&backend.queue()), ["x3"]);
 }
 
 #[test]
