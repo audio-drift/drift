@@ -41,11 +41,11 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, Section, Shortcuts, Singer, SongRow,
-    Theme, ThemeCard, Tr, UpRow,
+    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
+    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
 };
 
-/// The sides of the covers' places in `main.slint` that both layouts share: in the player, in the lists and in the
+/// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
 /// mini player.
 const PLAYER_COVER: f32 = 52.0;
 const ROW_COVER: f32 = 36.0;
@@ -65,7 +65,7 @@ struct Sides {
 
 impl Sides {
     fn of(window: &MainWindow) -> Self {
-        if window.get_classic() {
+        if window.get_layout() == WindowLayout::Classic {
             Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 }
         } else {
             Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 }
@@ -73,10 +73,30 @@ impl Sides {
     }
 }
 
-/// The window's layout: [`MENU_LAYOUT`], or the classic one for anything else.
+/// The window's layout: one of [`LAYOUTS`], or the classic one for anything else.
 const LAYOUT: &str = "layout";
-/// The menu on the left and the player along the bottom.
-const MENU_LAYOUT: &str = "spotify-like";
+const LAYOUTS: [(&str, WindowLayout); 5] = [
+    ("classic", WindowLayout::Classic),
+    ("spotify-like", WindowLayout::Menu),
+    ("quiet", WindowLayout::Quiet),
+    ("poster", WindowLayout::Poster),
+    ("one-line", WindowLayout::OneLine),
+];
+
+fn layout(settings: &Settings) -> WindowLayout {
+    let name = settings.string(LAYOUT);
+    LAYOUTS.iter().find(|(known, _)| *known == name).map_or(WindowLayout::Classic, |(_, layout)| *layout)
+}
+
+/// The layout shows the track alone, its pages a step away.
+fn staged(layout: WindowLayout) -> bool {
+    matches!(layout, WindowLayout::Quiet | WindowLayout::Poster | WindowLayout::OneLine)
+}
+
+/// The most lines the poster has.
+const POSTER_LINES: usize = 4;
+/// How much the one line offers.
+const SUGGESTIONS: usize = 5;
 
 /// The theme's id.
 const THEME: &str = "theme";
@@ -223,12 +243,14 @@ pub struct App {
 
 impl App {
     pub fn new(engine: Handle, i18n: I18n, discord: Discord, updater: Updater, settings: Shared) -> Self {
+        // The first window of a run opens on Home, or on the track alone where the layout has that.
+        let first = if staged(layout(&settings.lock())) { Section::Track } else { Section::Home };
         Self {
             window: RefCell::default(),
             mini: RefCell::default(),
             small: Cell::new(false),
             spot: Cell::default(),
-            tab: Cell::new((Section::Home, 0)),
+            tab: Cell::new((first, 0)),
             full_was: Cell::default(),
             engine,
             i18n,
@@ -316,7 +338,7 @@ impl App {
         self.wire(&window);
         self.engine.send(Command::RowCovers(true));
         let view = self.engine.snapshot();
-        window.set_classic(self.classic());
+        window.set_layout(self.layout());
         // The classic layout has no button for the playlist played last, but its link.
         if self.classic() {
             window.set_field_text(view.playlist_url.as_str().into());
@@ -775,22 +797,32 @@ impl App {
         }
     }
 
-    /// The window has the classic layout, rather than the one with a menu.
-    fn classic(&self) -> bool {
-        self.settings.lock().string(LAYOUT) != MENU_LAYOUT
+    fn layout(&self) -> WindowLayout {
+        layout(&self.settings.lock())
     }
 
-    /// The layout picked in Settings: the window changes at once, on the page it shows.
-    fn set_classic(&self, classic: bool) {
-        if classic == self.classic() {
+    fn classic(&self) -> bool {
+        self.layout() == WindowLayout::Classic
+    }
+
+    /// The layout picked in Settings: the window changes at once, on the page it shows, or on the track alone.
+    fn set_layout(&self, layout: WindowLayout) {
+        if layout == self.layout() {
             return;
         }
-        self.settings.lock().set(LAYOUT, if classic { "classic" } else { MENU_LAYOUT });
+        let name = LAYOUTS.iter().find(|(_, known)| *known == layout).map_or("classic", |(name, _)| *name);
+        self.settings.lock().set(LAYOUT, name);
         if let Some(window) = self.window() {
-            window.set_classic(classic);
+            window.set_layout(layout);
+            if staged(layout) {
+                window.set_section(Section::Track);
+            } else if window.get_section() == Section::Track {
+                window.set_section(Section::UpNext);
+            }
             let view = self.engine.snapshot();
             let (field, link) = (window.get_field_text(), view.playlist_url.as_str());
-            // The last playlist's link is in the classic layout's field, and behind a button on the other's Home.
+            // The last playlist's link is in the classic layout's field, and behind a button on the others' Home.
+            let classic = layout == WindowLayout::Classic;
             if classic && field.is_empty() {
                 window.set_field_text(link.into());
             } else if !classic && field == link {
@@ -1059,9 +1091,9 @@ impl App {
             }
         });
         let app = Rc::downgrade(self);
-        window.on_set_classic(move |classic| {
+        window.on_set_layout(move |layout| {
             if let Some(app) = app.upgrade() {
-                app.set_classic(classic);
+                app.set_layout(layout);
             }
         });
         let app = Rc::downgrade(self);
@@ -1097,6 +1129,11 @@ impl App {
             }
         };
         window.on_open_home(call(App::open_home));
+        window.on_suggest(call(|app| {
+            if let Some(window) = app.window() {
+                suggest(&window, &app.engine.snapshot());
+            }
+        }));
         window.on_open_liked(send(|| Command::OpenLiked));
         // On a screen of another scale the pictures are made anew, to its pixels.
         window.on_rescaled(call(|app| {
@@ -1463,6 +1500,77 @@ fn home_songs(view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32) -> Vec<Hom
     view.most_played.iter().map(song).collect()
 }
 
+/// What the one line offers for what is in the field: the liked songs played most, or those liked, then the moods and
+/// genres, that have it in their name. The pictures `drawn` before are kept.
+fn suggestions(view: &Snapshot, typed: &str, drawn: &VecModel<Suggestion>, side: u32) -> Vec<Suggestion> {
+    let typed = typed.trim().to_lowercase();
+    let covers = drawn.iter().filter(|row| row.has_cover).map(|row| (row.id, row.cover)).collect();
+    let mut seen = HashSet::new();
+    let songs = view.most_played.iter().chain(view.likes.iter()).filter(|t| seen.insert(t.id.as_str()));
+    let songs = songs.filter(|t| format!("{} {}", t.title, t.artist).to_lowercase().contains(&typed)).map(|t| {
+        let cover = small_cover(view, &t.id, &covers, side);
+        Suggestion {
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            details: t.artist.as_str().into(),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
+            ..Suggestion::default()
+        }
+    });
+    let genres = view.genres.iter().flat_map(|section| &section.genres);
+    let genres = genres.filter(|(title, _)| title.to_lowercase().contains(&typed)).map(|(title, index)| Suggestion {
+        title: title.as_str().into(),
+        genre: i32::try_from(*index).unwrap_or(i32::MAX),
+        ..Suggestion::default()
+    });
+    songs.chain(genres).take(SUGGESTIONS).collect()
+}
+
+/// Puts them in the window.
+fn suggest(window: &MainWindow, view: &Snapshot) {
+    if window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>().is_none() {
+        window.set_suggestions(model(Vec::new()));
+    }
+    if let Some(shown) = window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>() {
+        sync(shown, suggestions(view, &window.get_field_text(), shown, pixels(window.window(), ROW_COVER)));
+    }
+}
+
+/// The title as the poster has it: a word a line, or more where there are more words than lines, in capitals. Each
+/// line is filled for as much of the track as it has of the letters.
+fn poster_lines(title: &str) -> Vec<PosterLine> {
+    let words: Vec<String> = title.split_whitespace().map(str::to_uppercase).collect();
+    let length = |line: &str| line.chars().count();
+    let wrap = |widest: usize| {
+        let mut lines: Vec<String> = Vec::new();
+        for word in &words {
+            match lines.last_mut() {
+                Some(line) if length(line) + 1 + length(word) <= widest => {
+                    line.push(' ');
+                    line.push_str(word);
+                }
+                _ => lines.push(word.clone()),
+            }
+        }
+        lines
+    };
+    // The narrowest that fits, as the widest line says how large the letters are.
+    let lines = if words.len() <= POSTER_LINES {
+        words.clone()
+    } else {
+        (1..).map(wrap).find(|lines| lines.len() <= POSTER_LINES).unwrap_or_default()
+    };
+    let all = lines.iter().map(|line| length(line)).sum::<usize>().max(1) as f32;
+    let mut before = 0;
+    let line = |text: String| {
+        let from = before as f32 / all;
+        before += length(&text);
+        PosterLine { text: text.into(), from, to: before as f32 / all }
+    };
+    lines.into_iter().map(line).collect()
+}
+
 /// The liked artists, or the releases or artists on an artist's card, in the same way.
 fn tiles(tiles: &[Tile], view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32) -> Vec<HomeSong> {
     let covers: HashMap<_, _> = drawn.iter().filter(|tile| tile.has_cover).map(|tile| (tile.id, tile.cover)).collect();
@@ -1653,6 +1761,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::CURRENT) {
         window.set_track_id(view.current.id.as_str().into());
         window.set_singers(singers(&view.current.artist));
+        window.set_poster_lines(model(poster_lines(&view.current.title)));
         window.set_from_playlist(view.current.from_playlist);
         window.set_has_previous(view.has_previous);
     }
@@ -1711,6 +1820,12 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         if moves {
             window.invoke_home_moved();
         }
+    }
+    // The moods and the covers come while the one line is asking.
+    if window.get_layout() == WindowLayout::OneLine
+        && changed(changed::MOST_PLAYED | changed::LIKES | changed::GENRES | changed::ROW_COVERS)
+    {
+        suggest(window, view);
     }
     // A window just built doesn't offer what the user did before it.
     if !all && view.changed(changed::UNDO) {
@@ -2011,25 +2126,198 @@ mod tests {
         let app = demo();
         app.show();
         let window = app.window().expect("the full window");
-        assert!(window.get_classic(), "the classic layout comes first");
+        assert_eq!(window.get_layout(), WindowLayout::Classic, "the classic layout comes first");
         assert_eq!(window.get_cover().size().width, 144);
 
         window.set_section(Section::Liked);
         window.set_field_text("kept".into());
-        window.invoke_set_classic(false);
-        assert!(!window.get_classic());
+        window.invoke_set_layout(WindowLayout::Menu);
+        assert_eq!(window.get_layout(), WindowLayout::Menu);
         assert_eq!(window.get_cover().size().width, 220);
         assert_eq!((window.get_section(), window.get_field_text().as_str()), (Section::Liked, "kept"));
-        assert_eq!(app.settings.lock().string(LAYOUT), MENU_LAYOUT);
+        assert_eq!(app.settings.lock().string(LAYOUT), "spotify-like");
 
         // The next window opens in it.
         app.window.take();
         app.show();
         let window = app.window().expect("another window");
-        assert!(!window.get_classic());
-        window.invoke_set_classic(true);
-        assert!(window.get_classic() && app.classic());
+        assert_eq!(window.get_layout(), WindowLayout::Menu);
+        // The track is alone in the others, and Up next stands for that elsewhere.
+        window.invoke_set_layout(WindowLayout::Poster);
+        assert_eq!((window.get_section(), app.layout()), (Section::Track, WindowLayout::Poster));
+        window.invoke_set_layout(WindowLayout::Classic);
+        assert_eq!((window.get_section(), app.layout()), (Section::UpNext, WindowLayout::Classic));
         uninstall();
+    }
+
+    /// A layout with the track alone, a track of 200 seconds in it.
+    fn alone(layout: WindowLayout) -> Screen<MainWindow> {
+        let screen = Screen::laid_out(layout);
+        let window = &screen.window;
+        window.on_open_home(says(&screen.heard, "home"));
+        window.on_toggle_pause(says(&screen.heard, "pause"));
+        window.on_seek_to(tells(&screen.heard, "seek-to"));
+        window.on_submit(tells(&screen.heard, "submit"));
+        window.on_play_liked(tells(&screen.heard, "liked"));
+        window.on_play_genre(tells(&screen.heard, "genre"));
+        window.on_is_blank(|text| text.trim().is_empty());
+        window.on_is_link(|text| is_link(&text));
+        let genres = vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }];
+        let view = Snapshot {
+            current: Track::new("a", "Northern Lights", "Somebody"),
+            playing: true,
+            duration: 200,
+            position: 50,
+            likes: songs("bcdefgh"),
+            most_played: songs("cb"),
+            upcoming: songs("xyz"),
+            genres: genres.into(),
+            ..Snapshot::default()
+        };
+        let weak = window.as_weak();
+        let seen = view.clone();
+        window.on_suggest(move || suggest(&weak.upgrade().expect("the window"), &seen));
+        copy(window, &view, true);
+        screen.show(Section::Track);
+        screen
+    }
+
+    /// Runs each on a thread of its own, as Slint keeps a platform per thread.
+    fn in_each_alone(run: fn(WindowLayout)) {
+        for layout in [WindowLayout::Quiet, WindowLayout::Poster, WindowLayout::OneLine] {
+            std::thread::spawn(move || run(layout)).join().unwrap_or_else(|_| panic!("in {layout:?}"));
+        }
+    }
+
+    #[test]
+    fn the_track_alone_leads_to_the_pages_and_back() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            for (key, section) in [("f", Section::Liked), ("g", Section::Home)] {
+                screen.key(key);
+                assert_eq!(window.get_section(), section);
+                screen.key(key);
+                assert_eq!(window.get_section(), Section::Track);
+            }
+            screen.key(Key::Escape);
+            assert_eq!(window.get_section(), Section::UpNext);
+            screen.key(Key::Escape);
+            assert_eq!(window.get_section(), Section::Track);
+            // The same with the mouse, and Esc closes the menu first.
+            screen.click_on("Menu");
+            screen.key(Key::Escape);
+            assert_eq!((screen.find("Liked"), window.get_section()), (None, Section::Track));
+            screen.click_on("Menu");
+            screen.click_on("Liked");
+            assert_eq!(window.get_section(), Section::Liked);
+            screen.settle();
+            // The player is there, and a song that plays brings the track back.
+            assert!(screen.find("Never play this track again").is_some());
+            assert_eq!(screen.click(200.0, 200.0).split(' ').next(), Some("liked"));
+            assert_eq!(window.get_section(), Section::Track);
+            // The second press of a double click does nothing there.
+            assert_eq!(screen.click(200.0, 200.0), "");
+            // The search field takes the letters wherever it is.
+            screen.key("/");
+            screen.key("h");
+            assert_eq!(window.get_field_text(), "h");
+            // The results open over the track, and leave it as they close.
+            screen.hear(&Snapshot { results: songs("r"), changed: changed::RESULTS, ..Snapshot::default() });
+            assert_eq!(window.get_section(), Section::Results);
+            screen.key(Key::Escape);
+            assert_eq!((window.get_section(), window.get_field_text().as_str()), (Section::Track, ""));
+        });
+    }
+
+    #[test]
+    fn the_track_alone_fits_in_the_window() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            let title = "A very long name of a song that goes on and on (feat. Somebody Else) [Remastered]";
+            let artist = "Somebody, Another & A third one with a long name";
+            screen.hear(&Snapshot { playing: true, ..plays("a", title, artist) });
+            for (width, height) in [(600, 440), (1000, 680), (1920, 1080)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(300.0, 5.0) });
+                screen.settle();
+                screen.settle();
+                let outside = |(_, place): &(String, LogicalRect)| {
+                    place.max_x() > width as f32 + 0.5 || place.max_y() > height as f32 + 0.5 || place.min_y() < 0.0
+                };
+                assert_eq!(screen.read().into_iter().find(outside), None, "{width}x{height}");
+                assert_eq!(screen.click_on("Pause"), "pause", "{width}x{height}");
+            }
+        });
+    }
+
+    #[test]
+    fn quiet_shows_its_buttons_under_the_mouse() {
+        let screen = alone(WindowLayout::Quiet);
+        let window = screen.window.window();
+        window.dispatch_event(WindowEvent::PointerExited);
+        screen.settle();
+        screen.settle();
+        assert_eq!(screen.find("Pause"), None);
+        window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(300.0, 200.0) });
+        screen.settle();
+        screen.settle();
+        assert_eq!(screen.click_on("Pause"), "pause");
+        // The bar along the bottom seeks.
+        assert_eq!(screen.click(300.0, 556.0), "seek-to 100");
+    }
+
+    #[test]
+    fn the_posters_letters_seek() {
+        let screen = alone(WindowLayout::Poster);
+        let place = screen.find("LIGHTS").expect("the second word");
+        // Eight letters come before these six.
+        let heard = screen.click(place.min_x() + 1.0, place.center().y);
+        let at: i32 = heard.strip_prefix("seek-to ").and_then(|at| at.parse().ok()).expect("a seek");
+        assert!((114..=116).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn a_long_title_has_four_lines_on_the_poster() {
+        let text = |title: &str| poster_lines(title).iter().map(|line| line.text.to_string()).collect::<Vec<_>>();
+        assert_eq!(text("Second  Sunrise"), ["SECOND", "SUNRISE"]);
+        assert_eq!(text("a b c d e f g h"), ["A B", "C D", "E F", "G H"]);
+        assert_eq!(text("Тихая ночь"), ["ТИХАЯ", "НОЧЬ"]);
+        assert!(text(" ").is_empty());
+        let lines = poster_lines("one two three four five six");
+        assert!(lines.len() <= POSTER_LINES && lines[0].from == 0.0 && lines[lines.len() - 1].to == 1.0);
+        assert!(lines.windows(2).all(|two| two[0].to == two[1].from));
+    }
+
+    #[test]
+    fn the_one_line_plays_what_it_offers() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        let titles = || window.get_suggestions().iter().map(|row| row.id.to_string()).collect::<Vec<_>>();
+        screen.key("/");
+        update_timers_and_animations();
+        // Those played most come first, then the others liked.
+        assert_eq!(titles(), ["c", "b", "d", "e", "f"]);
+        screen.key(Key::DownArrow);
+        assert_eq!(screen.key(Key::Return), "liked b");
+        assert_eq!(window.get_section(), Section::Track);
+        // A mood, the first that fits; then nothing does, and it is searched for.
+        screen.key("/");
+        screen.key("h");
+        screen.key("i");
+        screen.key("l");
+        assert_eq!(screen.key(Key::Return), "genre 7");
+        screen.key("/");
+        screen.key("q");
+        screen.key("q");
+        assert_eq!((titles().len(), screen.key(Key::Return).as_str()), (0, "submit qq"));
+        // With something typed, the search comes last.
+        window.set_field_text("".into());
+        screen.key("c");
+        assert_eq!(screen.click_on("Search YouTube Music"), "submit c");
     }
 
     #[test]
@@ -2773,18 +3061,18 @@ mod tests {
     impl Screen<MainWindow> {
         /// The full window with a menu, 600 px wide, on Up next.
         fn new() -> Self {
-            Self::laid_out(false)
+            Self::laid_out(WindowLayout::Menu)
         }
 
         /// The same in the classic layout.
         fn classic() -> Self {
-            Self::laid_out(true)
+            Self::laid_out(WindowLayout::Classic)
         }
 
-        fn laid_out(classic: bool) -> Self {
+        fn laid_out(layout: WindowLayout) -> Self {
             let clock = OffScreen::start();
             let window = MainWindow::new().expect("a window off screen");
-            window.set_classic(classic);
+            window.set_layout(layout);
             window.window().set_size(PhysicalSize::new(600, 560));
             window.set_section(Section::UpNext);
             window.show().expect("shown off screen");
@@ -3106,10 +3394,13 @@ mod tests {
     #[test]
     fn c_and_the_chain_copy_the_track_s_link() {
         const BUTTON: &str = "Copy a link to this track";
-        for classic in [false, true] {
+        for layout in [WindowLayout::Menu, WindowLayout::Classic] {
             let run = move || {
-                let screen = Screen::laid_out(classic);
-                screen.window.window().set_size(PhysicalSize::new(if classic { 600 } else { 1000 }, 560));
+                let screen = Screen::laid_out(layout);
+                screen
+                    .window
+                    .window()
+                    .set_size(PhysicalSize::new(if layout == WindowLayout::Classic { 600 } else { 1000 }, 560));
                 screen.hear(&plays("file", "A film", ""));
                 screen.key("c");
                 screen.click_on(BUTTON);

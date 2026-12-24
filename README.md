@@ -27,10 +27,22 @@ play "Radio from all of them", where they take turns as a playlist's songs do. T
 your computer, in `likes.json` beside the settings (`~/.config/drift`,
 `%APPDATA%\drift` on Windows, `~/Library/Application Support/drift` on macOS).
 
-The window has two layouts, picked under Layout in Settings (T): Classic, the
-default, with the track and its controls on top and tabs under them, and
-Spotify-like, with a menu on the left and the player along the bottom. Both do
-the same, and the keys are the same.
+The window has five layouts, picked under Layout in Settings (T): Classic, the
+default, with the track and its controls on top and tabs under them;
+Spotify-like, with a menu on the left and the player along the bottom; and three
+that show the track alone over the background picture. All do the same, and the
+keys are the same.
+
+- Quiet: the track's name, its artist and a thin line of progress. The buttons and
+  the search field come while the mouse is in the window.
+- Poster: the name in letters as large as fit, which fill as the track plays. A
+  click on a letter goes to that part of the track.
+- One line: a question. A click on it, or `/`, offers the liked songs played most;
+  type to narrow them down, with moods and genres among them, or to search YouTube
+  Music. The arrows pick, Enter plays.
+
+In these three the button in the corner opens the menu, and Esc goes to Up next
+and back. A theme's picture or the track's cover as the background suits them.
 
 In the Spotify-like layout the menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
 search's results and an artist join them while they are open. In a narrow window
