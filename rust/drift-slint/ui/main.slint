@@ -1700,12 +1700,15 @@ export component MainWindow inherits Window {
     property <bool> field-shown: !root.showing-track || root.asking || field.has-focus || root.field-asked || !root.has-track
         || (root.layout == WindowLayout.quiet && root.awake);
     // Where the lines on errors, a crash and updates end, and what is under them may start.
-    property <length> below: body.absolute-position.y;
+    property <length> below: body.y;
     // How many of the suggestions there is room for.
     out property <int> offered: min(root.suggestions.length, max(1, floor((root.height - root.below - 88px) / 48px) - 1));
-    // The picked one of them; the last, after them, is the search for what was typed.
+    // The picked one of them, -1 for none, or the search for what was typed, which comes after them. The search is not
+    // kept as a row, as how many there is room for changes.
     in-out property <int> suggested;
+    in-out property <bool> search-picked;
     property <int> offers: root.offered + (root.is-blank(field.text) ? 0 : 1);
+    out property <int> offer-pick: root.search-picked ? root.offered : min(root.suggested, root.offers - 1);
     property <bool> offering: root.asking && field.has-focus;
     property <float> played: root.duration > 0 ? clamp(root.position / root.duration, 0, 1) : 0;
     property <string> clocks: root.clock(root.position) + " / " + root.clock(root.duration);
@@ -1808,6 +1811,7 @@ export component MainWindow inherits Window {
 
     function offer() {
         root.suggested = 0;
+        root.search-picked = false;
         if root.asking {
             root.suggest();
         }
@@ -1931,6 +1935,10 @@ export component MainWindow inherits Window {
         if !root.searching {
             if root.section == Section.results {
                 root.section = root.rest;
+                // The list that had the keyboard is gone.
+                if !field.has-focus {
+                    content.focus();
+                }
             }
             return;
         }
@@ -2098,7 +2106,8 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if root.offering && (event.text == Key.DownArrow || event.text == Key.UpArrow) {
-                root.suggested = clamp(root.suggested + (event.text == Key.DownArrow ? 1 : -1), 0, max(root.offers - 1, 0));
+                root.suggested = clamp(root.offer-pick + (event.text == Key.DownArrow ? 1 : -1), 0, max(root.offers - 1, 0));
+                root.search-picked = root.suggested >= root.offered && root.offers > root.offered;
                 return accept;
             }
             if event.text == Key.DownArrow && field.has-focus && root.searching {
@@ -2179,6 +2188,8 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                         overflow: elide;
                         // Below the lines on errors and updates, with the artist and the buttons under it.
+                        // Centred, a longer text would start above its place.
+                        vertical-alignment: top;
                         height: min(self.preferred-height, max(1.4 * self.font-size, min(4.2 * self.font-size, root.height - root.below - 144px)));
                     }
                     if root.artist != "" || root.status != "": HorizontalLayout {
@@ -2384,7 +2395,7 @@ export component MainWindow inherits Window {
                         visible: index < root.offered;
                         height: self.visible ? 48px : 0px;
                         border-radius: min(Theme.radius, 10px);
-                        background: index == root.suggested || offer-touch.has-hover ? Theme.pressed : transparent;
+                        background: index == root.offer-pick || offer-touch.has-hover ? Theme.pressed : transparent;
                         accessible-role: button;
                         accessible-label: offer.title;
                         offer-touch := TouchArea {
@@ -2422,7 +2433,7 @@ export component MainWindow inherits Window {
                     if !root.is-blank(field.text): Rectangle {
                         height: 48px;
                         border-radius: min(Theme.radius, 10px);
-                        background: root.suggested == root.offered || search-touch.has-hover ? Theme.pressed : transparent;
+                        background: root.offer-pick == root.offered || search-touch.has-hover ? Theme.pressed : transparent;
                         accessible-role: button;
                         accessible-label: search-text.text;
                         search-touch := TouchArea {
@@ -3697,8 +3708,8 @@ export component MainWindow inherits Window {
                 accepted => {
                     if !root.asking {
                         root.do-submit();
-                    } else if root.offers > 0 {
-                        root.take(min(root.suggested, root.offers - 1));
+                    } else if root.offer-pick >= 0 {
+                        root.take(root.offer-pick);
                     }
                 }
                 edited => { root.offer(); }
