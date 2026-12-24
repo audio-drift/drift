@@ -2267,6 +2267,30 @@ export component MainWindow inherits Window {
                 // The widest line at 100 px says how large the letters may be.
                 property <length> letters: min(280px, 100px * (self.across / max(1px, measure.preferred-width)),
                     (root.height - 128px - self.top) / (max(1, root.poster-lines.length) * 0.9));
+                // The position comes in whole seconds, which on large letters are jumps of several pixels. In between
+                // it goes on by the clock, up to the next second and no further, as the track may have stalled.
+                property <float> at: 0;
+                property <duration> since;
+                property <float> played: root.duration > 0 ? clamp(self.at / root.duration, 0, 1) : 0;
+                property <float> position: root.position;
+                property <bool> playing: root.playing;
+
+                function follow() {
+                    self.at = root.position;
+                    self.since = animation-tick();
+                }
+                init => { self.follow(); }
+                changed position => { self.follow(); }
+                changed playing => {
+                    // On from where it paused within the second.
+                    self.since = animation-tick() - (self.at - root.position) * 1s;
+                }
+                Timer {
+                    // About a pixel at a time, as `across` is the widest line: more often would draw the same again.
+                    interval: clamp(root.duration * 1s * (1phx / max(1px, poster.across * root.poster-lines.length)), 33ms, 1s);
+                    running: root.playing && root.duration > 0 && root.showing-track && !root.field-shown;
+                    triggered => { poster.at = root.position + clamp((animation-tick() - poster.since) / 1s, 0, 1); }
+                }
 
                 measure := VerticalLayout {
                     x: 0;
@@ -2281,7 +2305,7 @@ export component MainWindow inherits Window {
                 }
 
                 for line[index] in root.poster-lines: Rectangle {
-                    property <float> filled: line.to > line.from ? clamp((root.played - line.from) / (line.to - line.from), 0, 1) : 0;
+                    property <float> filled: line.to > line.from ? clamp((poster.played - line.from) / (line.to - line.from), 0, 1) : 0;
 
                     x: 36px;
                     y: poster.top + index * self.height;

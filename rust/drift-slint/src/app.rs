@@ -2560,6 +2560,48 @@ mod tests {
     }
 
     #[test]
+    fn the_posters_letters_fill_between_the_seconds() {
+        let screen = alone(WindowLayout::Poster);
+        let window = &screen.window;
+        // A letter a second.
+        let changed = changed::POSITION | changed::DURATION | changed::PLAYING;
+        let at = |position, playing| Snapshot { position, duration: 14, playing, changed, ..Snapshot::default() };
+        let place = screen.find("NORTHERN").expect("the first word");
+        let fill = window.global::<Theme>().get_progress().to_argb_u8();
+        // How far the colour has got, in pixels.
+        let filled = || {
+            let shot = window.window().take_snapshot().expect("a picture");
+            let width = shot.width() as usize;
+            let rows = shot.as_slice().chunks(width).take(place.max_y() as usize).skip(place.min_y() as usize);
+            let is_filled =
+                |pixel: &slint::Rgba8Pixel| (pixel.r, pixel.g, pixel.b) == (fill.red, fill.green, fill.blue);
+            rows.filter_map(|row| row.iter().rposition(is_filled)).max().unwrap_or(0)
+        };
+        let after = |ms: u64| {
+            (0..ms / 50).for_each(|_| screen.wait(50));
+            filled()
+        };
+        screen.hear(&at(2, true));
+        let start = filled();
+        let (half, most) = (after(500), after(400));
+        assert!(start < half && half < most, "{start} {half} {most}");
+        // It waits for the next second, and goes on from there without a step back.
+        let (end, stalled) = (after(200), after(3000));
+        assert_eq!(end, stalled);
+        screen.hear(&at(3, true));
+        assert!(filled().abs_diff(end) <= 1);
+        // A pause holds it within the second, and it goes on from there.
+        let paused = after(500);
+        screen.hear(&at(3, false));
+        assert_eq!(after(2000), paused);
+        screen.hear(&at(3, true));
+        assert!(after(100).abs_diff(paused) < 15 && after(300) > paused);
+        // A seek shows at once, back too.
+        screen.hear(&at(1, true));
+        assert!(filled() < start);
+    }
+
+    #[test]
     fn a_long_title_has_four_lines_on_the_poster() {
         let text = |title: &str| poster_lines(title).iter().map(|line| line.text.to_string()).collect::<Vec<_>>();
         assert_eq!(text("Second  Sunrise"), ["SECOND", "SUNRISE"]);
