@@ -193,7 +193,8 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     );
     // Hyprland's rounding comes from hyprctl, which may take a moment; the window doesn't wait.
     let rounding = || {
-        let look = theme::Look { accent: theme::accent(), radius: theme::rounding().unwrap_or(0) };
+        let look =
+            theme::Look { accent: theme::accent(), radius: theme::rounding().unwrap_or_else(theme::default_radius) };
         post(move |app| app.set_look(look));
     };
     std::thread::spawn(rounding);

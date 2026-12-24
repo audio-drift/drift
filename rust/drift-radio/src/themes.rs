@@ -86,7 +86,7 @@ const EXAMPLE: &str = r#"/* My theme */
   --accent: #4fc3f7;          /* or auto: the system's accent */
   --accent-text: auto;        /* text on accent buttons; auto picks black or white */
   --error: #ff6b6b;
-  --radius: 8px;              /* corners; auto follows Hyprland */
+  --radius: 8px;              /* corners; auto follows Hyprland, 8px elsewhere */
   --background-image: none;   /* none, cover (the track's cover), or url("~/Pictures/sea.jpg") */
   --background-blur: 24px;
   --background-dim: 60%;      /* how much of the background colour lies over the picture */

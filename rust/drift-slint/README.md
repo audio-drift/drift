@@ -15,10 +15,13 @@ over the Qt app's settings, and a Qt Drift updates itself to it.
   mpv's IPC. Its tests (`engine_tests.rs`) are `tests/drift_tests.cpp`'s, on a
   fake `Io`. The window gets snapshots with `changed` bits, so a playing
   track's tick copies a position and nothing else.
-- **The window** (`ui/main.slint`, `src/app.rs`): the same layout, keys
-  (`?` for the list, including Russian layout keys), tabs, up next, the
-  genre grid, the help overlay and the update banner, in Omarchy's accent and
-  Hyprland's rounding, both followed live, and in the language of
+- **The window** (`ui/main.slint`, `src/app.rs`): the Qt app's keys (`?` for
+  the list, including Russian layout keys) in two layouts, picked in
+  Settings: the track on top with tabs under it (the default), or a menu
+  on the left, the player along the bottom and a page between them (Home, Up
+  next, Liked, an artist's card or the search's results), a Settings panel, the
+  help overlay and the update banner, in Omarchy's accent and Hyprland's
+  rounding, both followed live, and in the language of
   `~/.config/omarchy/language` (the `drift-radio/i18n` catalogs, built in),
   also followed live. Closing it while a track plays drops the whole window
   (and `malloc_trim`s) and keeps the radio; it comes back from a second
