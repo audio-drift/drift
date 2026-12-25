@@ -3,8 +3,8 @@
 // page. The Spotify-like one is laid out as music players usually are: the menu on the left
 // (icons alone in a narrow window), the player along the bottom, and between
 // them the search field, the error, crash and update lines, and one page: Home
-// (the liked songs played most, and the moods and genres), Up next, the liked
-// artists and songs, an artist's card or the search's results; the undo bar
+// (what played last, the liked songs played most and the liked artists), Up
+// next, the liked artists and songs, an artist's card or the search's results; the undo bar
 // over those, and the settings and the shortcuts over everything. The other
 // three (`staged`) show the track alone, over the background picture: Quiet its
 // name, Poster its name in letters that fill as it plays, One line a question to
@@ -29,10 +29,9 @@ export struct PosterLine {
     to: float,
 }
 
-// What the one line offers: a liked song, or a mood or genre when `id` is empty.
+// A liked song the one line offers.
 export struct Suggestion {
     id: string,
-    genre: int,
     title: string,
     details: string,
     has-cover: bool,
@@ -61,12 +60,14 @@ export struct UpRow {
     cover: image,
 }
 
-// A liked song on Home, or a release or an artist on an artist's card.
+// A liked song or what played last on Home, or a release or an artist on an artist's card.
 export struct HomeSong {
     id: string,
     title: string,
     // Or a release's year, or how many listen to the artist.
     artist: string,
+    // "Playlist", "Album", "Artist" or "Radio" for what isn't a song on Home, to be translated.
+    kind: string,
     has-cover: bool,
     cover: image,
 }
@@ -90,11 +91,6 @@ export struct LikedRow {
     first-artist: int,
 }
 
-export struct GenreButton {
-    title: string,
-    index: int,
-}
-
 // A theme on the settings' list, with the colours its swatch is drawn in.
 export struct ThemeCard {
     id: string,
@@ -104,11 +100,6 @@ export struct ThemeCard {
     accent: color,
     text: color,
     text-muted: color,
-}
-
-export struct GenreSection {
-    title: string,
-    genres: [GenreButton],
 }
 
 // The theme's colours (drift-radio's themes.rs), with the system's accent and
@@ -984,44 +975,6 @@ component TwoLines inherits VerticalLayout {
     }
 }
 
-// A mood or genre, with a stripe of a colour of its own.
-component GenreTile inherits Rectangle {
-    in property <string> text;
-    in property <bool> current;
-    in property <float> hue;
-    callback clicked;
-
-    height: 44px;
-    border-radius: min(Theme.radius, 6px);
-    background: touch.pressed ? Theme.control-hover.brighter(0.2) : touch.has-hover ? Theme.control-hover : Theme.control;
-    accessible-role: button;
-    accessible-label: root.text;
-
-    Rectangle {
-        x: 0;
-        width: 5px;
-        border-top-left-radius: parent.border-radius;
-        border-bottom-left-radius: parent.border-radius;
-        background: hsv(root.hue, 0.6, Theme.light ? 0.8 : 0.9);
-    }
-    Text {
-        x: 17px;
-        width: root.width - self.x - 8px;
-        height: 100%;
-        text: root.text;
-        font-weight: 500;
-        color: root.current ? Theme.accent : Theme.text;
-        vertical-alignment: center;
-        overflow: elide;
-        accessible-role: none;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 // A song's artists, each name of which opens that artist's card. Only the names take presses, not the rest of the line.
 // Without room for all of them each gives some, so that every one can still be pressed.
 component ArtistLinks inherits Rectangle {
@@ -1085,13 +1038,15 @@ component ArtistLinks inherits Rectangle {
     }
 }
 
-// A liked song on Home, to play endless radio like it, a release or an artist on an artist's card, or a liked artist.
+// A liked song on Home, to play endless radio like it, what played last there, a release or an artist on an artist's
+// card, or a liked artist.
 component HomeCard inherits Rectangle {
     in property <HomeSong> song;
     // It is the one playing.
     in property <bool> current;
-    // An artist, whose card opens, rather than something to play.
+    // An artist, whose card opens unless it is said to play.
     in property <bool> person;
+    in property <bool> plays: !root.person;
     // As the classic layout has it: a small cover, and nothing behind it.
     in property <bool> plain;
     // The songs have just changed places, and a press now was meant for the one that was here before.
@@ -1101,13 +1056,14 @@ component HomeCard inherits Rectangle {
 
     // Empty for a press that does nothing.
     property <string> pressed-song;
+    property <string> details: root.song.kind != "" ? Tr.tr(root.song.kind) : root.song.artist;
 
     height: 48px;
     border-radius: min(Theme.radius, root.plain ? 4px : 6px);
     clip: true;
     background: root.plain ? (touch.has-hover ? Theme.hover-soft : transparent) : touch.has-hover ? Theme.control-hover : Theme.card;
     accessible-role: button;
-    accessible-label: root.song.artist != "" ? root.song.title + ", " + root.song.artist : root.song.title;
+    accessible-label: root.details != "" ? root.song.title + ", " + root.details : root.song.title;
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -1137,13 +1093,13 @@ component HomeCard inherits Rectangle {
                 outline: root.person && !root.plain ? Icons.artist : "";
                 has-cover: root.song.has-cover;
                 cover: root.song.cover;
-                playable: touch.has-hover && !root.person && !root.plain;
+                playable: touch.has-hover && root.plays && !root.plain;
             }
         }
         TwoLines {
             horizontal-stretch: 1;
             title: root.song.title;
-            details: root.song.artist;
+            details: root.details;
             current: root.current && !root.plain;
         }
     }
@@ -1533,8 +1489,9 @@ export component MainWindow inherits Window {
     in property <[LikedRow]> likes;
     in property <[HomeSong]> liked-artists;
     in property <bool> has-likes;
-    // Those played most, on Home.
+    // Those played most, on Home, and what the radio was started from last.
     in property <[HomeSong]> most-played;
+    in property <[HomeSong]> recents;
     in property <string> status;
     in property <string> error;
     in property <bool> playing;
@@ -1570,8 +1527,6 @@ export component MainWindow inherits Window {
     in property <[HomeSong]> card-releases;
     in property <[HomeSong]> card-similar;
     in property <[UpRow]> upcoming;
-    in property <[GenreSection]> genres;
-    in property <bool> loading-genres;
     // Discord, the updater and the platform.
     in property <bool> discord: true;
     in property <string> update-version;
@@ -1629,7 +1584,6 @@ export component MainWindow inherits Window {
     callback open-home;
     // The liked songs show, and their covers are wanted.
     callback open-liked;
-    callback play-genre(int);
     callback play-queued(int);
     // A song in Up next, by its id and the row it is on.
     callback play-next(string, int);
@@ -1645,6 +1599,9 @@ export component MainWindow inherits Window {
     callback unlike(string);
     callback play-likes;
     callback play-liked(string);
+    // A liked artist, by the page's id, and something from `recents`, by its id there.
+    callback play-liked-artist(string);
+    callback play-recent(string);
     callback seek(int);
     callback seek-to(int);
     callback change-volume(int);
@@ -1803,7 +1760,7 @@ export component MainWindow inherits Window {
         field.select-all();
     }
 
-    // The keyboard is in the one line: what it offers, and the moods and the covers for that.
+    // The keyboard is in the one line: what it offers, and the covers for that.
     function start-asking() {
         root.open-home();
         root.offer();
@@ -1823,11 +1780,7 @@ export component MainWindow inherits Window {
             root.do-submit();
             return;
         }
-        if root.suggestions[index].id != "" {
-            root.play-liked(root.suggestions[index].id);
-        } else {
-            root.play-genre(root.suggestions[index].genre);
-        }
+        root.play-liked(root.suggestions[index].id);
         root.open-playing();
     }
 
@@ -1970,8 +1923,8 @@ export component MainWindow inherits Window {
         }
     }
 
-    // The moods and genres came, and on Home moved what was there.
-    public function genres-changed() {
+    // Something else played last, which on Home moves what is there.
+    public function recents-moved() {
         if root.showing-home {
             root.hold-content();
         }
@@ -2433,7 +2386,6 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 SmallCover {
-                                    outline: offer.id == "" ? Icons.play : "";
                                     has-cover: offer.has-cover;
                                     cover: offer.cover;
                                 }
@@ -2446,7 +2398,7 @@ export component MainWindow inherits Window {
                             }
                             Label {
                                 max-width: 40% * parent.width;
-                                text: offer.id == "" ? Tr.tr("Mood or genre") : offer.details;
+                                text: offer.details;
                                 font-size: 13px;
                                 color: Theme.text-muted;
                                 overflow: elide;
@@ -2998,7 +2950,7 @@ export component MainWindow inherits Window {
                             color: Theme.text-muted;
                             overflow: elide;
                         }
-                        // The three playlists that match best, together, as one of the moods and genres.
+                        // The three playlists that match best, together, as a genre.
                         if root.showing-playlists: Button {
                             flat: true;
                             highlighted: true;
@@ -3091,9 +3043,6 @@ export component MainWindow inherits Window {
                     content-height: home-list.preferred-height;
 
                     home-list := VerticalLayout {
-                        // As many as fit.
-                        property <int> genres-across: max(3, floor((root.room + 8px) / 178px));
-
                         width: parent.width;
                         alignment: start;
                         spacing: root.classic ? 8px : 16px;
@@ -3103,6 +3052,35 @@ export component MainWindow inherits Window {
                             text: Tr.tr("Paste a playlist link or search for a song");
                             wrap: word-wrap;
                             font-size: 17px;
+                        }
+
+                        if root.recents.length > 0: VerticalLayout {
+                            spacing: root.classic ? 2px : 6px;
+
+                            Label {
+                                // As high as the next heading, which has buttons.
+                                height: 28px;
+                                text: Tr.tr("Jump back in");
+                                font-size: root.classic ? 15px : 16px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: ceil(root.recents.length / root.tiles-across) * 56px - 8px;
+                                for recent[index] in root.recents: HomeCard {
+                                    x: mod(index, root.tiles-across) * (self.width + 8px);
+                                    y: floor(index / root.tiles-across) * 56px;
+                                    width: root.tile-width;
+                                    plain: root.classic;
+                                    song: recent;
+                                    current: recent.id == root.track-id;
+                                    clicked(id) => {
+                                        root.play-recent(id);
+                                        root.open-playing();
+                                    }
+                                }
+                            }
                         }
 
                         if root.most-played.length == 0: Label {
@@ -3164,70 +3142,35 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        VerticalLayout {
+                        if root.liked-artists.length > 0: VerticalLayout {
+                            // As many as the songs over them; the rest are on the Liked page.
+                            property <int> shown: min(root.liked-artists.length, 8);
+
                             spacing: root.classic ? 2px : 6px;
 
-                            HorizontalLayout {
-                                padding-right: root.classic ? 0px : 14px;
-                                spacing: 12px;
-                                Label {
-                                    text: Tr.tr("Moods and genres");
-                                    font-size: root.classic ? 15px : 16px;
-                                    font-weight: 600;
-                                }
-                                // On this line, so that it moves nothing as it comes and goes.
-                                Label {
-                                    horizontal-stretch: 1;
-                                    text: root.loading-genres ? Tr.tr("Loading moods and genres…") : "";
-                                    horizontal-alignment: right;
-                                    font-size: 13px;
-                                    color: Theme.text-faint;
-                                    overflow: elide;
-                                }
-                            }
-
-                            for section[nth] in root.genres: VerticalLayout {
-                                spacing: root.classic ? 4px : 6px;
-                                padding-bottom: root.classic ? 14px : 10px;
-                                Label {
-                                    text: section.title;
-                                    font-size: 13px;
-                                    color: Theme.text-muted;
-                                }
-                                if root.classic: FlexboxLayout {
-                                    spacing: 6px;
-                                    for genre in section.genres: Button {
-                                        text: genre.title;
-                                        highlighted: genre.title == root.genre;
-                                        clicked => {
-                                            root.play-genre(genre.index);
-                                            root.open-playing();
-                                        }
-                                    }
-                                }
-                                if !root.classic: Rectangle {
-                                    height: ceil(section.genres.length / home-list.genres-across) * 52px - 8px;
-                                    for genre[index] in section.genres: GenreTile {
-                                        x: mod(index, home-list.genres-across) * (self.width + 8px);
-                                        y: floor(index / home-list.genres-across) * 52px;
-                                        width: (root.room - (home-list.genres-across - 1) * 8px) / home-list.genres-across;
-                                        text: genre.title;
-                                        current: genre.title == root.genre;
-                                        // Neighbours, across and down, are far apart on the colour wheel.
-                                        hue: mod(index * 47 + nth * 20, 360);
-                                        clicked => {
-                                            root.play-genre(genre.index);
-                                            root.open-playing();
-                                        }
-                                    }
-                                }
-                            }
-
                             Label {
-                                text: Tr.tr("Any other genre: search for it and open Playlists.");
-                                wrap: word-wrap;
-                                font-size: 13px;
-                                color: Theme.text-faint;
+                                height: 28px;
+                                text: Tr.tr("Your artists");
+                                font-size: root.classic ? 15px : 16px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: ceil(parent.shown / root.tiles-across) * 56px - 8px;
+                                for index in parent.shown: HomeCard {
+                                    x: mod(index, root.tiles-across) * (self.width + 8px);
+                                    y: floor(index / root.tiles-across) * 56px;
+                                    width: root.tile-width;
+                                    person: true;
+                                    plays: true;
+                                    plain: root.classic;
+                                    song: root.liked-artists[index];
+                                    clicked(id) => {
+                                        root.play-liked-artist(id);
+                                        root.open-playing();
+                                    }
+                                }
                             }
                         }
                     }
@@ -4322,7 +4265,7 @@ export component MainWindow inherits Window {
                         }
                         Row {
                             KeyLabel { text: "G"; }
-                            Label { text: Tr.tr("Home: your most played, moods and genres"); }
+                            Label { text: Tr.tr("Home: what played last, your songs and artists"); }
                         }
                         Row {
                             KeyLabel { text: "Enter"; }

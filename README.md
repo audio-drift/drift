@@ -11,11 +11,6 @@ Or type a song name instead of a link: Drift searches YouTube Music, and the
 song you pick starts an endless radio of similar songs that keeps moving from
 one related mix to the next. A link to a single song starts the same radio from it.
 
-Or, on Home (G), pick one of YouTube Music's moods or genres, such as Chill,
-Workout or Rock: songs from a few of its curated playlists take turns, each
-followed by a couple of tracks from its radio, so the stream stays in the mood.
-The list joins the catalog for where you are with the US one, and
-adds genres YouTube Music doesn't list, such as phonk, shoegaze and city pop.
 A search finds playlists as well as songs: under Playlists (← → switch), pick
 one and its songs lead the radio, or play "Radio from all of them" for the
 three that match best, which makes any word, such as soundcloud or 90s
@@ -38,8 +33,8 @@ keys are the same.
 - Poster: the name in letters as large as fit, which fill as the track plays. A
   click on a letter goes to that part of the track.
 - One line: a question. A click on it, or `/`, offers the liked songs played most;
-  type to narrow them down, with moods and genres among them, or to search YouTube
-  Music. The arrows pick, Enter plays.
+  type to narrow them down, or to search YouTube Music. The arrows pick, Enter
+  plays.
 
 In these three the button in the corner opens the menu, and Esc goes to Up next
 and back. A theme's picture or the track's cover as the background suits them.
@@ -58,14 +53,20 @@ release plays its songs in order and then radio like them, and a song starts
 endless radio like it. A search finds artists too, under Artists.
 
 The heart on an artist's card likes the artist: they come first under Liked,
-and a click opens their card again. They are kept in `artists.json`, beside
-`likes.json`, and change nothing in what the radio picks.
+and a click opens their card again. On Home a click plays them. They are kept in
+`artists.json`, beside `likes.json`, and change nothing in what the radio picks.
 
-Drift opens on Home, with up to eight liked songs, those played most first: a
-click starts endless radio like one, and "Play all" is the radio from all of
-them. A liked song counts as played once half of it, or four minutes, has been
-heard, and repeating it (R) adds nothing more. The counts stay on your computer
-with the likes and are sent nowhere.
+Drift opens on Home. "Jump back in" has the last eight things you started: songs,
+playlists, albums, artists and the radios from a search. A click starts one again.
+The list is kept in `recent.json`, beside `likes.json`, and is sent nowhere; to
+clear it, quit Drift and delete that file.
+
+Under it are up to eight liked songs, those played most first: a click starts
+endless radio like one, and "Play all" is the radio from all of them. A liked
+song counts as played once half of it, or four minutes, has been heard, and
+repeating it (R) adds nothing more. The counts stay on your computer with the
+likes and are sent nowhere. Last come up to eight liked artists, the newest
+first.
 
 Up next can be shaped without stopping the music: with the mouse over a song,
 the arrow plays it next, the heart likes it and the cross takes it out this
@@ -92,7 +93,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
 | / or Ctrl+F | Search or change playlist (Ctrl+L too) |
-| G | Home: your most played, moods and genres |
+| G | Home: what played last, your songs and artists |
 | Esc | Close the artist or the search results, go to Up next, leave the field |
 | D | Show the track in Discord, on by default |
 | S | Sign in to YouTube through a browser, for Premium quality; again for the next browser, then off |

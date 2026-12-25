@@ -4,7 +4,7 @@ version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Drift's radio core in safe Rust: YouTube Music parsers, song keys, links, genres and the seed/queue state machine."
+description = "Drift's radio core in safe Rust: YouTube Music parsers, song keys, links and the seed/queue state machine."
 publish = false
 
 [dependencies]
@@ -14,7 +14,6 @@ serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 # big-int-as-float: integers past u64 become doubles, as in Qt, rather than an error.
 simd-json = { version = "0.19", default-features = false, features = ["swar-number-parsing", "runtime-detection", "big-int-as-float"] }
-unicode-case-mapping = "1"
 
 [dev-dependencies]
 proptest = "1"

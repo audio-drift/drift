@@ -8,9 +8,8 @@ over the Qt app's settings, and a Qt Drift updates itself to it.
 
 - **The radio** (`drift-radio/src/engine.rs`): a port of `backend.cpp` on a
   thread of its own: playlists through yt-dlp, mixes, search with its playlist
-  and artist tabs, artists' cards, moods and genres in the UI language with
-  Drift's own after them, any search as a genre, playlists as genres, chain
-  mode, dislikes, history and `previous()`, the stream prefetch, resuming at
+  and artist tabs, artists' cards, any search as a genre, playlists as genres,
+  what Home starts again, chain mode, dislikes, history and `previous()`, the stream prefetch, resuming at
   launch where the last track stopped, the volume and loudness leveling over
   mpv's IPC. Its tests (`engine_tests.rs`) are `tests/drift_tests.cpp`'s, on a
   fake `Io`. The window gets snapshots with `changed` bits, so a playing

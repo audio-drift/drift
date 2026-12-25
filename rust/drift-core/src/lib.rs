@@ -6,7 +6,6 @@
 //! - [`parse`]: the YouTube Music (`youtubei/v1/next`, `/search`, `/browse`)
 //!   and yt-dlp (`--flat-playlist -J`) response parsers;
 //! - [`text`]: song keys, `drift://` links, clock strings;
-//! - [`genres`]: merging several regions' mood and genre catalogs;
 //! - [`queue`]: the seed and queue state machine that keeps the radio
 //!   close to the playlist's taste without repeating itself.
 //!
@@ -29,8 +28,6 @@
 #![warn(missing_docs)]
 
 pub mod document;
-pub mod fold;
-pub mod genres;
 pub mod model;
 pub mod node;
 pub mod parse;
@@ -40,11 +37,10 @@ pub mod simd;
 pub mod text;
 pub mod walk;
 
-pub use genres::merge_genres;
 pub use model::{Artist, Genre, Playlist, Tile, Track};
 pub use parse::{
-    parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio,
-    parse_search, parse_track_artists,
+    parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_playlist_title, parse_playlists,
+    parse_radio, parse_search, parse_track_artists,
 };
 pub use queue::{AddRadio, CHAIN_EMPTY_MIXES, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};

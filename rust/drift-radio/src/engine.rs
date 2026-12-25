@@ -21,7 +21,7 @@ use drift_core::{
 use serde_json::{Value, json};
 
 use crate::i18n::{I18n, arg};
-use crate::likes::{LikedArtists, Likes};
+use crate::likes::{LikedArtists, Likes, Recent, Recents};
 use crate::mpv::{self, Failure};
 use crate::net::Request;
 use crate::settings;
@@ -29,35 +29,14 @@ use crate::tools::{self, Outcome};
 
 /// Fetch more radio once fewer tracks than this are waiting.
 const LOW_WATER: usize = 5;
-/// Curated playlists of a mood or genre whose songs lead its radio.
+/// Playlists of a genre whose songs lead its radio.
 const GENRE_PLAYLISTS: usize = 3;
-/// YouTube Music lists the moods and genres popular where the user is; these countries' are added.
-const REGIONS: &[&str] = &["US"];
 /// YouTube Music's search filters: its own playlists, users' playlists, both, songs, and artists.
 const FEATURED_PLAYLISTS: &str = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
 const COMMUNITY_PLAYLISTS: &str = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
 const ALL_PLAYLISTS: &str = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
 const SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 const ARTISTS: &str = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D";
-/// Genres YouTube Music's catalog doesn't have, played from a search for their playlists.
-pub const MORE_GENRES: &[(&str, &str)] = &[
-    ("Phonk", "phonk"),
-    ("Synthwave", "synthwave"),
-    ("Lo-fi", "lofi hip hop"),
-    ("Vaporwave", "vaporwave"),
-    ("Drum & bass", "drum and bass"),
-    ("Techno", "techno"),
-    ("Trip-hop", "trip hop"),
-    ("Ambient", "ambient"),
-    ("Shoegaze", "shoegaze"),
-    ("Post-punk", "post-punk"),
-    ("Emo", "emo"),
-    ("Hyperpop", "hyperpop"),
-    ("City pop", "city pop"),
-    ("Bossa nova", "bossa nova"),
-    ("Russian rock", "русский рок"),
-    ("Russian hip-hop", "русский рэп"),
-];
 /// How often Drift's own yt-dlp (Windows') is updated, while a track plays: YouTube's changes
 /// break older ones every few weeks.
 const YTDLP_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -103,8 +82,6 @@ pub const PHOTO: u32 = 240;
 
 /// Pictures fetched at once: someone may have liked a great many artists.
 const PICTURES_AT_ONCE: usize = 24;
-/// Says in the `last/genre` setting that its playlist is an album.
-const ALBUM: &str = "album";
 /// What the window says while the track waits for YouTube to be reached.
 const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
 /// The setting with the ids of the album's songs still in Up next, in its order.
@@ -117,11 +94,6 @@ const NORMALIZE: &str = "dynaudnorm=r=0.15";
 /// mpv's `loop-file` for repeating the track or not.
 fn loop_file(repeat: bool) -> &'static str {
     if repeat { "inf" } else { "no" }
-}
-
-/// The genre has a name and something to load its playlists from: a catalog page, a search or one playlist.
-fn playable(genre: &Genre) -> bool {
-    !genre.title.is_empty() && !(genre.params.is_empty() && genre.query.is_empty() && genre.playlist.is_empty())
 }
 
 /// The page of the artist with this name, empty if there is none: the one named so, or whose name it is a part of, as
@@ -152,7 +124,7 @@ pub enum Command {
     ClearResults,
     /// Endless radio of songs like this search result.
     PlaySimilar(usize),
-    /// Home shows, so what it lacks is fetched: the moods and genres, and covers that failed before.
+    /// Home shows, so the covers of its songs that couldn't be fetched before are asked for again.
     OpenHome,
     /// The liked songs show, so their covers are wanted from now on.
     OpenLiked,
@@ -177,8 +149,6 @@ pub enum Command {
     PlayArtistSong(String),
     /// This release on the card, by its id: its songs in order, then radio from them.
     PlayRelease(String),
-    /// Endless radio of a mood or genre, by its index in [`Snapshot::genres`].
-    PlayGenre(usize),
     /// The radio of a track known only by its id, as a `drift://` link gives it.
     PlayId(String),
     /// Plays the track the last run ended on, from where it stopped.
@@ -203,6 +173,10 @@ pub enum Command {
     PlayLikes,
     /// Endless radio of songs like this liked one, by its id.
     PlayLiked(String),
+    /// Endless radio of a liked artist, by the id of the page.
+    PlayLikedArtist(String),
+    /// Starts one of [`Snapshot::recents`] again, by its [`Recent::key`].
+    PlayRecent(String),
     /// Plays this track from Up next and rebuilds Up next from its radio.
     PlayQueued(usize),
     /// Moves this song in Up next to the top, by its id and the row it was drawn on.
@@ -230,19 +204,10 @@ pub enum Command {
     /// Signs in to YouTube with the cookies of the next browser found, or of none after the
     /// last, so a Premium account plays in its quality.
     NextBrowser,
-    /// The language moods and genres are named in.
+    /// The language artists are named in.
     SetLanguage(String),
     /// Plays a file or URL straight in mpv, outside the radio (`--play`, for measuring).
     PlayUrl(String),
-}
-
-/// A section of moods and genres, each with its index for [`Command::PlayGenre`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GenreSection {
-    /// "Moods & moments", "Genres", "More genres".
-    pub title: String,
-    /// Each genre's name and index.
-    pub genres: Vec<(String, usize)>,
 }
 
 /// Which parts of a [`Snapshot`] changed since the one before, as `Backend`'s signals.
@@ -265,9 +230,9 @@ pub mod changed {
     pub const STATUS: u32 = 1 << 7;
     /// The error line.
     pub const ERROR: u32 = 1 << 8;
-    /// The moods and genres, or their loading.
-    pub const GENRES: u32 = 1 << 9;
-    /// The mood or genre playing, or whether the liked songs are.
+    /// What the radio was started from last.
+    pub const RECENTS: u32 = 1 << 9;
+    /// The genre playing, or whether the liked songs are.
     pub const GENRE: u32 = 1 << 10;
     /// Loudness leveling.
     pub const NORMALIZE: u32 = 1 << 11;
@@ -348,11 +313,9 @@ pub struct Snapshot {
     pub pictures: Arc<Pictures>,
     /// The search the results are for.
     pub query: String,
-    /// The catalog's sections, then Drift's own.
-    pub genres: Arc<Vec<GenreSection>>,
-    /// The catalog is loading.
-    pub loading_genres: bool,
-    /// The mood or genre the radio plays, empty for a playlist or a song.
+    /// What the radio was started from last, the latest first.
+    pub recents: Arc<Vec<Recent>>,
+    /// The genre, artist or album the radio plays, empty for a playlist's link or a song.
     pub genre: String,
     /// The liked songs, the newest like first.
     pub likes: Arc<Vec<Track>>,
@@ -370,8 +333,8 @@ pub struct Snapshot {
     pub chain: bool,
     /// The current track's cover and its id.
     pub cover: Option<(String, Arc<Cover>)>,
-    /// Small covers of the songs in Up next and of [`most_played`](Self::most_played), by video id,
-    /// while the full window shows.
+    /// Small covers of the songs in Up next, of [`recents`](Self::recents) and of
+    /// [`most_played`](Self::most_played), by video id, while the full window shows.
     pub row_covers: Arc<HashMap<String, Arc<Cover>>>,
     /// "Opus 256 kbps": the current track's stream, empty if mpv found it itself.
     pub quality: String,
@@ -550,6 +513,8 @@ enum YtdlpStage {
 enum GenreStage {
     /// The page or search listing its playlists; `community` for users' playlists.
     Page { community: bool },
+    /// The artist's page, which names the playlist.
+    Artist,
     /// One of its playlists' songs.
     Playlist,
 }
@@ -573,6 +538,8 @@ struct Kept {
     /// The song whose mix was being looked up.
     mix_seed: Option<Track>,
     waiting: bool,
+    /// The song picked that had yet to play.
+    picked: String,
 }
 
 /// How much of the current track was heard since it started.
@@ -633,15 +600,8 @@ pub struct Backend<I: Io> {
     playlist_search_request: Option<u64>,
     artist_search_request: Option<u64>,
     artist_request: Option<(u64, ArtistStage)>,
-    genres_request: Option<u64>,
     genre_request: Option<(u64, GenreStage)>,
 
-    genres: Vec<Genre>,
-    catalog_regions: Vec<String>,
-    catalog_region: String,
-    catalog: Vec<Genre>,
-    /// A region's moods couldn't be loaded, so `genres` may be only a part.
-    catalog_failed: bool,
     query: String,
     language: String,
     genre: Genre,
@@ -652,6 +612,10 @@ pub struct Backend<I: Io> {
     most_played: Arc<Vec<Track>>,
     /// The liked songs lead the radio.
     likes_radio: bool,
+    /// What Home offers to start again.
+    recents: Recents,
+    /// The song picked to start this radio, by its id, until it is among them.
+    picked: String,
     results: Vec<Track>,
     playlists: Vec<Playlist>,
     artists: Vec<Tile>,
@@ -812,13 +776,7 @@ impl<I: Io> Backend<I> {
             playlist_search_request: None,
             artist_search_request: None,
             artist_request: None,
-            genres_request: None,
             genre_request: None,
-            genres: Vec::new(),
-            catalog_regions: Vec::new(),
-            catalog_region: String::new(),
-            catalog: Vec::new(),
-            catalog_failed: false,
             query: String::new(),
             language: String::new(),
             genre: Genre::default(),
@@ -827,6 +785,8 @@ impl<I: Io> Backend<I> {
             likes: Likes::in_memory(),
             most_played: Arc::default(),
             likes_radio: false,
+            recents: Recents::default(),
+            picked: String::new(),
             results: Vec::new(),
             playlists: Vec::new(),
             artists: Vec::new(),
@@ -927,6 +887,45 @@ impl<I: Io> Backend<I> {
     pub fn set_liked_artists(&mut self, artists: LikedArtists) {
         self.liked_artists = artists;
         self.liked_artists_changed();
+    }
+
+    /// What the radio was started from last, as its file left it; without this there is nothing, and it is never saved.
+    pub fn set_recents(&mut self, recents: Recents) {
+        self.recents = recents;
+        self.recents_changed();
+    }
+
+    fn recents_changed(&mut self) {
+        self.emit(changed::RECENTS);
+        self.update_row_covers();
+    }
+
+    /// The radio was started from this, and it works.
+    fn remember(&mut self, recent: Recent) {
+        self.recents.add(recent);
+        self.recents_changed();
+    }
+
+    /// Remembers the song picked, once it plays and has its name, which one from a link lacks at first.
+    fn remember_picked(&mut self) {
+        let song = &self.current;
+        if self.position > 0 && !song.id.is_empty() && song.id == self.picked && !song.title.is_empty() {
+            self.picked.clear();
+            let track = Track { from_playlist: false, ..song.clone() };
+            self.remember(Recent { track, ..Recent::default() });
+        }
+    }
+
+    /// Starts something Home remembers again.
+    fn play_recent(&mut self, key: &str) {
+        let Some(Recent { track, link, genre }) = self.recents.get(key).cloned() else { return };
+        if !genre.title.is_empty() {
+            self.start_genre(genre);
+        } else if !link.is_empty() {
+            self.start(&link);
+        } else {
+            self.play_song(track);
+        }
     }
 
     fn liked_artists_changed(&mut self) {
@@ -1057,7 +1056,6 @@ impl<I: Io> Backend<I> {
             Command::PlayArtist => self.play_artist(),
             Command::PlayArtistSong(id) => self.play_artist_song(&id),
             Command::PlayRelease(id) => self.play_release(&id),
-            Command::PlayGenre(index) => self.play_genre(index),
             Command::PlayId(id) => self.play_id(&id),
             Command::Resume => self.resume(),
             Command::TogglePause => self.toggle_pause(),
@@ -1071,6 +1069,8 @@ impl<I: Io> Backend<I> {
             Command::Unlike(id) => self.unlike(&id),
             Command::PlayLikes => self.play_likes(),
             Command::PlayLiked(id) => self.play_liked(&id),
+            Command::PlayLikedArtist(id) => self.play_liked_artist(&id),
+            Command::PlayRecent(key) => self.play_recent(&key),
             Command::PlayQueued(index) => self.play_queued(index),
             Command::PlayNext(id, row) => self.move_to_top(&id, row),
             Command::LikeQueued(id) => self.like_queued(&id),
@@ -1091,7 +1091,7 @@ impl<I: Io> Backend<I> {
             Command::SetNormalize(on) => self.set_normalize(on),
             Command::SetRepeat(on) => self.set_repeat(on),
             Command::NextBrowser => self.next_browser(),
-            Command::SetLanguage(language) => self.set_language(&language),
+            Command::SetLanguage(language) => self.language = language,
             Command::PlayUrl(url) => {
                 self.current = Track::new(FILE, url.clone(), "");
                 self.awaiting_stream = false;
@@ -1134,6 +1134,7 @@ impl<I: Io> Backend<I> {
             if self.likes.name(&self.current) {
                 self.likes_changed();
             }
+            self.remember_picked();
             // Disliked before its name came, with nothing to go on to: undo plays it by its name. No UNDO,
             // which would offer it anew.
             if let Some(Undoable::Disliked { track, .. }) = &mut self.undo
@@ -1156,7 +1157,7 @@ impl<I: Io> Backend<I> {
         &self.error
     }
 
-    /// The mood or genre playing.
+    /// The genre, artist or album playing.
     pub fn genre(&self) -> &str {
         &self.genre.title
     }
@@ -1205,8 +1206,7 @@ impl<I: Io> Backend<I> {
                 Arc::new(self.pictures.clone())
             },
             query: self.query.clone(),
-            genres: if share(changed::GENRES) { Arc::clone(&previous.genres) } else { Arc::new(self.genre_sections()) },
-            loading_genres: self.genres_request.is_some(),
+            recents: Arc::clone(self.recents.list()),
             genre: self.genre.title.clone(),
             likes: Arc::clone(self.likes.tracks()),
             most_played: Arc::clone(&self.most_played),
@@ -1247,47 +1247,6 @@ impl<I: Io> Backend<I> {
         self.io.kill_resolve();
     }
 
-    /// The catalog's sections, then Drift's own, numbered on from the catalog's.
-    fn genre_sections(&self) -> Vec<GenreSection> {
-        let mut sections: Vec<GenreSection> = Vec::new();
-        for (index, genre) in self.genres.iter().enumerate() {
-            if sections.last().is_none_or(|s| s.title != genre.section) {
-                sections.push(GenreSection { title: genre.section.clone(), genres: Vec::new() });
-            }
-            if let Some(section) = sections.last_mut() {
-                section.genres.push((genre.title.clone(), index));
-            }
-        }
-        sections.push(GenreSection {
-            title: self.tr("More genres"),
-            genres: MORE_GENRES
-                .iter()
-                .enumerate()
-                .map(|(i, (title, _))| (self.tr(title), self.genres.len() + i))
-                .collect(),
-        });
-        sections
-    }
-
-    fn set_language(&mut self, language: &str) {
-        if language == self.language {
-            return;
-        }
-        self.language = language.to_owned();
-        if self.demo {
-            self.emit(changed::GENRES);
-            return;
-        }
-        let loaded = !self.genres.is_empty() || self.genres_request.is_some();
-        self.genres_request = None;
-        self.catalog.clear();
-        self.genres.clear();
-        self.emit(changed::GENRES);
-        if loaded {
-            self.load_genres();
-        }
-    }
-
     /// The songs that lead the radio in turn, as `Backend::setSeeds`.
     pub fn set_seeds(&mut self, seeds: Vec<Track>) {
         self.radio.set_seeds(seeds);
@@ -1325,6 +1284,7 @@ impl<I: Io> Backend<I> {
         self.load_failures = 0;
         self.waiting = false;
         self.resuming = false;
+        self.picked.clear();
         self.set_undo(None);
         self.set_error("", false);
         self.emit(changed::UPCOMING);
@@ -1342,6 +1302,7 @@ impl<I: Io> Backend<I> {
                 playlist_url: self.playlist_url.clone(),
                 mix_seed: self.mix_request.map(|_| self.mix_seed.clone()),
                 waiting: self.waiting,
+                picked: self.picked.clone(),
             });
         }
     }
@@ -1365,6 +1326,7 @@ impl<I: Io> Backend<I> {
         self.genre = kept.genre;
         self.likes_radio = kept.likes_radio;
         self.playlist_url = kept.playlist_url;
+        self.picked = kept.picked;
         self.resuming = false;
         // The track playing may have ended meanwhile.
         self.waiting |= kept.waiting;
@@ -1512,74 +1474,10 @@ impl<I: Io> Backend<I> {
     /// Asks for what Home couldn't get before. Its songs stay for days, so their covers get another try,
     /// while the queue's go by.
     fn open_home(&mut self) {
-        self.load_genres();
-        self.failed_covers.retain(|id| self.most_played.iter().all(|track| track.id != *id));
+        let recent = self.recents.list().iter().map(|recent| &recent.track);
+        let home: HashSet<&String> = recent.chain(self.most_played.iter()).map(|track| &track.id).collect();
+        self.failed_covers.retain(|id| !home.contains(id));
         self.update_row_covers();
-    }
-
-    fn load_genres(&mut self) {
-        let whole = !self.genres.is_empty() && !self.catalog_failed;
-        if whole || self.genres_request.is_some() {
-            return;
-        }
-        self.catalog_failed = false;
-        self.catalog_regions = std::iter::once(String::new()).chain(REGIONS.iter().map(|r| (*r).to_owned())).collect();
-        self.catalog.clear();
-        self.fetch_catalog();
-        self.emit(changed::GENRES);
-    }
-
-    fn fetch_catalog(&mut self) {
-        let region = self.catalog_regions.remove(0);
-        let language = self.names_language();
-        let token = self.token();
-        self.genres_request = Some(token);
-        let request = Request {
-            endpoint: "browse",
-            body: json!({"browseId": "FEmusic_moods_and_genres"}),
-            language,
-            region: region.clone(),
-        };
-        self.catalog_region = region;
-        self.io.post(token, request);
-    }
-
-    fn catalog_loaded(&mut self, result: Result<Vec<u8>, String>) {
-        self.genres_request = None;
-        match &result {
-            Ok(json) => {
-                drift_core::merge_genres(&mut self.catalog, &simd::parse_genres(json), &self.catalog_region);
-            }
-            Err(_) => self.catalog_failed = true,
-        }
-        if !self.catalog_regions.is_empty() {
-            self.fetch_catalog();
-            return;
-        }
-        if self.catalog.is_empty() {
-            // Home has Drift's own genres without it, and asks again the next time it opens.
-            let why = match &result {
-                Err(e) => format!("couldn't load them: {e}"),
-                Ok(_) => "YouTube Music returned none".to_owned(),
-            };
-            crate::log::note("moods", &why);
-            self.catalog_failed = true;
-        }
-        // The part there was stays until the whole comes: another part may lack what is in it.
-        let catalog = std::mem::take(&mut self.catalog);
-        if self.genres.is_empty() || !self.catalog_failed {
-            self.genres = catalog;
-        }
-        self.emit(changed::GENRES);
-    }
-
-    fn play_genre(&mut self, index: usize) {
-        if let Some(genre) = self.genres.get(index).cloned() {
-            self.start_genre(genre);
-        } else if let Some((title, query)) = index.checked_sub(self.genres.len()).and_then(|i| MORE_GENRES.get(i)) {
-            let genre = Genre { title: self.tr(title), query: (*query).to_owned(), ..Genre::default() };
-            self.start_genre(genre);
-        }
     }
 
     fn play_query(&mut self, input: &str) {
@@ -1703,6 +1601,14 @@ impl<I: Io> Backend<I> {
         }
     }
 
+    /// The page of the artist, which only gave its name and photo when it was liked, says what plays.
+    fn play_liked_artist(&mut self, id: &str) {
+        let artist = self.liked_artists.list().iter().find(|artist| artist.id == id);
+        if let Some(Tile { id: playlist, title, .. }) = artist.cloned() {
+            self.start_genre(Genre { title, playlist, ..Genre::default() });
+        }
+    }
+
     fn play_artist_song(&mut self, id: &str) {
         let song = self.artist.as_ref().and_then(|artist| artist.songs.iter().find(|song| song.id == id));
         if let Some(song) = song.cloned() {
@@ -1771,9 +1677,9 @@ impl<I: Io> Backend<I> {
         self.update_pictures();
     }
 
-    /// Endless radio of a mood or genre; by value, as a retry passes the one playing.
+    /// Endless radio of a genre; by value, as a retry passes the one playing.
     pub fn start_genre(&mut self, genre: Genre) {
-        if !playable(&genre) {
+        if !genre.is_playable() {
             return;
         }
         self.clear_results();
@@ -1791,6 +1697,13 @@ impl<I: Io> Backend<I> {
         self.genre_seeds.clear();
         self.set_status(&arg(&self.tr("Loading %1…"), &[&self.genre.title]));
         let genre = &self.genre;
+        if genre.playlist.starts_with("UC") {
+            let request = Request::new("browse", json!({"browseId": genre.playlist}));
+            let token = self.token();
+            self.genre_request = Some((token, GenreStage::Artist));
+            self.io.post(token, request);
+            return;
+        }
         if !genre.playlist.is_empty() {
             self.genre_playlists = vec![genre.playlist.clone()];
             self.fetch_genre_playlist();
@@ -1809,6 +1722,26 @@ impl<I: Io> Backend<I> {
         let token = self.token();
         self.genre_request = Some((token, GenreStage::Page { community: false }));
         self.io.post(token, request);
+    }
+
+    /// The page of the artist to play: the playlist it names, or else the songs on it, as the little known have none.
+    fn genre_artist_loaded(&mut self, result: Result<Vec<u8>, String>) {
+        match result {
+            Ok(json) => {
+                let artist = simd::parse_artist(&json).unwrap_or_default();
+                if artist.playlist.is_empty() {
+                    self.genre_seeds = artist.songs;
+                } else {
+                    self.genre.playlist.clone_from(&artist.playlist);
+                    self.genre_playlists = vec![artist.playlist];
+                }
+                self.fetch_genre_playlist();
+            }
+            Err(e) => {
+                let error = arg(&self.tr("Couldn't load %1: %2"), &[&self.genre.title, &e]);
+                self.load_failed(&error, true);
+            }
+        }
     }
 
     fn genre_page_loaded(&mut self, community: bool, result: Result<Vec<u8>, String>) {
@@ -1883,6 +1816,10 @@ impl<I: Io> Backend<I> {
             self.load_failed(&error, false);
             return;
         }
+        if !self.resuming {
+            let track = Track::new(seeds[0].id.clone(), self.genre.title.clone(), "");
+            self.remember(Recent { track, genre: self.genre.clone(), ..Recent::default() });
+        }
         self.seeds_loaded(seeds, "");
         if self.genre.album {
             // Its songs are queued already, so no seed's turn starts them.
@@ -1951,21 +1888,12 @@ impl<I: Io> Backend<I> {
             from_playlist,
             ..Track::default()
         };
-        let part = |i: usize| saved_genre.get(i).cloned().unwrap_or_default();
-        let genre = Genre {
-            title: part(0),
-            params: part(1),
-            query: part(2),
-            region: part(3),
-            playlist: part(4),
-            album: part(5) == ALBUM,
-            ..Genre::default()
-        };
-        let has_genre = playable(&genre);
+        let genre = Genre::from_list(&saved_genre);
+        let has_genre = genre.is_playable();
         let nothing_to_resume =
             if likes_radio { self.likes.tracks().is_empty() } else { !has_genre && self.playlist_url.is_empty() };
         if chain || nothing_to_resume {
-            self.play_song(track);
+            self.lead_with_song(track);
         } else {
             // The track plays while the playlist or genre loads, whose songs then follow it.
             if likes_radio {
@@ -1986,6 +1914,13 @@ impl<I: Io> Backend<I> {
     }
 
     fn play_song(&mut self, song: Track) {
+        let id = song.id.clone();
+        self.lead_with_song(song);
+        self.picked = id;
+    }
+
+    /// The song's radio starts, picked now or going on from the last run.
+    fn lead_with_song(&mut self, song: Track) {
         // Picking a song by hand takes back its dislike, as undo does.
         if self.radio.undislike(&song.id) {
             self.save_dislikes();
@@ -2136,6 +2071,12 @@ impl<I: Io> Backend<I> {
         }
         // Only a playlist that loads is worth starting from at the next launch.
         self.settings.lock().set("playlistUrl", self.playlist_url.as_str());
+        if !self.resuming {
+            let title = Some(simd::parse_playlist_title(&stdout)).filter(|title| !title.is_empty());
+            let link = self.playlist_url.clone();
+            let track = Track::new(seeds[0].id.clone(), title.unwrap_or_else(|| link.clone()), "");
+            self.remember(Recent { track, link, ..Recent::default() });
+        }
         let status = self.i18n.trn("%n tracks in playlist", seeds.len() as i64);
         self.seeds_loaded(seeds, &status);
     }
@@ -2194,14 +2135,13 @@ impl<I: Io> Backend<I> {
         {
             self.artist_request = None;
             self.artist_answered(stage, result);
-        } else if self.genres_request == Some(token) {
-            self.catalog_loaded(result);
         } else if let Some((pending, stage)) = self.genre_request
             && pending == token
         {
             self.genre_request = None;
             match stage {
                 GenreStage::Page { community } => self.genre_page_loaded(community, result),
+                GenreStage::Artist => self.genre_artist_loaded(result),
                 GenreStage::Playlist => self.genre_playlist_loaded(result),
             }
         }
@@ -2347,7 +2287,9 @@ impl<I: Io> Backend<I> {
     fn row_songs(&self) -> impl Iterator<Item = &Track> {
         let liked = self.likes.tracks().iter().take(if self.liked_shown { LIKED_COVERS } else { 0 });
         let card = self.artist.iter().flat_map(|artist| &artist.songs);
-        self.radio.queue().iter().chain(self.most_played.iter()).chain(&self.results).chain(card).chain(liked)
+        let recent = self.recents.list().iter().map(|recent| &recent.track);
+        let home = recent.chain(self.most_played.iter());
+        self.radio.queue().iter().chain(home).chain(&self.results).chain(card).chain(liked)
     }
 
     /// Finds or fetches the small covers the full window lacks, and lets go of those it doesn't show now.
@@ -2414,10 +2356,7 @@ impl<I: Io> Backend<I> {
             if self.genre.title.is_empty() {
                 remove.push("last/genre");
             } else {
-                let g = &self.genre;
-                let mut genre = vec![&*g.title, &g.params, &g.query, &g.region, &g.playlist];
-                genre.extend(g.album.then_some(ALBUM));
-                set.push(("last/genre", json!(genre)));
+                set.push(("last/genre", json!(self.genre.to_list())));
             }
             if let Some(left) = self.album_left() {
                 set.push((ALBUM_LEFT, json!(left)));
@@ -3241,6 +3180,7 @@ impl<I: Io> Backend<I> {
                     self.emit(changed::POSITION);
                     if position > 0 {
                         self.resolve_next();
+                        self.remember_picked();
                     }
                 }
             }
@@ -3681,37 +3621,23 @@ impl<I: Io> Backend<I> {
             }
         }
         self.rank_likes();
-        let genre = |section: &str, title: &str| Genre {
-            title: title.into(),
-            section: section.into(),
-            params: "demo".into(),
-            ..Genre::default()
+        // Started in this order, one of each kind.
+        let genre = |title: &str, query: &str, playlist: &str, album: bool| {
+            let [title, query, playlist] = [title, query, playlist].map(str::to_owned);
+            Genre { title, query, playlist, album, ..Genre::default() }
         };
-        self.genres =
-            ["Chill", "Commute", "Energy boosters", "Feel good", "Focus", "Party", "Romance", "Sleep", "Workout"]
-                .iter()
-                .map(|t| genre("Moods & moments", t))
-                .chain(
-                    [
-                        "Blues",
-                        "Classical",
-                        "Country",
-                        "Dance & electronic",
-                        "Folk & acoustic",
-                        "Hip-hop",
-                        "Jazz",
-                        "K-pop",
-                        "Latin",
-                        "Metal",
-                        "Pop",
-                        "R&B & soul",
-                        "Reggae",
-                        "Rock",
-                    ]
-                    .iter()
-                    .map(|t| genre("Genres", t)),
-                )
-                .collect();
+        for (i, genre) in [
+            (8, genre("City pop", "city pop", "", false)),
+            (6, Genre::default()),
+            (4, genre("Ночь", "", "OLAKdemo", true)),
+            (3, genre("Shakira", "", "RDAOdemo", false)),
+            (1, genre("Road trip", "", "PLdemo", false)),
+            (0, Genre::default()),
+        ] {
+            let song = Track { from_playlist: false, ..track(i) };
+            let track = if genre.title.is_empty() { song } else { Track::new(song.id, genre.title.clone(), "") };
+            self.remember(Recent { track, genre, ..Recent::default() });
+        }
         self.cover = cover.map(|c| (self.current.id.clone(), c));
         self.status = "Demo: no network, no mpv".into();
         self.history.push(track(40));
@@ -4007,6 +3933,7 @@ impl Handle {
         } else {
             backend.set_likes(Likes::open());
             backend.set_liked_artists(LikedArtists::open());
+            backend.set_recents(Recents::open());
         }
         let shared = Arc::clone(&snapshot);
         let thread = thread::Builder::new()

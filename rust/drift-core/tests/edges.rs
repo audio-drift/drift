@@ -1,7 +1,6 @@
 //! Edge cases behind the branches the fixtures don't reach, on both backends.
 #![forbid(unsafe_code)]
 
-use drift_core::fold::eq_ignore_case;
 use drift_core::{Mode, RadioQueue, SplitMix64, Track, is_link, link_id, simd};
 
 fn both<T: PartialEq + std::fmt::Debug>(serde: fn(&[u8]) -> T, fast: fn(&[u8]) -> T, json: &str) -> T {
@@ -24,6 +23,14 @@ fn entries_edges() {
     assert_eq!(ids, ["b", "d", "e"]);
     assert_eq!(t[0].duration.to_bits(), 0); // -0.0 reads as +0, as in Qt
     assert_eq!(t[1].artist, "U\n");
+    for (json, title) in [
+        (r#"{"title": "Road trip", "entries": []}"#, "Road trip"),
+        (r#"{"title": null}"#, ""),
+        (r#"{"title": 3}"#, ""),
+        (r#"[{"title": "Road trip"}]"#, ""),
+    ] {
+        assert_eq!(both(drift_core::parse_playlist_title, simd::parse_playlist_title, json), title, "{json}");
+    }
 }
 
 #[test]
@@ -55,17 +62,7 @@ fn radio_and_search_edges() {
 }
 
 #[test]
-fn genre_and_playlist_edges() {
-    let g = both(
-        drift_core::parse_genres,
-        simd::parse_genres,
-        r#"{"gridRenderer": {"items": [
-        {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "A"}]}, "clickCommand": {"browseEndpoint": {"params": ""}}}},
-        {"musicNavigationButtonRenderer": {"buttonText": {}, "clickCommand": {"browseEndpoint": {"params": "p"}}}},
-        {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "B"}]}, "clickCommand": {"browseEndpoint": {"params": "p"}}}}]}}"#,
-    );
-    assert_eq!(g.len(), 1);
-    assert!(g[0].section.is_empty());
+fn playlist_edges() {
     let p = both(
         drift_core::parse_playlists,
         simd::parse_playlists,
@@ -222,9 +219,6 @@ fn text_edges() {
     assert_eq!(link_id("drift://"), "");
     assert_eq!(link_id("drift://PLAY/abcdefghijk"), "abcdefghijk");
     assert_eq!(link_id("drift://pause/abcdefghij"), "");
-    assert!(eq_ignore_case("abc", "ABC"));
-    assert!(!eq_ignore_case("abc", "ÀBC"));
-    assert!(eq_ignore_case("àbc", "ÀBC"));
 }
 
 #[test]

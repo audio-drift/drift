@@ -23,8 +23,9 @@ use std::time::Duration;
 use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
 use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
-use drift_radio::engine::{GenreSection as EngineSection, PHOTO, Undo, changed};
+use drift_radio::engine::{PHOTO, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
+use drift_radio::likes::Recent;
 use drift_radio::net::{self, scaled};
 use drift_radio::report::{self, Report, redact};
 use drift_radio::settings::{Settings, Shared};
@@ -41,8 +42,8 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
-    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
+    HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts, Singer, SongRow, Suggestion,
+    Theme, ThemeCard, Tr, UpRow, WindowLayout,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -1056,7 +1057,6 @@ impl App {
         window.on_play_similar(send_with(|i| Command::PlaySimilar(index(i))));
         window.on_play_playlist(send_with(|i| Command::PlayPlaylist(index(i))));
         window.on_open_found_artist(send_with(|i| Command::OpenFoundArtist(index(i))));
-        window.on_play_genre(send_with(|i| Command::PlayGenre(index(i))));
         window.on_play_queued(send_with(|i| Command::PlayQueued(index(i))));
 
         let send_text = |make: fn(String) -> Command| {
@@ -1067,6 +1067,8 @@ impl App {
         window.on_play_query(send_text(Command::PlayQuery));
         window.on_unlike(send_text(Command::Unlike));
         window.on_play_liked(send_text(Command::PlayLiked));
+        window.on_play_liked_artist(send_text(Command::PlayLikedArtist));
+        window.on_play_recent(send_text(Command::PlayRecent));
         window.on_like_queued(send_text(Command::LikeQueued));
         window.on_play_artist_song(send_text(Command::PlayArtistSong));
         window.on_play_release(send_text(Command::PlayRelease));
@@ -1500,13 +1502,33 @@ fn home_songs(view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32) -> Vec<Hom
             artist: t.artist.as_str().into(),
             has_cover: cover.is_some(),
             cover: cover.unwrap_or_default(),
+            ..HomeSong::default()
         }
     };
     view.most_played.iter().map(song).collect()
 }
 
-/// What the one line offers for what is in the field: the liked songs played most, or those liked, then the moods and
-/// genres, that have it in their name. The pictures `drawn` before are kept.
+/// What Home offers to start again, in the same way: each has the cover of the song it began with.
+fn recents(view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32) -> Vec<HomeSong> {
+    let covers: HashMap<_, _> = drawn.iter().filter(|tile| tile.has_cover).map(|tile| (tile.id, tile.cover)).collect();
+    let tile = |r: &Recent| {
+        let key = r.key();
+        let cover = view.row_covers.get(&r.track.id);
+        let cover = cover.map(|cover| covers.get(key.as_str()).cloned().unwrap_or_else(|| picture(cover, side)));
+        HomeSong {
+            id: key.into(),
+            title: r.track.title.as_str().into(),
+            artist: r.track.artist.as_str().into(),
+            kind: r.kind().into(),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
+        }
+    };
+    view.recents.iter().map(tile).collect()
+}
+
+/// What the one line offers for what is in the field: the liked songs played most, or those liked, that have it in their
+/// name. The pictures `drawn` before are kept.
 fn suggestions(view: &Snapshot, typed: &str, drawn: &VecModel<Suggestion>, side: u32) -> Vec<Suggestion> {
     let typed = typed.trim().to_lowercase();
     let covers = drawn.iter().filter(|row| row.has_cover).map(|row| (row.id, row.cover)).collect();
@@ -1520,16 +1542,9 @@ fn suggestions(view: &Snapshot, typed: &str, drawn: &VecModel<Suggestion>, side:
             details: t.artist.as_str().into(),
             has_cover: cover.is_some(),
             cover: cover.unwrap_or_default(),
-            ..Suggestion::default()
         }
     });
-    let genres = view.genres.iter().flat_map(|section| &section.genres);
-    let genres = genres.filter(|(title, _)| title.to_lowercase().contains(&typed)).map(|(title, index)| Suggestion {
-        title: title.as_str().into(),
-        genre: i32::try_from(*index).unwrap_or(i32::MAX),
-        ..Suggestion::default()
-    });
-    songs.chain(genres).take(SUGGESTIONS).collect()
+    songs.take(SUGGESTIONS).collect()
 }
 
 /// Puts them in the window.
@@ -1549,7 +1564,7 @@ fn suggest_again(window: &MainWindow, view: &Snapshot) {
     let typed = !window.get_field_text().trim().is_empty();
     let picked = window.get_suggestions().row_data(index(pick)).filter(|_| pick < window.get_offered());
     suggest(window, view);
-    let same = |row: Suggestion| picked.as_ref().is_some_and(|p| (&p.id, p.genre) == (&row.id, row.genre));
+    let same = |row: Suggestion| picked.as_ref().is_some_and(|p| p.id == row.id);
     let now = window.get_suggestions().iter().position(same).and_then(|at| i32::try_from(at).ok());
     // Before anything is picked it is the first, whichever that is.
     let gone = if pick <= 0 && !typed { 0 } else { -1 };
@@ -1603,6 +1618,7 @@ fn tiles(tiles: &[Tile], view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32)
             artist: t.details.as_str().into(),
             has_cover: cover.is_some(),
             cover: cover.unwrap_or_default(),
+            ..HomeSong::default()
         }
     };
     tiles.iter().map(tile).collect()
@@ -1692,27 +1708,6 @@ fn undo_text(tr: &Tr, undo: &Undo) -> SharedString {
 /// The same for the mini player's one line, which has no room for the title.
 fn undo_text_in_mini(tr: &Tr, undo: &Undo) -> SharedString {
     tr.invoke_tr(if undo.disliked { "Last track won't play again" } else { "Removed from Up next" }.into())
-}
-
-fn sections(genres: &[EngineSection]) -> ModelRc<GenreSection> {
-    model(
-        genres
-            .iter()
-            .map(|section| GenreSection {
-                title: section.title.as_str().into(),
-                genres: model(
-                    section
-                        .genres
-                        .iter()
-                        .map(|(title, index)| GenreButton {
-                            title: title.as_str().into(),
-                            index: i32::try_from(*index).unwrap_or(i32::MAX),
-                        })
-                        .collect(),
-                ),
-            })
-            .collect(),
-    )
 }
 
 /// Copies what the full window and the mini player both show, `$changed` saying what of it changed. The cover's
@@ -1841,22 +1836,29 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
             window.invoke_home_moved();
         }
     }
-    // The moods and the covers come while the one line is asking.
+    if all {
+        window.set_recents(model(Vec::new()));
+    }
+    if changed(changed::RECENTS | changed::ROW_COVERS)
+        && let Some(shown) = window.get_recents().as_any().downcast_ref::<VecModel<HomeSong>>()
+    {
+        let tiles = recents(view, shown, pixels(window.window(), sides.home));
+        // One more may be a row more, which moves what is under them.
+        let moves = shown.row_count() != tiles.len() || moves(shown, &tiles, |tile| &tile.id);
+        sync(shown, tiles);
+        if moves && !all {
+            window.invoke_recents_moved();
+        }
+    }
+    // The covers come while the one line is asking.
     if window.get_layout() == WindowLayout::OneLine
-        && changed(changed::MOST_PLAYED | changed::LIKES | changed::GENRES | changed::ROW_COVERS)
+        && changed(changed::MOST_PLAYED | changed::LIKES | changed::ROW_COVERS)
     {
         suggest_again(window, view);
     }
     // A window just built doesn't offer what the user did before it.
     if !all && view.changed(changed::UNDO) {
         show_undo!(window, view, undo_text);
-    }
-    if changed(changed::GENRES) {
-        window.set_genres(sections(&view.genres));
-        window.set_loading_genres(view.loading_genres);
-        if !all {
-            window.invoke_genres_changed();
-        }
     }
     if changed(changed::ARTIST | changed::LIKED_ARTISTS) {
         window.set_card_liked(view.artist_liked);
@@ -1926,6 +1928,7 @@ pub fn observer(discord: Discord, others: Others) -> drift_radio::engine::Observ
 mod tests {
     use std::ops::ControlFlow;
 
+    use drift_core::Genre;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{
         Clipboard, EventLoopProxy, Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
@@ -2179,10 +2182,8 @@ mod tests {
         window.on_seek_to(tells(&screen.heard, "seek-to"));
         window.on_submit(tells(&screen.heard, "submit"));
         window.on_play_liked(tells(&screen.heard, "liked"));
-        window.on_play_genre(tells(&screen.heard, "genre"));
         window.on_is_blank(|text| text.trim().is_empty());
         window.on_is_link(|text| is_link(&text));
-        let genres = vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }];
         let view = Snapshot {
             current: Track::new("a", "Northern Lights", "Somebody"),
             playing: true,
@@ -2191,7 +2192,6 @@ mod tests {
             likes: songs("bcdefgh"),
             most_played: songs("cb"),
             upcoming: songs("xyz"),
-            genres: genres.into(),
             ..Snapshot::default()
         };
         let weak = window.as_weak();
@@ -2202,9 +2202,13 @@ mod tests {
         screen
     }
 
-    /// Runs each on a thread of its own, as Slint keeps a platform per thread.
     fn in_each_alone(run: fn(WindowLayout)) {
-        for layout in [WindowLayout::Quiet, WindowLayout::Poster, WindowLayout::OneLine] {
+        in_each([WindowLayout::Quiet, WindowLayout::Poster, WindowLayout::OneLine], run);
+    }
+
+    /// Runs each on a thread of its own, as Slint keeps a platform per thread.
+    fn in_each<const N: usize>(layouts: [WindowLayout; N], run: fn(WindowLayout)) {
+        for layout in layouts {
             std::thread::spawn(move || run(layout)).join().unwrap_or_else(|_| panic!("in {layout:?}"));
         }
     }
@@ -2372,8 +2376,8 @@ mod tests {
         for key in ["c", "h", "i"] {
             screen.key(key);
         }
-        let genres = vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }];
-        screen.hear(&Snapshot { genres: genres.into(), changed: changed::GENRES, ..Snapshot::default() });
+        let likes = vec![Track::new("a", "Chill", "Artist")].into();
+        screen.hear(&Snapshot { likes, changed: changed::LIKES, ..Snapshot::default() });
         assert!(screen.find("Chill").is_some());
         assert_eq!(screen.key(Key::Return), "submit chi");
     }
@@ -2625,12 +2629,11 @@ mod tests {
         screen.key(Key::DownArrow);
         assert_eq!(screen.key(Key::Return), "liked b");
         assert_eq!(window.get_section(), Section::Track);
-        // A mood, the first that fits; then nothing does, and it is searched for.
+        // The first that fits; then nothing does, and it is searched for.
         screen.key("/");
-        screen.key("h");
-        screen.key("i");
-        screen.key("l");
-        assert_eq!(screen.key(Key::Return), "genre 7");
+        screen.key("r");
+        screen.key("t");
+        assert_eq!(screen.key(Key::Return), "liked c");
         screen.key("/");
         screen.key("q");
         screen.key("q");
@@ -2776,10 +2779,31 @@ mod tests {
         assert_eq!(sides(), [54, 78, 330]);
     }
 
-    /// The moods and genres, "Chill" alone, and whether more are on their way.
-    fn chill(loading_genres: bool) -> Snapshot {
-        let moods = EngineSection { title: "Moods & moments".to_owned(), genres: vec![("Chill".to_owned(), 0)] };
-        Snapshot { genres: Arc::new(vec![moods]), loading_genres, changed: changed::GENRES, ..Snapshot::default() }
+    /// What was started last, a song of each letter and then a playlist, an album, an artist and a search.
+    fn recent(songs: &str) -> Snapshot {
+        let song = |id: char| Recent {
+            track: Track::new(id.to_string(), format!("Recent {id}"), "Singer"),
+            ..Recent::default()
+        };
+        let genre = |title: &str, query: &str, playlist: &str, album: bool| {
+            let [title, query, playlist] = [title, query, playlist].map(str::to_owned);
+            let track = Track::new(title.to_lowercase(), title.clone(), "");
+            Recent { track, genre: Genre { title, query, playlist, album, ..Genre::default() }, ..Recent::default() }
+        };
+        let others = [
+            genre("Mix", "", "PLm", false),
+            genre("Record", "", "OLAKr", true),
+            genre("Band", "", "RDAOb", false),
+            genre("Phonk", "phonk", "", false),
+        ];
+        let recents = songs.chars().map(song).chain(others).collect::<Vec<_>>().into();
+        Snapshot { recents, changed: changed::RECENTS, ..Snapshot::default() }
+    }
+
+    /// Liked artists, a letter each.
+    fn artists(ids: &str) -> Arc<Vec<Tile>> {
+        let artist = |id: char| Tile { id: format!("UC{id}"), title: format!("Artist {id}"), ..Tile::default() };
+        ids.chars().map(artist).collect::<Vec<_>>().into()
     }
 
     #[test]
@@ -2788,17 +2812,18 @@ mod tests {
         let window = &screen.window;
         window.on_play_likes(says(&screen.heard, "likes"));
         window.on_play_liked(tells(&screen.heard, "liked"));
-        window.on_play_genre(tells(&screen.heard, "genre"));
+        window.on_play_recent(tells(&screen.heard, "recent"));
+        window.on_play_liked_artist(tells(&screen.heard, "artist"));
         window.on_play_similar(tells(&screen.heard, "similar"));
         window.on_play_playlist(tells(&screen.heard, "playlist"));
-        // High enough for the first moods.
-        window.window().set_size(PhysicalSize::new(600, 640));
+        // High enough for all of Home.
+        window.window().set_size(PhysicalSize::new(600, 800));
         let view = Snapshot {
             upcoming: songs(&"abcdefgh".repeat(4)),
             likes: songs("abcdefgh"),
             results: songs("abcdefgh"),
             playlists: Arc::new(vec![drift_core::Playlist::default(); 8]),
-            genres: chill(false).genres,
+            recents: recent("").recents,
             ..home("abcdefgh")
         };
         copy(window, &view, true);
@@ -2813,7 +2838,13 @@ mod tests {
         assert_eq!((screen.click_on("Play all").as_str(), window.get_section()), ("likes", Section::UpNext));
 
         // What starts playing from Home gives way to Up next's rows.
-        for (name, heard) in [("Song a, Artist", "liked a"), ("Play all", "likes"), ("Chill", "genre 0")] {
+        screen.hear(&Snapshot { liked_artists: artists("a"), changed: changed::LIKED_ARTISTS, ..view });
+        for (name, heard) in [
+            ("Song a, Artist", "liked a"),
+            ("Play all", "likes"),
+            ("Mix, Playlist", "recent //PLm"),
+            ("Artist a", "artist UCa"),
+        ] {
             screen.show(Section::Home);
             let (x, y) = screen.spot(name);
             assert_eq!((screen.click(x, y).as_str(), screen.click(x, y).as_str()), (heard, ""), "{name}");
@@ -2856,20 +2887,65 @@ mod tests {
     }
 
     #[test]
-    fn a_press_just_after_the_moods_came_does_nothing() {
+    fn a_press_just_after_something_else_played_last_does_nothing() {
         let screen = Screen::new();
-        screen.window.on_play_genre(tells(&screen.heard, "genre"));
+        screen.window.on_play_recent(tells(&screen.heard, "recent"));
+        screen.window.on_play_liked(tells(&screen.heard, "liked"));
         copy(&screen.window, &Snapshot { upcoming: songs("abcdefgh"), ..home("abc") }, true);
         screen.show(Section::Home);
-        screen.hear(&chill(false));
-        assert_eq!(screen.click_on("Chill"), "");
-        screen.wait(301);
-        assert_eq!(screen.click_on("Chill"), "genre 0");
+        // The first of them come over the songs, and another row of them later.
+        for ids in ["", "a"] {
+            screen.hear(&recent(ids));
+            assert_eq!(screen.click_on("Song a, Artist"), "");
+            screen.wait(301);
+            assert_eq!(screen.click_on("Song a, Artist"), "liked a");
+            screen.show(Section::Home);
+        }
+        assert_eq!(screen.click_on("Recent a, Singer"), "recent a");
+        // Covers move nothing.
+        screen.show(Section::Home);
+        screen.hear(&Snapshot { upcoming: songs("abcdefgh"), changed: changed::ROW_COVERS, ..recent("a") });
+        assert_eq!(screen.click_on("Recent a, Singer"), "recent a");
 
         // Up next has nothing to do with them.
         screen.settle();
-        screen.hear(&chill(true));
+        screen.hear(&recent("ba"));
         assert_eq!(screen.click(200.0, row(1)), "play 1");
+    }
+
+    #[test]
+    fn home_plays_what_played_last_and_the_liked_artists() {
+        in_each([WindowLayout::Menu, WindowLayout::Classic], |layout| {
+            let screen = Screen::laid_out(layout);
+            let window = &screen.window;
+            window.on_play_recent(tells(&screen.heard, "recent"));
+            window.on_play_liked_artist(tells(&screen.heard, "artist"));
+            window.on_open_artist(|_, _| panic!("a card opened"));
+            window.window().set_size(PhysicalSize::new(1000, 900));
+            let view = Snapshot { liked_artists: artists("abcdefghij"), ..recent("a") };
+            copy(window, &view, true);
+            for (name, heard) in [
+                ("Recent a, Singer", "recent a"),
+                ("Mix, Playlist", "recent //PLm"),
+                ("Record, Album", "recent //OLAKr"),
+                ("Band, Artist", "recent //RDAOb"),
+                ("Phonk, Radio", "recent /phonk/"),
+                ("Artist h", "artist UCh"),
+            ] {
+                screen.show(Section::Home);
+                assert_eq!((screen.click_on(name).as_str(), window.get_section()), (heard, Section::UpNext), "{name}");
+            }
+            // The rest of the artists are on the Liked page.
+            screen.show(Section::Home);
+            assert!(screen.find("Artist i").is_none());
+            screen.show(Section::Liked);
+            assert!(screen.find("Artist i").is_some());
+            // What they are is said in the window's language.
+            translated(&window.global::<Tr>(), "ru");
+            screen.show(Section::Home);
+            assert!(screen.find("Mix, Плейлист").is_some() && screen.find("Record, Альбом").is_some());
+            assert!(screen.find("Band, Артист").is_some() && screen.find("Phonk, Радио").is_some());
+        });
     }
 
     #[test]
@@ -2877,46 +2953,58 @@ mod tests {
         let screen = Screen::new();
         let window = &screen.window;
         window.on_play_likes(says(&screen.heard, "likes"));
-        for (language, [songs, play_all, see_all, moods, hint, loads]) in [
+        for (language, [last, songs, play_all, see_all, liked, hint]) in [
             (
                 "en",
                 [
+                    "Jump back in",
                     "Your most played",
                     "Play all",
                     "See all",
-                    "Moods and genres",
+                    "Your artists",
                     "Press H or the heart while a track plays to keep it here",
-                    "Loading moods and genres…",
                 ],
             ),
             (
                 "ru",
                 [
+                    "Недавнее",
                     "Чаще всего играют",
                     "Включить все",
                     "Показать все",
-                    "Настроения и жанры",
+                    "Ваши артисты",
                     "Нажмите H или сердечко, пока играет трек, и он останется здесь",
-                    "Загружаю настроения и жанры…",
                 ],
             ),
         ] {
             translated(&window.global::<Tr>(), language);
-            // With the menu's names and without.
+            // With the menu's names and without. The last is as low as it goes.
             for (width, height, menu, across) in [(1000, 680, 208, 4), (720, 560, 64, 2), (600, 440, 64, 2)] {
                 window.window().set_size(PhysicalSize::new(width, height));
-                for ids in ["", "abc", "abcdefgh"] {
-                    let case = format!("{} songs at {width}x{height}, {language}", ids.len());
-                    copy(window, &Snapshot { genres: chill(false).genres, ..home(ids) }, true);
+                for (ids, others) in [("", false), ("abc", false), ("abcdefgh", false), ("abcdefgh", true), ("", true)]
+                {
+                    let case = format!("{} songs, others {others}, at {width}x{height}, {language}", ids.len());
+                    let (recents, liked_artists) =
+                        if others { (recent("").recents, artists("abc")) } else { Default::default() };
+                    copy(window, &Snapshot { recents, liked_artists, ..home(ids) }, true);
                     screen.show(Section::Home);
                     let seen = screen.read();
                     let says = |text: &str| seen.iter().any(|(name, _)| name == text);
-                    assert_eq!([says(songs), says(play_all), says(see_all)], [!ids.is_empty(); 3], "{case}");
-                    assert_eq!(says(hint), ids.is_empty(), "{case}");
+                    assert_eq!(says(last), others, "{case}");
+                    // Without liked songs there is a word on how to like one, and no heading over nothing.
+                    if !others || height == 680 {
+                        assert_eq!([says(songs), says(play_all), says(see_all)], [!ids.is_empty(); 3], "{case}");
+                        assert_eq!(says(hint), ids.is_empty(), "{case}");
+                        assert_eq!(says(liked), others, "{case}");
+                    }
 
                     // In order, each as wide as the next, none over another or over the window's edge.
-                    // The smallest window has the last two under its edge.
-                    let in_sight = if height == 440 { 6 } else { 8 };
+                    // The smallest window has the last two under its edge, and with the others over them more.
+                    let in_sight = match (others, height) {
+                        (true, 440 | 560) => 0,
+                        (false, 440) => 6,
+                        _ => 8,
+                    };
                     let names = ids.chars().take(in_sight).map(|id| format!("Song {id}, Artist"));
                     let places: Vec<_> =
                         names.map(|name| screen.find(&name).unwrap_or_else(|| panic!("{name}: {case}"))).collect();
@@ -2928,20 +3016,17 @@ mod tests {
                         assert!((place.width() - share).abs() < 1.0, "{place:?}: {case}");
                         assert_eq!(place.min_y(), places[0].min_y() + 56.0 * (i / across) as f32, "{case}");
                     }
-                    // The first moods are in view without scrolling, in a window of the usual size.
-                    if height == 680 {
-                        assert!(says(moods), "{case}");
-                        let mood = screen.find("Chill").expect("a mood");
-                        assert!(mood.max_y() <= 680.0 - 96.0 - 8.0, "{mood:?}: {case}");
-                        // More of them on their way move nothing, and it says so.
-                        assert!(!says(loads), "{case}");
-                        screen.hear(&chill(true));
-                        assert!(screen.find(loads).is_some(), "{case}");
-                        assert_eq!(screen.find("Chill"), Some(mood), "{case}");
-                        screen.settle();
+                    // All of it is in view without scrolling, in a window of the usual size.
+                    if height == 680 && others {
+                        let top = |name: &str| screen.find(name).unwrap_or_else(|| panic!("{name}: {case}")).min_y();
+                        let artist = screen.find("Artist c").unwrap_or_else(|| panic!("an artist: {case}"));
+                        assert!(top(last) < top(liked) && artist.max_y() <= 680.0 - 96.0 - 8.0, "{artist:?}: {case}");
+                        if !ids.is_empty() {
+                            assert!(top(last) < top(songs) && top(songs) < top(liked), "{case}");
+                        }
                     }
 
-                    if !ids.is_empty() {
+                    if !ids.is_empty() && !others {
                         assert_eq!(screen.click_on(play_all), "likes", "{case}");
                         assert_eq!(window.get_section(), Section::UpNext);
                         screen.show(Section::Home);
@@ -2975,6 +3060,14 @@ mod tests {
         let last = rows();
         assert_eq!(last[..2], after[..2]);
         assert_eq!((last[2].id.as_str(), last[2].has_cover), ("c", true));
+        // So does what played last, whose covers are its first songs'.
+        let played = |covers: &[&str], changed: u32| Snapshot { changed, ..with("", covers, 0) };
+        let shown = || screen.window.get_recents().iter().collect::<Vec<_>>();
+        screen.hear(&Snapshot { recents: recent("a").recents, ..played(&["a"], changed::RECENTS) });
+        let first = shown();
+        assert_eq!(first.iter().map(|tile| tile.has_cover).collect::<Vec<_>>(), [true, false, false, false, false]);
+        screen.hear(&Snapshot { recents: recent("a").recents, ..played(&["a", "mix"], changed::ROW_COVERS) });
+        assert_eq!((&shown()[0], shown()[1].has_cover), (&first[0], true));
         // So do the liked songs and the search's, as covers come.
         let lists = |covers: &[&str], changed: u32| Snapshot {
             likes: songs("ab"),

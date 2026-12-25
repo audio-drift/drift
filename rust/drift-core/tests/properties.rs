@@ -28,7 +28,7 @@ proptest! {
         prop_assert_eq!(drift_core::parse_radio(&bytes), simd::parse_radio(&bytes));
         prop_assert_eq!(drift_core::parse_search(&bytes), simd::parse_search(&bytes));
         prop_assert_eq!(drift_core::parse_entries(&bytes), simd::parse_entries(&bytes));
-        prop_assert_eq!(drift_core::parse_genres(&bytes), simd::parse_genres(&bytes));
+        prop_assert_eq!(drift_core::parse_playlist_title(&bytes), simd::parse_playlist_title(&bytes));
         prop_assert_eq!(drift_core::parse_playlists(&bytes), simd::parse_playlists(&bytes));
         prop_assert_eq!(drift_core::parse_artist(&bytes), simd::parse_artist(&bytes));
         prop_assert_eq!(drift_core::parse_artists(&bytes), simd::parse_artists(&bytes));
@@ -43,7 +43,7 @@ proptest! {
         prop_assert_eq!(drift_core::parse_radio(b), simd::parse_radio(b));
         prop_assert_eq!(drift_core::parse_search(b), simd::parse_search(b));
         prop_assert_eq!(drift_core::parse_playlists(b), simd::parse_playlists(b));
-        prop_assert_eq!(drift_core::parse_genres(b), simd::parse_genres(b));
+        prop_assert_eq!(drift_core::parse_playlist_title(b), simd::parse_playlist_title(b));
         prop_assert_eq!(drift_core::parse_entries(b), simd::parse_entries(b));
         prop_assert_eq!(drift_core::parse_artist(b), simd::parse_artist(b));
         prop_assert_eq!(drift_core::parse_artists(b), simd::parse_artists(b));
