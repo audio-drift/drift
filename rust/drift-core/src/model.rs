@@ -1,4 +1,4 @@
-//! The radio's domain types: tracks, moods and genres, playlists, artists.
+//! The radio's domain types: tracks, genres, playlists, artists.
 
 /// One song in the radio: from a playlist, a radio mix or a search.
 ///
@@ -29,24 +29,60 @@ impl Track {
     }
 }
 
-/// A mood or genre: one from YouTube Music's "Moods & genres", or any other
-/// found by searching for its playlists.
+/// What a radio is played from by its playlists: a genre found by searching for
+/// them, one playlist, an album or an artist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Genre {
-    /// Its name, in the UI language.
+    /// Its name.
     pub title: String,
-    /// Opens its page of curated playlists in "Moods & genres".
+    /// Opens its page of playlists in YouTube Music's "Moods & genres". Only older versions of Drift
+    /// offered those; one that was playing then still resumes.
     pub params: String,
-    /// "Moods & moments" or "Genres", in YouTube Music's words.
-    pub section: String,
     /// Or: searched for, its playlists found that way.
     pub query: String,
-    /// The country whose catalog listed it ("gl"); empty for the one YouTube Music picks.
+    /// The country whose "Moods & genres" listed it ("gl"); empty for the one YouTube Music picks.
     pub region: String,
-    /// Or: one playlist picked from a search, its id.
+    /// Or: one playlist, its id, or the id of an artist's page ("UC…"), which names the playlist.
     pub playlist: String,
     /// That playlist is an album: its songs play in its order before any mix.
     pub album: bool,
+}
+
+/// Says in [`Genre::to_list`] that the playlist is an album.
+const ALBUM: &str = "album";
+
+impl Genre {
+    /// It has a name and something to load its playlists from.
+    pub fn is_playable(&self) -> bool {
+        !self.title.is_empty() && !(self.params.is_empty() && self.query.is_empty() && self.playlist.is_empty())
+    }
+
+    /// It as it is saved.
+    ///
+    /// ```
+    /// use drift_core::Genre;
+    /// let album = Genre { title: "Album".into(), playlist: "OLAKx".into(), album: true, ..Genre::default() };
+    /// assert_eq!(album.to_list(), ["Album", "", "", "", "OLAKx", "album"]);
+    /// assert_eq!(Genre::from_list(&album.to_list()), album);
+    /// ```
+    pub fn to_list(&self) -> Vec<&str> {
+        let mut list = vec![&*self.title, &self.params, &self.query, &self.region, &self.playlist];
+        list.extend(self.album.then_some(ALBUM));
+        list
+    }
+
+    /// Reads [`Genre::to_list`]; what is missing is empty.
+    pub fn from_list(list: &[impl AsRef<str>]) -> Self {
+        let part = |i: usize| list.get(i).map(|part| part.as_ref().to_owned()).unwrap_or_default();
+        Self {
+            title: part(0),
+            params: part(1),
+            query: part(2),
+            region: part(3),
+            playlist: part(4),
+            album: part(5) == ALBUM,
+        }
+    }
 }
 
 /// A playlist found by searching or on a genre's page, as the window lists it.

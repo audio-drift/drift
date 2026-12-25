@@ -111,7 +111,7 @@ How each part works and why is in `architecture/`. Before you change a part, or 
 
 | The change touches | Read |
 |---|---|
-| `drift-core`; `engine.rs`: the queue, seeds, chain mode, playlists, moods and genres, history, dislikes, Up next, undo, resuming, loudness, repeat | [engine.md](architecture/engine.md) |
+| `drift-core`; `engine.rs`: the queue, seeds, chain mode, playlists, genres, what Home starts again, history, dislikes, Up next, undo, resuming, loudness, repeat | [engine.md](architecture/engine.md) |
 | `net.rs`, `tools.rs`, `direct.rs`, `ytdlp.rs`, `mpv.rs`: stream links, yt-dlp and its updates, mpv, the YouTube sign-in | [streams.md](architecture/streams.md) |
 | `likes.rs`, artists' cards, covers and pictures, plays | [library.md](architecture/library.md) |
 | `settings.rs`, `i18n.rs`, `theme.rs`, `watch.rs`, `themes.rs`, `backdrop.rs`: a setting, a string, a theme, the background | [look.md](architecture/look.md) |
