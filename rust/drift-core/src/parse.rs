@@ -1,5 +1,5 @@
 //! The response parsers: yt-dlp playlists and YouTube Music radio, search,
-//! moods and genres, playlists, and artists.
+//! moods and genres, playlists, artists, and lyrics.
 //!
 //! Each parser has one generic body over [`JsonNode`] (`*_from`), and a
 //! byte-level entry point here that uses serde_json. [`crate::simd`] has the
@@ -7,7 +7,7 @@
 //! nothing, as `QJsonDocument::fromJson` did.
 
 use crate::document::parse_serde;
-use crate::model::{Artist, Genre, Playlist, Tile, Track};
+use crate::model::{Artist, Genre, Lyrics, Playlist, Tile, Track};
 use crate::node::{JsonNode, element, member, number_of, text_of};
 use crate::text::{DOT, first_section, flex_column, runs, seconds};
 use crate::walk::collect_renderers;
@@ -82,6 +82,17 @@ pub fn parse_artists(json: &[u8]) -> Vec<Tile> {
 /// empty for one without a page, as an uploader's channel.
 pub fn parse_track_artists(json: &[u8]) -> Vec<(String, String)> {
     parse_serde(json).map(|root| track_artists_from(&root)).unwrap_or_default()
+}
+
+/// The id of the page with a song's lyrics from the `next` of that song, empty if it names none.
+pub fn parse_lyrics_page(json: &[u8]) -> String {
+    parse_serde(json).map(|root| lyrics_page_from(&root)).unwrap_or_default()
+}
+
+/// The lyrics on that page: with times as the Android app gets it, without as the web player does. Nothing if the
+/// song has none.
+pub fn parse_lyrics(json: &[u8]) -> Option<Lyrics> {
+    parse_serde(json).and_then(|root| lyrics_from(&root))
 }
 
 /// The root as Qt's `document.object()`: nothing unless it is an object.
@@ -315,6 +326,37 @@ pub fn track_artists_from<'a, N: JsonNode<'a>>(root: N) -> Vec<(String, String)>
         artists.push((name.to_owned(), if is_artist { browse_id(endpoint).to_owned() } else { String::new() }));
     }
     artists
+}
+
+/// [`parse_lyrics_page`] on a parsed document.
+pub fn lyrics_page_from<'a, N: JsonNode<'a>>(root: N) -> String {
+    let links = collect_renderers(root_object(root), "browseEndpoint");
+    let pages = links.into_iter().map(|link| text_of(link.get("browseId")));
+    pages.into_iter().find(|page| page.starts_with("MPLY")).unwrap_or_default().to_owned()
+}
+
+/// [`parse_lyrics`] on a parsed document.
+pub fn lyrics_from<'a, N: JsonNode<'a>>(root: N) -> Option<Lyrics> {
+    let root = root_object(root);
+    let mut lyrics = Lyrics::default();
+    if let Some(timed) = collect_renderers(root, "lyricsData").into_iter().next() {
+        for line in timed.get("timedLyricsData").into_iter().flat_map(JsonNode::elements) {
+            lyrics.lines.push(text_of(line.get("lyricLine")).trim().to_owned());
+            // Milliseconds, in a string.
+            let start = text_of(member(line.get("cueRange"), "startTimeMilliseconds"));
+            lyrics.starts.extend(start.parse::<u32>().map(|start| f64::from(start) / 1000.0));
+        }
+        // Some songs' lines come so without any times. A part of them, or times out of order, would light up the
+        // wrong lines.
+        if lyrics.starts.len() != lyrics.lines.len() || !lyrics.starts.is_sorted() {
+            lyrics.starts.clear();
+        }
+        text_of(timed.get("sourceMessage")).clone_into(&mut lyrics.source);
+    } else if let Some(plain) = collect_renderers(root, "musicDescriptionShelfRenderer").into_iter().next() {
+        lyrics.lines = runs(plain.get("description")).lines().map(|line| line.trim().to_owned()).collect();
+        lyrics.source = runs(plain.get("footer"));
+    }
+    lyrics.lines.iter().any(|line| !line.is_empty()).then_some(lyrics)
 }
 
 #[cfg(test)]

@@ -19,12 +19,14 @@ pub struct Request {
     pub language: String,
     /// "gl": the country whose catalog it is; empty for the one YouTube Music picks.
     pub region: String,
+    /// Asked as YouTube Music's Android app, the only one that gets the lyrics' times.
+    pub mobile: bool,
 }
 
 impl Request {
     /// A request answered in English, for YouTube Music's choice of country.
     pub fn new(endpoint: &'static str, body: Value) -> Self {
-        Self { endpoint, body, language: "en".into(), region: String::new() }
+        Self { endpoint, body, language: "en".into(), region: String::new(), mobile: false }
     }
 }
 
@@ -47,7 +49,8 @@ pub(crate) fn agent() -> &'static ureq::Agent {
 
 /// The body with YouTube Music's client context: any recent web client version will do.
 pub fn body(request: &Request) -> Value {
-    let mut client = json!({"clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": request.language});
+    let (name, version) = if request.mobile { ("ANDROID_MUSIC", "7.21.50") } else { ("WEB_REMIX", "1.20250101.01.00") };
+    let mut client = json!({"clientName": name, "clientVersion": version, "hl": request.language});
     if !request.region.is_empty() {
         client["gl"] = json!(request.region);
     }
@@ -250,6 +253,27 @@ mod tests {
             let songs = drift_core::parse_radio(&ask("next", json!({"playlistId": playlist, "isAudioOnly": true})));
             assert!(songs.len() > 3, "{playlist}: {songs:?}");
         }
+    }
+
+    /// Against YouTube Music itself: a song's lyrics with times and without, and a song that has none.
+    #[test]
+    #[ignore = "needs the network"]
+    fn youtube_gives_lyrics() {
+        let page = |id: &str| {
+            let song = Request::new("next", json!({"videoId": id, "isAudioOnly": true}));
+            drift_core::parse_lyrics_page(&post(&song).expect("an answer"))
+        };
+        let lyrics = |page: &str, mobile| {
+            let request = Request { mobile, ..Request::new("browse", json!({"browseId": page})) };
+            drift_core::parse_lyrics(&post(&request).expect("an answer"))
+        };
+        let song = page("s1ATTIQrmIQ");
+        let (timed, plain) = (lyrics(&song, true).expect("lyrics"), lyrics(&song, false).expect("lyrics"));
+        assert!(timed.lines.len() > 10 && timed.starts.len() == timed.lines.len(), "{} lines", timed.lines.len());
+        assert!(plain.lines.len() > 10 && plain.starts.is_empty(), "{} lines", plain.lines.len());
+        assert!(!timed.source.is_empty() && !plain.source.is_empty());
+        let instrumental = page("sWcLccMuCA8");
+        assert_eq!((lyrics(&instrumental, true), lyrics(&instrumental, false)), (None, None));
     }
 
     #[test]

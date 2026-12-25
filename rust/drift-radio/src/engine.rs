@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use drift_core::{
-    AddRadio, Artist, Genre, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tile, Track, is_link, simd,
+    AddRadio, Artist, Genre, Lyrics, Mode, Playlist, RadioQueue, RandomSource, SplitMix64, Tile, Track, is_link, simd,
     song_key, video_link_id,
 };
 use serde_json::{Value, json};
@@ -215,10 +215,14 @@ pub enum Command {
     Undo,
     /// Whether the full window shows, and so the small covers ([`Snapshot::row_covers`]).
     RowCovers(bool),
+    /// Whether the page with the lyrics is open: they are only asked for while it is.
+    ShowLyrics(bool),
     /// Jump by this many seconds.
     Seek(i64),
     /// Jump to this second.
     SeekTo(i64),
+    /// Jumps to the start of this line of the lyrics, those of the track with this id.
+    PlayLine(String, usize),
     /// Change the volume by this much.
     ChangeVolume(i64),
     /// Set the volume, 0–100.
@@ -295,6 +299,10 @@ pub mod changed {
     pub const PICTURES: u32 = 1 << 22;
     /// The liked artists.
     pub const LIKED_ARTISTS: u32 = 1 << 23;
+    /// The lyrics, or their loading.
+    pub const LYRICS: u32 = 1 << 24;
+    /// The line being sung.
+    pub const LYRICS_LINE: u32 = 1 << 25;
 }
 
 /// What [`Command::Undo`] would take back, for the window to say.
@@ -304,6 +312,22 @@ pub struct Undo {
     pub title: String,
     /// It was disliked; if not, it was taken out of Up next.
     pub disliked: bool,
+}
+
+/// The current track's lyrics, as far as they are known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum LyricsState {
+    /// Nobody has asked for them.
+    #[default]
+    Unasked,
+    /// On their way.
+    Loading,
+    /// YouTube Music has none for this track.
+    Missing,
+    /// They couldn't be loaded; opening the page again asks again.
+    Failed,
+    /// Here they are.
+    Found(Arc<Lyrics>),
 }
 
 /// What the window shows: a copy, swapped whole on each change. The lists
@@ -379,6 +403,10 @@ pub struct Snapshot {
     pub cookies: String,
     /// The last removal or dislike, while it can be undone.
     pub undo: Option<Undo>,
+    /// The current track's lyrics.
+    pub lyrics: LyricsState,
+    /// The line of them being sung, if they have times and the first has begun.
+    pub lyrics_line: Option<usize>,
     /// What changed since the snapshot before: [`changed`] bits.
     pub changed: u32,
 }
@@ -563,6 +591,17 @@ enum ArtistStage {
     Page,
 }
 
+/// What the pending lyrics request is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LyricsStage {
+    /// The song, which links to its lyrics' page.
+    Song,
+    /// That page with the lines' times.
+    Timed,
+    /// The page without them, as some lyrics have none.
+    Plain,
+}
+
 /// The radio a new playlist or genre takes over from, until that has loaded.
 struct Kept {
     radio: RadioQueue<SplitMix64>,
@@ -633,6 +672,7 @@ pub struct Backend<I: Io> {
     playlist_search_request: Option<u64>,
     artist_search_request: Option<u64>,
     artist_request: Option<(u64, ArtistStage)>,
+    lyrics_request: Option<(u64, LyricsStage)>,
     genres_request: Option<u64>,
     genre_request: Option<(u64, GenreStage)>,
 
@@ -661,6 +701,16 @@ pub struct Backend<I: Io> {
     /// The id of that artist's page, empty until it is known.
     artist_id: String,
     liked_artists: LikedArtists,
+
+    lyrics: LyricsState,
+    /// The video id of the track they are for.
+    lyrics_of: String,
+    /// The page they are on, while they load.
+    lyrics_page: String,
+    lyrics_line: Option<usize>,
+    /// The window's page with them is open.
+    lyrics_shown: bool,
+
     /// The pictures on the card and the liked artists' photos, while the full window shows.
     pictures: Pictures,
     /// Those asked for. One that couldn't be fetched stays here, so it isn't asked for again while it is to show.
@@ -812,6 +862,7 @@ impl<I: Io> Backend<I> {
             playlist_search_request: None,
             artist_search_request: None,
             artist_request: None,
+            lyrics_request: None,
             genres_request: None,
             genre_request: None,
             genres: Vec::new(),
@@ -833,6 +884,11 @@ impl<I: Io> Backend<I> {
             artist: None,
             artist_id: String::new(),
             liked_artists: LikedArtists::default(),
+            lyrics: LyricsState::default(),
+            lyrics_of: String::new(),
+            lyrics_page: String::new(),
+            lyrics_line: None,
+            lyrics_shown: false,
             pictures: HashMap::new(),
             asked_pictures: HashSet::new(),
             coming_pictures: HashSet::new(),
@@ -1002,10 +1058,12 @@ impl<I: Io> Backend<I> {
             Message::Tick => {
                 self.position = (self.position + 1) % self.duration.max(1);
                 self.emit(changed::POSITION);
+                self.follow_lyrics(self.position as f64);
             }
         }
         // Any of these may have ended the last yt-dlp a new one waits for.
         self.install_ytdlp();
+        self.update_lyrics();
     }
 
     /// Runs a command.
@@ -1027,6 +1085,7 @@ impl<I: Io> Backend<I> {
                 | Command::RemoveQueued(..)
                 | Command::Undo
                 | Command::RowCovers(_)
+                | Command::ShowLyrics(_)
                 | Command::OpenLiked
                 | Command::OpenArtistOf(..)
                 | Command::OpenArtist(..)
@@ -1077,6 +1136,7 @@ impl<I: Io> Backend<I> {
             Command::RemoveQueued(id, row) => self.remove_queued(&id, row),
             Command::Undo => self.undo(),
             Command::RowCovers(on) => self.show_row_covers(on),
+            Command::ShowLyrics(on) => self.show_lyrics(on),
             // A stream cut off there is another matter than one cut off where it was before.
             Command::Seek(seconds) => {
                 self.looked_at = None;
@@ -1086,6 +1146,7 @@ impl<I: Io> Backend<I> {
                 self.looked_at = None;
                 self.seek_to(seconds);
             }
+            Command::PlayLine(id, line) => self.play_line(&id, line),
             Command::ChangeVolume(delta) => self.set_volume(self.volume + delta),
             Command::SetVolume(volume) => self.set_volume(volume),
             Command::SetNormalize(on) => self.set_normalize(on),
@@ -1101,6 +1162,7 @@ impl<I: Io> Backend<I> {
                 self.emit(changed::CURRENT | changed::PLAYING);
             }
         }
+        self.update_lyrics();
     }
 
     /// A track is loaded and not paused.
@@ -1227,6 +1289,8 @@ impl<I: Io> Backend<I> {
                 title: undo.track().title.clone(),
                 disliked: matches!(undo, Undoable::Disliked { .. }),
             }),
+            lyrics: self.lyrics.clone(),
+            lyrics_line: self.lyrics_line,
             changed,
         }
     }
@@ -1539,6 +1603,7 @@ impl<I: Io> Backend<I> {
             body: json!({"browseId": "FEmusic_moods_and_genres"}),
             language,
             region: region.clone(),
+            mobile: false,
         };
         self.catalog_region = region;
         self.io.post(token, request);
@@ -1681,6 +1746,105 @@ impl<I: Io> Backend<I> {
         self.update_row_covers();
     }
 
+    /// The page with the lyrics opened or closed. Opened again, it asks again for those that couldn't be loaded.
+    fn show_lyrics(&mut self, on: bool) {
+        self.lyrics_shown = on;
+        if on && self.lyrics == LyricsState::Failed {
+            self.set_lyrics(LyricsState::Unasked);
+        }
+    }
+
+    /// Lets go of another track's lyrics, and asks for the current one's while the window shows them.
+    fn update_lyrics(&mut self) {
+        if self.lyrics_of != self.current.id {
+            self.lyrics_of.clone_from(&self.current.id);
+            self.lyrics_request = None;
+            self.set_lyrics(LyricsState::Unasked);
+        }
+        let shown = self.lyrics_shown && self.rows_shown;
+        if !shown || self.lyrics != LyricsState::Unasked || self.current.id.is_empty() {
+            return;
+        }
+        if self.demo {
+            self.set_lyrics(LyricsState::Found(Arc::new(demo_lyrics(self.duration))));
+        } else if self.current.id == FILE {
+            self.set_lyrics(LyricsState::Missing);
+        } else {
+            self.set_lyrics(LyricsState::Loading);
+            let song = json!({"videoId": self.current.id, "isAudioOnly": true});
+            self.ask_lyrics(LyricsStage::Song, Request::new("next", song));
+        }
+    }
+
+    fn ask_lyrics(&mut self, stage: LyricsStage, request: Request) {
+        let token = self.token();
+        self.lyrics_request = Some((token, stage));
+        self.io.post(token, request);
+    }
+
+    /// Asks for the page of the lyrics, with the lines' times or without. Not if the window's page was closed
+    /// meanwhile: opened again, it starts anew.
+    fn ask_lyrics_page(&mut self, stage: LyricsStage) {
+        if !(self.lyrics_shown && self.rows_shown) {
+            self.set_lyrics(LyricsState::Unasked);
+            return;
+        }
+        let request = Request {
+            language: self.names_language(),
+            mobile: stage == LyricsStage::Timed,
+            ..Request::new("browse", json!({"browseId": self.lyrics_page}))
+        };
+        self.ask_lyrics(stage, request);
+    }
+
+    fn lyrics_answered(&mut self, stage: LyricsStage, result: Result<Vec<u8>, String>) {
+        let lyrics = match (stage, &result) {
+            (LyricsStage::Song, Ok(json)) => {
+                self.lyrics_page = simd::parse_lyrics_page(json);
+                if self.lyrics_page.is_empty() {
+                    LyricsState::Missing
+                } else {
+                    self.ask_lyrics_page(LyricsStage::Timed);
+                    return;
+                }
+            }
+            // The app's answer is the likelier to change or fail; the web player's has the words at least.
+            (LyricsStage::Timed, answer) => match answer.as_ref().ok().and_then(|json| simd::parse_lyrics(json)) {
+                Some(lyrics) => LyricsState::Found(Arc::new(lyrics)),
+                None => {
+                    self.ask_lyrics_page(LyricsStage::Plain);
+                    return;
+                }
+            },
+            (LyricsStage::Plain, Ok(json)) => {
+                simd::parse_lyrics(json).map_or(LyricsState::Missing, |lyrics| LyricsState::Found(Arc::new(lyrics)))
+            }
+            (LyricsStage::Song | LyricsStage::Plain, Err(_)) => LyricsState::Failed,
+        };
+        self.set_lyrics(lyrics);
+    }
+
+    fn set_lyrics(&mut self, lyrics: LyricsState) {
+        if lyrics != self.lyrics {
+            self.lyrics = lyrics;
+            self.emit(changed::LYRICS);
+        }
+        // To the second for now; mpv's next position says it exactly.
+        self.follow_lyrics(self.position as f64);
+    }
+
+    /// Finds the line sung at this second.
+    fn follow_lyrics(&mut self, second: f64) {
+        let line = match &self.lyrics {
+            LyricsState::Found(lyrics) => lyrics.line_at(second),
+            _ => None,
+        };
+        if line != self.lyrics_line {
+            self.lyrics_line = line;
+            self.emit(changed::LYRICS_LINE);
+        }
+    }
+
     /// The artist on the card as one to like; none while the card loads.
     fn shown_artist(&self) -> Option<Tile> {
         let artist = self.artist.as_ref().filter(|_| self.artist_request.is_none() && !self.artist_id.is_empty())?;
@@ -1804,6 +1968,7 @@ impl<I: Io> Backend<I> {
                 body: json!({"browseId": "FEmusic_moods_and_genres_category", "params": genre.params}),
                 language: "en".into(),
                 region: genre.region.clone(),
+                mobile: false,
             }
         };
         let token = self.token();
@@ -2194,6 +2359,11 @@ impl<I: Io> Backend<I> {
         {
             self.artist_request = None;
             self.artist_answered(stage, result);
+        } else if let Some((pending, stage)) = self.lyrics_request
+            && pending == token
+        {
+            self.lyrics_request = None;
+            self.lyrics_answered(stage, result);
         } else if self.genres_request == Some(token) {
             self.catalog_loaded(result);
         } else if let Some((pending, stage)) = self.genre_request
@@ -2429,6 +2599,8 @@ impl<I: Io> Backend<I> {
         }
         self.load_current();
         self.position = 0;
+        // The same song again keeps its lyrics.
+        self.follow_lyrics(0.0);
         self.duration = self.current.duration as i64;
         self.set_status("");
         let id = self.current.id.clone();
@@ -3236,6 +3408,7 @@ impl<I: Io> Backend<I> {
                         self.set_error("", false);
                     }
                 }
+                self.follow_lyrics(value);
                 if position != self.position {
                     self.position = position;
                     self.emit(changed::POSITION);
@@ -3547,14 +3720,27 @@ impl<I: Io> Backend<I> {
     }
 
     fn seek_to(&mut self, seconds: i64) {
+        self.seek_exactly(seconds, json!(seconds));
+    }
+
+    /// Seeks to this second, or for mpv to this place in it.
+    fn seek_exactly(&mut self, seconds: i64, place: Value) {
         // A track still waiting for its stream has nothing to seek in yet; it starts there instead.
         if self.awaiting_stream {
             self.resume_at = seconds;
         } else if !self.current.id.is_empty() {
             self.play.at = None;
             self.sought = Some((seconds, self.io.now()));
-            self.io.mpv_command(json!(["seek", seconds, "absolute"]));
+            self.io.mpv_command(json!(["seek", place, "absolute"]));
         }
+    }
+
+    /// Seeks to the very start of the line: a whole second before it would play the end of the line before.
+    fn play_line(&mut self, id: &str, line: usize) {
+        let LyricsState::Found(lyrics) = &self.lyrics else { return };
+        let Some(start) = lyrics.starts.get(line).copied().filter(|_| id == self.lyrics_of) else { return };
+        self.looked_at = None;
+        self.seek_exactly(start as i64, json!(start));
     }
 
     fn set_volume(&mut self, target: i64) {
@@ -3717,6 +3903,21 @@ impl<I: Io> Backend<I> {
         self.history.push(track(40));
         self.emit(u32::MAX);
     }
+}
+
+/// Made-up lyrics for a track of this many seconds: a short, a long and a blank line in turn, with times.
+fn demo_lyrics(duration: i64) -> Lyrics {
+    let words = [
+        "♪",
+        "A line of the demo",
+        "Another line, which goes on for a good while, so that in a narrow window it takes more than one row",
+        "Строка на русском",
+        "",
+        "夜の歌",
+    ];
+    let starts: Vec<f64> = (0..duration / 4).map(|i| i as f64 * 4.0).collect();
+    let lines = words.iter().cycle().take(starts.len()).map(|line| (*line).to_owned()).collect();
+    Lyrics { lines, starts, source: "Demo".into() }
 }
 
 /// A made-up release or artist.

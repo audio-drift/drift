@@ -33,6 +33,8 @@ proptest! {
         prop_assert_eq!(drift_core::parse_artist(&bytes), simd::parse_artist(&bytes));
         prop_assert_eq!(drift_core::parse_artists(&bytes), simd::parse_artists(&bytes));
         prop_assert_eq!(drift_core::parse_track_artists(&bytes), simd::parse_track_artists(&bytes));
+        prop_assert_eq!(drift_core::parse_lyrics_page(&bytes), simd::parse_lyrics_page(&bytes));
+        prop_assert_eq!(drift_core::parse_lyrics(&bytes), simd::parse_lyrics(&bytes));
     }
 
     /// Valid JSON of any shape: the two backends see the same renderers.
@@ -48,6 +50,8 @@ proptest! {
         prop_assert_eq!(drift_core::parse_artist(b), simd::parse_artist(b));
         prop_assert_eq!(drift_core::parse_artists(b), simd::parse_artists(b));
         prop_assert_eq!(drift_core::parse_track_artists(b), simd::parse_track_artists(b));
+        prop_assert_eq!(drift_core::parse_lyrics_page(b), simd::parse_lyrics_page(b));
+        prop_assert_eq!(drift_core::parse_lyrics(b), simd::parse_lyrics(b));
     }
 
     /// A song key is never empty; a key built from a key is the same key.

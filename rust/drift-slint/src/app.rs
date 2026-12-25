@@ -23,7 +23,7 @@ use std::time::Duration;
 use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
 use drift_radio::backdrop::{self, Picture};
 use drift_radio::discord::Discord;
-use drift_radio::engine::{GenreSection as EngineSection, PHOTO, Undo, changed};
+use drift_radio::engine::{GenreSection as EngineSection, LyricsState, PHOTO, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
 use drift_radio::net::{self, scaled};
 use drift_radio::report::{self, Report, redact};
@@ -41,8 +41,8 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
-    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
+    GenreButton, GenreSection, HomeSong, LikedRow, LyricsAlign, LyricsLook, LyricsNote, MainWindow, MiniWindow, Mute,
+    PosterLine, Section, Shortcuts, Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -91,6 +91,26 @@ fn layout(settings: &Settings) -> WindowLayout {
 /// The layout shows the track alone, its pages a step away.
 fn staged(layout: WindowLayout) -> bool {
     matches!(layout, WindowLayout::Quiet | WindowLayout::Poster | WindowLayout::OneLine)
+}
+
+/// How the lyrics look: one of [`LYRICS_LOOKS`], or the list for anything else.
+const LYRICS_LOOK: &str = "lyrics";
+const LYRICS_LOOKS: [(&str, LyricsLook); 6] = [
+    ("list", LyricsLook::List),
+    ("focus", LyricsLook::Focus),
+    ("cover", LyricsLook::Cover),
+    ("poster", LyricsLook::Poster),
+    ("calm", LyricsLook::Calm),
+    ("wall", LyricsLook::Wall),
+];
+
+/// The side of the cover beside the lyrics, and of the one under a line of them, which has the whole page.
+const LYRICS_COVER: f32 = 260.0;
+const LYRICS_POSTER: u32 = 960;
+
+fn lyrics_look(settings: &Settings) -> LyricsLook {
+    let name = settings.string(LYRICS_LOOK);
+    LYRICS_LOOKS.iter().find(|(known, _)| *known == name).map_or(LyricsLook::List, |(_, look)| *look)
 }
 
 /// The most lines the poster has.
@@ -339,6 +359,7 @@ impl App {
         self.engine.send(Command::RowCovers(true));
         let view = self.engine.snapshot();
         window.set_layout(self.layout());
+        window.set_lyrics_look(lyrics_look(&self.settings.lock()));
         // The classic layout has no button for the playlist played last, but its link.
         if self.classic() {
             window.set_field_text(view.playlist_url.as_str().into());
@@ -700,6 +721,19 @@ impl App {
         theme.set_volume_fill(color(palette.progress.unwrap_or(themes::fade(palette.text, 0.8))));
         theme.set_volume_knob(color(palette.progress.unwrap_or(palette.text)));
         theme.set_like(color(palette.like.unwrap_or(accent)));
+        let lyrics = &palette.lyrics;
+        theme.set_lyrics_current(color(lyrics.current.unwrap_or(palette.text)));
+        theme.set_lyrics_lit(color(lyrics.current.unwrap_or(accent)));
+        theme.set_lyrics_past(lyrics.past.map_or_else(|| theme.get_text_faint(), color));
+        theme.set_lyrics_next(lyrics.next.map_or_else(|| theme.get_text_muted(), color));
+        theme.set_lyrics_size(lyrics.size.unwrap_or(0) as f32);
+        theme.set_lyrics_weight(lyrics.weight.and_then(|weight| i32::try_from(weight).ok()).unwrap_or(0));
+        theme.set_lyrics_gap(lyrics.gap.map_or(-1.0, |gap| gap as f32));
+        theme.set_lyrics_align(match lyrics.centered {
+            None => LyricsAlign::Auto,
+            Some(false) => LyricsAlign::Left,
+            Some(true) => LyricsAlign::Center,
+        });
         // The classic layout's corners are only rounded where the system says so.
         let radius = if self.classic() && !theme::has_rounding() { 0 } else { look.radius };
         theme.set_radius(palette.radius.unwrap_or(radius) as f32);
@@ -837,6 +871,18 @@ impl App {
             copy(&window, &view, true);
         }
         self.paint_windows();
+    }
+
+    /// The lyrics' look picked in Settings.
+    fn set_lyrics_look(&self, look: LyricsLook) {
+        let name = LYRICS_LOOKS.iter().find(|(_, known)| *known == look).map_or("list", |(name, _)| *name);
+        self.settings.lock().set(LYRICS_LOOK, name);
+        if let Some(window) = self.window() {
+            window.set_lyrics_look(look);
+            let view = self.engine.snapshot();
+            copy_lyrics_cover(&window, &view);
+            copy_verse(&window, &view);
+        }
     }
 
     /// The theme picked in Settings.
@@ -1084,6 +1130,7 @@ impl App {
         };
         window.on_play_next(send_row(Command::PlayNext));
         window.on_remove_queued(send_row(Command::RemoveQueued));
+        window.on_play_line(send_row(Command::PlayLine));
 
         let app = Rc::downgrade(self);
         let weak = window.as_weak();
@@ -1099,6 +1146,12 @@ impl App {
         window.on_set_layout(move |layout| {
             if let Some(app) = app.upgrade() {
                 app.set_layout(layout);
+            }
+        });
+        let app = Rc::downgrade(self);
+        window.on_set_lyrics_look(move |look| {
+            if let Some(app) = app.upgrade() {
+                app.set_lyrics_look(look);
             }
         });
         let app = Rc::downgrade(self);
@@ -1140,6 +1193,14 @@ impl App {
             }
         }));
         window.on_open_liked(send(|| Command::OpenLiked));
+        let engine = self.sender();
+        let weak = window.as_weak();
+        window.on_show_lyrics(move |on| {
+            engine.send(Command::ShowLyrics(on));
+            if let Some(window) = weak.upgrade() {
+                copy_lyrics_cover(&window, &engine.snapshot());
+            }
+        });
         // On a screen of another scale the pictures are made anew, to its pixels.
         window.on_rescaled(call(|app| {
             if let Some(window) = app.window() {
@@ -1608,6 +1669,46 @@ fn tiles(tiles: &[Tile], view: &Snapshot, drawn: &VecModel<HomeSong>, side: u32)
     tiles.iter().map(tile).collect()
 }
 
+/// Copies the lyrics, or why there are none.
+fn copy_lyrics(window: &MainWindow, lyrics: &LyricsState) {
+    let (note, found) = match lyrics {
+        LyricsState::Unasked => (LyricsNote::None, None),
+        LyricsState::Loading => (LyricsNote::Loading, None),
+        LyricsState::Missing => (LyricsNote::Missing, None),
+        LyricsState::Failed => (LyricsNote::Failed, None),
+        LyricsState::Found(lyrics) => (LyricsNote::None, Some(lyrics)),
+    };
+    let lines = found.into_iter().flat_map(|lyrics| &lyrics.lines).map(|line| line.as_str().into());
+    // Those of the song before were read to somewhere else.
+    window.set_lyrics_line(-1);
+    window.set_lyrics(model(lines.collect()));
+    window.set_lyrics_note(note);
+    window.set_lyrics_timed(found.is_some_and(|lyrics| !lyrics.starts.is_empty()));
+    window.set_lyrics_source(found.map(|lyrics| lyrics.source.as_str()).unwrap_or_default().into());
+}
+
+/// The cover for the looks of the lyrics that have it, while they show: a large one takes a while to make.
+fn copy_lyrics_cover(window: &MainWindow, view: &Snapshot) {
+    let side = match window.get_lyrics_look() {
+        _ if window.get_section() != Section::Lyrics => None,
+        LyricsLook::Cover => Some(pixels(window.window(), LYRICS_COVER)),
+        LyricsLook::Poster => Some(LYRICS_POSTER),
+        _ => None,
+    };
+    let cover = side.and_then(|side| view.cover.as_ref().map(|(_, cover)| picture(cover, side)));
+    window.set_lyrics_cover(cover.unwrap_or_default());
+}
+
+/// The line being sung as the poster has it, and a note where nobody sings.
+fn copy_verse(window: &MainWindow, view: &Snapshot) {
+    let line = match (&view.lyrics, view.lyrics_line) {
+        _ if window.get_lyrics_look() != LyricsLook::Poster => return window.set_verse(ModelRc::default()),
+        (LyricsState::Found(lyrics), Some(line)) => lyrics.lines.get(line).map(String::as_str),
+        _ => None,
+    };
+    window.set_verse(model(poster_lines(line.filter(|line| !line.trim().is_empty()).unwrap_or("♪"))));
+}
+
 /// Copies the artist's card, its pictures too. The rows and tiles stay in place as those come.
 fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
     let none = Artist::default();
@@ -1777,6 +1878,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     if changed(changed::COVER) {
         let small = view.cover.as_ref().map(|(_, cover)| picture(cover, pixels(window.window(), PLAYER_COVER)));
         window.set_small_cover(small.unwrap_or_default());
+        copy_lyrics_cover(window, view);
     }
     if changed(changed::CURRENT) {
         window.set_track_id(view.current.id.as_str().into());
@@ -1867,6 +1969,16 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
             window.invoke_artist_changed();
         }
     }
+    if changed(changed::LYRICS) {
+        copy_lyrics(window, &view.lyrics);
+        if !all {
+            window.invoke_lyrics_changed();
+        }
+    }
+    if changed(changed::LYRICS | changed::LYRICS_LINE) {
+        window.set_lyrics_line(view.lyrics_line.and_then(|line| i32::try_from(line).ok()).unwrap_or(-1));
+        copy_verse(window, view);
+    }
     if changed(changed::RESULTS) {
         window.set_query(view.query.as_str().into());
         // Another search starts at the top of a list of its own.
@@ -1933,6 +2045,8 @@ mod tests {
     };
     use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, LogicalRect, WindowInner};
     use slint::{EventLoopError, LogicalPosition, PhysicalSize, PlatformError};
+
+    use drift_core::Lyrics;
 
     use super::*;
 
@@ -3426,6 +3540,13 @@ mod tests {
             self.wait(301);
         }
 
+        /// Until the lyrics have gone to their line.
+        fn glide(&self) {
+            for _ in 0..20 {
+                self.wait(16);
+            }
+        }
+
         fn hear(&self, view: &Snapshot) {
             copy(&self.window, view, false);
             update_timers_and_animations();
@@ -3579,6 +3700,347 @@ mod tests {
     fn undoable(title: &str, disliked: bool) -> Snapshot {
         let undo = Some(Undo { title: title.to_owned(), disliked });
         Snapshot { upcoming: songs("abcdefgh"), undo, changed: changed::UNDO, ..Snapshot::default() }
+    }
+
+    /// A track of 200 seconds with this many lines of lyrics, one every two seconds from the second one on.
+    fn sung(lines: usize, line: Option<usize>) -> Snapshot {
+        let text = |i: usize| if i == 2 { String::new() } else { format!("Line {i}") };
+        let lyrics = Lyrics {
+            lines: (0..lines).map(text).collect(),
+            starts: (0..lines).map(|i| 2.0 + 2.0 * i as f64).collect(),
+            source: "Source: X".into(),
+        };
+        Snapshot {
+            current: Track::new("a", "Song", "Artist"),
+            duration: 200,
+            lyrics: LyricsState::Found(Arc::new(lyrics)),
+            lyrics_line: line,
+            changed: changed::CURRENT | changed::DURATION | changed::LYRICS | changed::LYRICS_LINE,
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn w_opens_the_lyrics_in_every_layout() {
+        let screen = Screen::classic();
+        let window = &screen.window;
+        window.on_show_lyrics(tells(&screen.heard, "lyrics"));
+        for (_, layout) in LAYOUTS {
+            window.set_layout(layout);
+            let rest = if staged(layout) { Section::Track } else { Section::UpNext };
+            screen.show(rest);
+            screen.hear(&sung(5, Some(1)));
+            screen.heard.take();
+            // On the Russian layout too, and held down it opens them once.
+            assert_eq!(
+                (screen.hold("ц").as_str(), window.get_section()),
+                ("lyrics true", Section::Lyrics),
+                "{layout:?}"
+            );
+            screen.settle();
+            assert!(screen.find("Line 1").is_some() && screen.find("Source: X").is_some(), "{layout:?}");
+            assert_eq!(window.get_section(), Section::Lyrics);
+            assert_eq!((screen.key("w").as_str(), window.get_section()), ("lyrics false", rest), "{layout:?}");
+            screen.settle();
+            assert!(screen.find("Line 1").is_none(), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn the_lyrics_open_from_the_tabs_and_the_menus() {
+        let screen = Screen::classic();
+        for layout in [WindowLayout::Classic, WindowLayout::Menu, WindowLayout::Quiet] {
+            screen.window.set_layout(layout);
+            screen.hear(&sung(5, None));
+            screen.show(if staged(layout) { Section::Track } else { Section::UpNext });
+            if staged(layout) {
+                screen.click_on("Menu");
+                screen.settle();
+            }
+            screen.click_on("Lyrics");
+            assert_eq!(screen.window.get_section(), Section::Lyrics, "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_pressed_plays() {
+        let screen = Screen::new();
+        let line = tells(&screen.heard, "line");
+        screen.window.on_play_line(move |id, row| line(format!("{row} of {id}")));
+        screen.show(Section::Lyrics);
+        screen.hear(&sung(5, None));
+        // They have just come, so a press may have been meant for something else.
+        assert_eq!(screen.click_on("Line 3"), "");
+        screen.settle();
+        assert_eq!(screen.click_on("Line 3"), "line 3 of a");
+        // Without times there is nowhere to seek.
+        let mut view = sung(5, None);
+        if let LyricsState::Found(lyrics) = &mut view.lyrics {
+            Arc::make_mut(lyrics).starts.clear();
+        }
+        screen.hear(&view);
+        screen.settle();
+        assert_eq!(screen.click_on("Line 3"), "");
+    }
+
+    #[test]
+    fn the_line_sung_stays_in_sight() {
+        let screen = Screen::new();
+        let sing = |line: Option<usize>| {
+            screen.hear(&Snapshot { changed: changed::LYRICS_LINE, ..sung(60, line) });
+            // The page goes there in a quarter of a second.
+            screen.glide();
+        };
+        let line = |i: usize| sing(Some(i));
+        let middle = |i: usize| screen.find(&format!("Line {i}")).map(|place| place.center().y);
+        // Opened in the middle of the song.
+        screen.hear(&sung(60, Some(30)));
+        screen.show(Section::Lyrics);
+        // The first frame makes the lines, and the next has them in place.
+        screen.read();
+        screen.wait(16);
+        let y = middle(30).expect("the line in sight");
+        assert!((150.0..400.0).contains(&y), "{y}");
+        line(31);
+        assert!(middle(31).is_some_and(|at| (at - y).abs() < 2.0), "{:?}", middle(31));
+        // At the ends the page goes no further than its own.
+        line(0);
+        let first = middle(0).expect("the first line in sight");
+        assert!(first < y - 50.0, "{first}");
+        line(59);
+        assert!(middle(59).is_some_and(|at| at > y + 50.0));
+        // The song starts over, and its first line has yet to come.
+        sing(None);
+        // But for its letters, which are smaller while it isn't sung.
+        assert!(middle(0).is_some_and(|at| (at - first).abs() < 3.0), "{:?}", middle(0));
+
+        // Scrolled by hand it stays for five seconds, then goes on with the song.
+        line(30);
+        let position = LogicalPosition::new(300.0, 300.0);
+        let wheel = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 300.0 };
+        screen.window.window().dispatch_event(wheel);
+        screen.wait(1000);
+        let there = middle(24).expect("an earlier line in sight");
+        line(31);
+        assert_eq!(middle(24), Some(there));
+        screen.wait(5001);
+        line(32);
+        assert!(middle(32).is_some_and(|at| (at - y).abs() < 2.0), "{:?}", middle(32));
+    }
+
+    /// The lyrics in this look, the window this large, line 20 of 40 being sung.
+    fn looking(look: LyricsLook, width: u32, height: u32) -> Screen<MainWindow> {
+        let screen = Screen::new();
+        screen.window.window().set_size(PhysicalSize::new(width, height));
+        screen.window.set_lyrics_look(look);
+        let cover = Some(("a".into(), Arc::new(Cover { side: 4, rgba: vec![200; 64] })));
+        let view = Snapshot { cover, ..sung(40, Some(20)) };
+        screen.hear(&Snapshot { changed: view.changed | changed::COVER, ..view });
+        screen.show(Section::Lyrics);
+        screen.read();
+        screen.wait(16);
+        screen.glide();
+        screen
+    }
+
+    /// Each test of a look has a thread of its own, as a platform is set once in each.
+    fn in_each_look(run: fn(LyricsLook)) {
+        for (name, look) in LYRICS_LOOKS {
+            std::thread::spawn(move || run(look)).join().unwrap_or_else(|_| panic!("in {name}"));
+        }
+    }
+
+    #[test]
+    fn every_look_shows_the_line_being_sung() {
+        in_each_look(|look| {
+            let screen = looking(look, 600, 440);
+            for (width, height) in [(600, 440), (1000, 680)] {
+                screen.window.window().set_size(PhysicalSize::new(width, height));
+                screen.read();
+                screen.glide();
+                let label = if look == LyricsLook::Poster { "20" } else { "Line 20" };
+                let place = screen.find(label).unwrap_or_else(|| panic!("no line at {width}"));
+                assert!(place.min_y() > 60.0 && place.max_y() < height as f32 - 96.0, "{width}: {place:?}");
+                assert!(place.min_x() > 0.0 && place.max_x() <= width as f32, "{width}: {place:?}");
+                // What comes next shows in all of them, and in focus nothing further does.
+                assert!(screen.find("Line 21").is_some(), "{width}");
+                let further = !matches!(look, LyricsLook::Focus | LyricsLook::Poster);
+                assert_eq!(screen.find("Line 22").is_some(), further, "{width}");
+            }
+        });
+    }
+
+    #[test]
+    fn focus_shows_the_rest_to_those_who_look() {
+        let screen = looking(LyricsLook::Focus, 600, 560);
+        assert!(screen.find("Line 24").is_none());
+        let position = LogicalPosition::new(300.0, 300.0);
+        let wheel = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -60.0 };
+        screen.window.window().dispatch_event(wheel);
+        screen.wait(16);
+        assert!(screen.find("Line 24").is_some());
+        screen.wait(5001);
+        assert!(screen.find("Line 24").is_none());
+        // However far they went, the line being sung is back then.
+        for _ in 0..6 {
+            let wheel = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 120.0 };
+            screen.window.window().dispatch_event(wheel);
+            screen.wait(16);
+        }
+        assert!(screen.find("Line 20").is_none());
+        screen.wait(5001);
+        screen.glide();
+        assert!(screen.find("Line 20").is_some_and(|line| (150.0..400.0).contains(&line.center().y)));
+        // Before anybody sings the first line waits in the middle.
+        screen.hear(&Snapshot { changed: changed::LYRICS_LINE, ..sung(40, None) });
+        screen.glide();
+        assert!(screen.find("Line 0").is_some_and(|first| (150.0..400.0).contains(&first.center().y)));
+        assert!(screen.find("Line 1").is_none());
+    }
+
+    #[test]
+    fn without_times_every_look_shows_all_the_lines() {
+        in_each_look(|look| {
+            let screen = looking(look, 600, 560);
+            let mut view = sung(40, None);
+            if let LyricsState::Found(lyrics) = &mut view.lyrics {
+                Arc::make_mut(lyrics).starts.clear();
+            }
+            screen.hear(&view);
+            screen.settle();
+            screen.glide();
+            for label in
+                ["These lyrics come without times, so they don't follow the song", "Line 0", "Line 1", "Line 3"]
+            {
+                assert!(screen.find(label).is_some(), "{label}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_cover_is_beside_the_lyrics_where_there_is_room() {
+        let screen = looking(LyricsLook::Cover, 1000, 680);
+        let left = |look, width, height| {
+            screen.window.set_lyrics_look(look);
+            screen.window.window().set_size(PhysicalSize::new(width, height));
+            screen.read();
+            screen.glide();
+            screen.find("Line 20").expect("the line").min_x()
+        };
+        assert!(left(LyricsLook::Cover, 1000, 680) > left(LyricsLook::List, 1000, 680) + 250.0);
+        assert_eq!(left(LyricsLook::Cover, 600, 680), left(LyricsLook::List, 600, 680));
+        assert_eq!(left(LyricsLook::Cover, 1000, 440), left(LyricsLook::List, 1000, 440));
+    }
+
+    #[test]
+    fn the_poster_of_the_lyrics_is_never_small() {
+        let screen = looking(LyricsLook::Poster, 600, 440);
+        // As many lines as the poster has.
+        let words = || Lyrics { lines: vec!["one two three four".into()], starts: vec![0.0], source: String::new() };
+        for (_, layout) in LAYOUTS {
+            screen.window.set_layout(layout);
+            for (width, height) in [(600, 440), (600, 480), (600, 520), (720, 560), (1000, 680)] {
+                screen.window.window().set_size(PhysicalSize::new(width, height));
+                screen.hear(&Snapshot { lyrics: LyricsState::Found(Arc::new(words())), ..sung(1, Some(0)) });
+                screen.read();
+                screen.glide();
+                let line = screen.find("FOUR").or_else(|| screen.find("one two three four"));
+                let high = line.expect("the line").height();
+                assert!(high >= 24.0, "{high} in {layout:?} at {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_poster_gives_way_to_the_list_on_the_line_being_sung() {
+        let screen = looking(LyricsLook::Poster, 1246, 732);
+        assert!(screen.find("20").is_some());
+        // A tiling window manager makes it lower than Drift asks for, and the page is drawn anew.
+        screen.window.window().set_size(PhysicalSize::new(618, 361));
+        for _ in 0..3 {
+            screen.read();
+            screen.glide();
+        }
+        let line = screen.find("Line 20").expect("the line being sung");
+        assert!((100.0..265.0).contains(&line.center().y), "{line:?}");
+        screen.window.window().set_size(PhysicalSize::new(1246, 732));
+        screen.read();
+        assert!(screen.find("20").is_some() && screen.find("Line 20").is_none());
+    }
+
+    #[test]
+    fn the_corners_menu_scrolls_in_a_low_window() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            screen.window.window().set_size(PhysicalSize::new(600, 440));
+            // With all the rows it can have.
+            screen.window.set_results(model(vec![SongRow::default()]));
+            screen.window.set_card_open(true);
+            screen.window.set_card_name("Somebody".into());
+            screen.show(Section::Lyrics);
+            screen.click_on("Menu");
+            screen.settle();
+            let position = LogicalPosition::new(450.0, 300.0);
+            let wheel = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -300.0 };
+            screen.window.window().dispatch_event(wheel);
+            screen.settle();
+            let last = screen.find("Keyboard shortcuts").expect("the last row");
+            assert!(last.max_y() <= 440.0, "{last:?}");
+            screen.click_on("Keyboard shortcuts");
+            assert!(screen.find("Play or pause").is_some());
+        });
+    }
+
+    #[test]
+    fn the_lyrics_look_is_picked_in_settings_and_kept() {
+        OffScreen::start();
+        let app = demo();
+        app.show();
+        let window = app.window().expect("the full window");
+        assert_eq!(window.get_lyrics_look(), LyricsLook::List, "the list comes first");
+        window.set_section(Section::Lyrics);
+        update_timers_and_animations();
+        for (name, look, side) in
+            [("poster", LyricsLook::Poster, 960), ("cover", LyricsLook::Cover, 260), ("wall", LyricsLook::Wall, 0)]
+        {
+            window.invoke_set_lyrics_look(look);
+            assert_eq!((window.get_lyrics_look(), app.settings.lock().string(LYRICS_LOOK).as_str()), (look, name));
+            assert_eq!(window.get_lyrics_cover().size().width, side, "{name}");
+            assert_eq!(window.get_verse().row_count() > 0, look == LyricsLook::Poster, "{name}");
+        }
+        // The cover is made as the page opens, and goes with it.
+        window.invoke_set_lyrics_look(LyricsLook::Poster);
+        for (section, side) in [(Section::Home, 0), (Section::Lyrics, 960)] {
+            window.set_section(section);
+            update_timers_and_animations();
+            assert_eq!(window.get_lyrics_cover().size().width, side, "{section:?}");
+        }
+        app.window.take();
+        app.show();
+        assert_eq!(app.window().expect("another window").get_lyrics_look(), LyricsLook::Poster);
+        app.settings.lock().set(LYRICS_LOOK, "gone");
+        assert_eq!(lyrics_look(&app.settings.lock()), LyricsLook::List);
+        uninstall();
+    }
+
+    #[test]
+    fn the_page_says_why_there_are_no_lyrics() {
+        let screen = Screen::new();
+        screen.show(Section::Lyrics);
+        assert!(screen.find("Nothing is playing").is_some());
+        for (lyrics, note) in [
+            (LyricsState::Loading, "Loading…"),
+            (LyricsState::Missing, "YouTube Music has no lyrics for this track"),
+            (LyricsState::Failed, "Couldn't load the lyrics. Press W twice to try again."),
+        ] {
+            screen.hear(&Snapshot { lyrics, ..sung(0, None) });
+            assert!(screen.find(note).is_some(), "{note}");
+        }
+        screen.hear(&sung(3, None));
+        assert!(screen.find("Line 0").is_some());
+        // Another track's.
+        screen.hear(&Snapshot { lyrics: LyricsState::Loading, ..sung(0, None) });
+        assert!(screen.find("Line 0").is_none() && screen.find("Loading…").is_some());
     }
 
     #[test]

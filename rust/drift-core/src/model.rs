@@ -73,6 +73,24 @@ pub struct Tile {
     pub picture: String,
 }
 
+/// A song's lyrics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lyrics {
+    /// The lines, blank ones between the verses too.
+    pub lines: Vec<String>,
+    /// The second each line starts at, in order; empty for lyrics without times.
+    pub starts: Vec<f64>,
+    /// "Source: Musixmatch", in the language asked for.
+    pub source: String,
+}
+
+impl Lyrics {
+    /// The line sung at this second: none before the first, or without times.
+    pub fn line_at(&self, second: f64) -> Option<usize> {
+        self.starts.partition_point(|start| *start <= second).checked_sub(1)
+    }
+}
+
 /// An artist's page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Artist {

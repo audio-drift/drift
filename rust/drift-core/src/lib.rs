@@ -41,10 +41,10 @@ pub mod text;
 pub mod walk;
 
 pub use genres::merge_genres;
-pub use model::{Artist, Genre, Playlist, Tile, Track};
+pub use model::{Artist, Genre, Lyrics, Playlist, Tile, Track};
 pub use parse::{
-    parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_genres, parse_playlists, parse_radio,
-    parse_search, parse_track_artists,
+    parse_artist, parse_artists, parse_entries, parse_genre_playlists, parse_genres, parse_lyrics, parse_lyrics_page,
+    parse_playlists, parse_radio, parse_search, parse_track_artists,
 };
 pub use queue::{AddRadio, CHAIN_EMPTY_MIXES, Mode, RadioQueue};
 pub use rng::{RandomSource, SplitMix64};
