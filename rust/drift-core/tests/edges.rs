@@ -205,6 +205,51 @@ fn artists_found_and_of_a_track() {
 }
 
 #[test]
+fn lyrics_with_times_and_without() {
+    let page = r#"{"tabs": [{"tabRenderer": {"title": "Up next"}},
+        {"tabRenderer": {"endpoint": {"browseEndpoint": {"browseId": "MPLYt_x-1"}}}},
+        {"tabRenderer": {"endpoint": {"browseEndpoint": {"browseId": "MPTRt_x-1"}}}}]}"#;
+    assert_eq!(both(drift_core::parse_lyrics_page, simd::parse_lyrics_page, page), "MPLYt_x-1");
+    assert_eq!(both(drift_core::parse_lyrics_page, simd::parse_lyrics_page, r#"{"tabs": []}"#), "");
+
+    let timed = |lines: &[(&str, &str)]| {
+        let line = |(text, at): &(&str, &str)| {
+            format!(r#"{{"lyricLine": "{text}", "cueRange": {{"startTimeMilliseconds": {at}}}}}"#)
+        };
+        let lines: Vec<String> = lines.iter().map(line).collect();
+        let json = format!(
+            r#"{{"a": {{"lyricsData": {{"timedLyricsData": [{}], "sourceMessage": "Source: X"}}}}}}"#,
+            lines.join(",")
+        );
+        both(drift_core::parse_lyrics, simd::parse_lyrics, &json)
+    };
+    let lyrics =
+        timed(&[("♪", r#""0""#), ("One ", r#""1500""#), ("", r#""3000""#), ("Two", r#""4000""#)]).expect("lyrics");
+    assert_eq!((lyrics.lines.join("|").as_str(), lyrics.source.as_str()), ("♪|One||Two", "Source: X"));
+    assert_eq!(lyrics.starts, [0.0, 1.5, 3.0, 4.0]);
+    let at = [-1.0, 0.0, 1.49, 1.5, 3.9, 400.0].map(|second| lyrics.line_at(second));
+    assert_eq!(at, [None, Some(0), Some(0), Some(1), Some(2), Some(3)]);
+    // Times that go back are no times, but the lines are still lyrics.
+    let lyrics = timed(&[("One", r#""5000""#), ("Two", r#""1000""#)]).expect("lyrics");
+    assert_eq!((lyrics.lines.len(), lyrics.starts.len(), lyrics.line_at(9.0)), (2, 0, None));
+    assert_eq!(timed(&[]), None);
+    // Nor are some of them, or none, as YouTube Music sends for some songs: no line is lit then.
+    let lyrics = timed(&[("One", r#""0""#), ("Two", "null")]).expect("lyrics");
+    assert_eq!((lyrics.lines.len(), lyrics.starts.len()), (2, 0));
+    let bare = r#"{"a": {"lyricsData": {"timedLyricsData": [{"lyricLine": "One"}, {"lyricLine": "Two"}]}}}"#;
+    let lyrics = both(drift_core::parse_lyrics, simd::parse_lyrics, bare).expect("lyrics");
+    assert_eq!((lyrics.lines.join("|").as_str(), lyrics.line_at(60.0)), ("One|Two", None));
+
+    let plain = r#"{"a": {"musicDescriptionShelfRenderer": {
+        "description": {"runs": [{"text": "One\r\n\r\nTwo\n"}]}, "footer": {"runs": [{"text": "Source: Y"}]}}}}"#;
+    let lyrics = both(drift_core::parse_lyrics, simd::parse_lyrics, plain).expect("lyrics");
+    assert_eq!((lyrics.lines.join("|").as_str(), lyrics.source.as_str()), ("One||Two", "Source: Y"));
+    assert_eq!(lyrics.line_at(9.0), None);
+    let none = r#"{"contents": {"messageRenderer": {"text": {"runs": [{"text": "Lyrics not available"}]}}}}"#;
+    assert_eq!(both(drift_core::parse_lyrics, simd::parse_lyrics, none), None);
+}
+
+#[test]
 fn documents_with_pairs_and_lone_surrogates() {
     // A valid pair next to a lone surrogate: the retry keeps the pair.
     let json = r#"{"entries": [{"id": "a", "title": "\ud83d\ude00\udc00"}]}"#;

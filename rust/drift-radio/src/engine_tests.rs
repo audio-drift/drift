@@ -3917,3 +3917,201 @@ fn liked_artists_photos_come_a_few_at_once() {
     backend.command(Command::RowCovers(true));
     assert_eq!(backend.io().pictures.len(), asked);
 }
+
+/// A song's `next`, with its lyrics on this page.
+fn song_with_lyrics(page: &str) -> Vec<u8> {
+    json!({"a": {"tabRenderer": {"endpoint": {"browseEndpoint": {"browseId": page}}}}}).to_string().into_bytes()
+}
+
+/// The page as the Android app gets it, each line with its milliseconds.
+fn timed_lyrics(lines: &[(&str, u32)]) -> Vec<u8> {
+    let line =
+        |(text, at): &(&str, u32)| json!({"lyricLine": text, "cueRange": {"startTimeMilliseconds": at.to_string()}});
+    let lines: Vec<Value> = lines.iter().map(line).collect();
+    json!({"a": {"lyricsData": {"timedLyricsData": lines, "sourceMessage": "Source: X"}}}).to_string().into_bytes()
+}
+
+/// The page as the web player gets it.
+fn plain_lyrics(text: &str) -> Vec<u8> {
+    json!({"a": {"musicDescriptionShelfRenderer": {"description": {"runs": [{"text": text}]}}}})
+        .to_string()
+        .into_bytes()
+}
+
+/// "a" plays at second 5 in the full window, with the page for the lyrics open.
+fn reading() -> Backend<FakeIo> {
+    let mut backend = playing();
+    backend.command(Command::RowCovers(true));
+    backend.command(Command::ShowLyrics(true));
+    backend
+}
+
+impl Backend<FakeIo> {
+    /// The lyrics' lines, if they are there.
+    fn lines(&self) -> Option<String> {
+        match self.view().lyrics {
+            LyricsState::Found(lyrics) => Some(lyrics.lines.join("|")),
+            _ => None,
+        }
+    }
+
+    /// The last request: its endpoint, the id it is about, and whether it is the app's.
+    fn asked_last(&mut self) -> (&'static str, String, bool) {
+        let request = &self.io.posts.last().expect("a request").1;
+        let id = [&request.body["videoId"], &request.body["browseId"]].into_iter().find_map(Value::as_str);
+        (request.endpoint, id.unwrap_or_default().to_owned(), request.mobile)
+    }
+}
+
+#[test]
+fn the_lyrics_follow_the_song() {
+    let mut backend = playing();
+    backend.command(Command::SetLanguage("ru".into()));
+    // Nothing is asked for before the page is open, nor while no full window shows.
+    let asked = backend.io().posts.len();
+    backend.command(Command::ShowLyrics(true));
+    assert_eq!((backend.view().lyrics, backend.io().posts.len()), (LyricsState::Unasked, asked));
+    backend.command(Command::RowCovers(true));
+    assert_eq!((backend.view().lyrics, backend.asked_last()), (LyricsState::Loading, ("next", "a".into(), false)));
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    assert_eq!(backend.asked_last(), ("browse", "MPLYa".into(), true));
+    assert_eq!(backend.io().posts.last().unwrap().1.language, "ru");
+    backend.answer_last(timed_lyrics(&[("One", 1000), ("Two", 5500), ("Three", 9000)]));
+    assert_eq!((backend.lines().as_deref(), backend.view().lyrics_line), (Some("One|Two|Three"), Some(0)));
+
+    // Between the seconds too, and only a new line is news.
+    let at = |backend: &mut Backend<FakeIo>, second: f64| {
+        backend.take_changes();
+        backend.handle(Message::Mpv(mpv::Event::Position(second)));
+        (backend.view().lyrics_line, backend.take_changes() & changed::LYRICS_LINE != 0)
+    };
+    assert_eq!(at(&mut backend, 5.4), (Some(0), false));
+    assert_eq!(at(&mut backend, 5.6), (Some(1), true));
+    assert_eq!(at(&mut backend, 30.0), (Some(2), true));
+    // Back, as after a seek or when the track repeats.
+    assert_eq!(at(&mut backend, 0.5), (None, true));
+
+    // Closed and opened, they are still there.
+    let asked = backend.io().posts.len();
+    backend.command(Command::ShowLyrics(false));
+    backend.command(Command::ShowLyrics(true));
+    assert_eq!((backend.lines().is_some(), backend.io().posts.len()), (true, asked));
+}
+
+#[test]
+fn another_track_has_other_lyrics() {
+    let mut backend = reading();
+    let first = backend.io().posts.last().unwrap().0;
+    backend.command(Command::Next);
+    assert_eq!(backend.current().id, "b");
+    assert_eq!((backend.view().lyrics, backend.asked_last().1), (LyricsState::Loading, "b".into()));
+    // What comes late for the track before is dropped.
+    let asked = backend.io().posts.len();
+    backend.handle(Message::Reply(first, Ok(song_with_lyrics("MPLYa"))));
+    assert_eq!(backend.io().posts.len(), asked);
+    backend.answer_last(song_with_lyrics("MPLYb"));
+    backend.answer_last(timed_lyrics(&[("One", 0)]));
+    assert_eq!((backend.lines().as_deref(), backend.view().lyrics_line), (Some("One"), Some(0)));
+    // With the page closed the next track's aren't asked for, and the old ones are gone.
+    backend.command(Command::ShowLyrics(false));
+    backend.command(Command::Next);
+    let view = backend.view();
+    assert_eq!((view.current.id.as_str(), view.lyrics, view.lyrics_line), ("c", LyricsState::Unasked, None));
+    assert!(!backend.io().posts.iter().any(|(_, r)| r.body["videoId"] == "c" && r.body.get("playlistId").is_none()));
+}
+
+#[test]
+fn lyrics_without_times_none_and_a_lost_network() {
+    // Without times the words are still there.
+    let mut backend = reading();
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    backend.answer_last(b"{}".to_vec());
+    assert_eq!(backend.asked_last(), ("browse", "MPLYa".into(), false));
+    backend.answer_last(plain_lyrics("One\r\nTwo"));
+    backend.handle(Message::Mpv(mpv::Event::Position(8.0)));
+    assert_eq!((backend.lines().as_deref(), backend.view().lyrics_line), (Some("One|Two"), None));
+    // So they are if only the app's answer can't be had.
+    let mut backend = reading();
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    backend.fail_last();
+    backend.answer_last(plain_lyrics("One"));
+    assert_eq!(backend.lines().as_deref(), Some("One"));
+
+    // A song without any, and one without even a page for them. The radio has no error to show for it.
+    let mut backend = reading();
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    backend.answer_last(b"{}".to_vec());
+    backend.answer_last(b"{}".to_vec());
+    assert_eq!((backend.view().lyrics, backend.error()), (LyricsState::Missing, ""));
+    let mut backend = reading();
+    backend.answer_last(b"{}".to_vec());
+    assert_eq!(backend.view().lyrics, LyricsState::Missing);
+
+    // The network lost: not asked again by itself, but when the page opens again.
+    let mut backend = reading();
+    backend.fail_last();
+    assert_eq!((backend.view().lyrics, backend.error()), (LyricsState::Failed, ""));
+    let asked = backend.io().posts.len();
+    backend.handle(Message::Mpv(mpv::Event::Position(6.0)));
+    assert_eq!(backend.io().posts.len(), asked);
+    backend.command(Command::ShowLyrics(false));
+    backend.command(Command::ShowLyrics(true));
+    assert_eq!((backend.view().lyrics, backend.io().posts.len()), (LyricsState::Loading, asked + 1));
+}
+
+#[test]
+fn the_demo_has_lyrics_without_a_network() {
+    let mut backend = fresh(&settings());
+    backend.demo(None);
+    backend.command(Command::RowCovers(true));
+    backend.command(Command::ShowLyrics(true));
+    assert_eq!((backend.lines().is_some(), backend.view().lyrics_line), (true, Some(0)));
+    for _ in 0..4 {
+        backend.handle(Message::Tick);
+    }
+    assert_eq!((backend.view().lyrics_line, backend.io().posts.len()), (Some(1), 0));
+}
+
+#[test]
+fn the_same_song_again_starts_its_lyrics_over() {
+    let mut backend = reading();
+    backend.command(Command::ToggleLike);
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    backend.answer_last(timed_lyrics(&[("One", 20_000), ("Two", 50_000)]));
+    backend.handle(Message::Mpv(mpv::Event::Position(60.0)));
+    assert_eq!(backend.view().lyrics_line, Some(1));
+    backend.command(Command::PlayLiked("a".into()));
+    assert_eq!((backend.current().id.as_str(), backend.lines().is_some()), ("a", true));
+    assert_eq!(backend.view().lyrics_line, None);
+}
+
+#[test]
+fn a_closed_page_asks_no_further() {
+    for hide in [Command::ShowLyrics(false), Command::RowCovers(false)] {
+        let mut backend = reading();
+        backend.command(hide);
+        let asked = backend.io().posts.len();
+        backend.answer_last(song_with_lyrics("MPLYa"));
+        assert_eq!((backend.view().lyrics, backend.io().posts.len()), (LyricsState::Unasked, asked));
+        // Opened again it starts anew.
+        backend.command(Command::RowCovers(true));
+        backend.command(Command::ShowLyrics(true));
+        assert_eq!((backend.view().lyrics, backend.asked_last().1), (LyricsState::Loading, "a".into()));
+    }
+}
+
+#[test]
+fn a_line_plays_from_its_very_start() {
+    let mut backend = reading();
+    backend.answer_last(song_with_lyrics("MPLYa"));
+    backend.answer_last(timed_lyrics(&[("One", 25_580), ("Two", 29_700)]));
+    backend.command(Command::PlayLine("a".into(), 1));
+    assert_eq!(backend.io().commands.last(), Some(&json!(["seek", 29.7, "absolute"])));
+    backend.handle(Message::Mpv(mpv::Event::Position(29.7)));
+    assert_eq!(backend.view().lyrics_line, Some(1));
+    // Neither a line there isn't, nor one of the track before.
+    let sent = backend.io().commands.len();
+    backend.command(Command::PlayLine("a".into(), 2));
+    backend.command(Command::PlayLine("s".into(), 0));
+    assert_eq!(backend.io().commands.len(), sent);
+}

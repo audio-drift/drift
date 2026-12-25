@@ -67,6 +67,17 @@ them. A liked song counts as played once half of it, or four minutes, has been
 heard, and repeating it (R) adds nothing more. The counts stay on your computer
 with the likes and are sent nowhere.
 
+Lyrics (W) has the words of the track playing, as YouTube Music has them. Where
+they come with times, the line being sung stands out and stays in the middle, and
+a click on a line plays from there. Not every track has lyrics. They are asked for
+only while the page is open, and are not saved.
+
+Settings has six looks for them: List, Focus (the line and its neighbours alone),
+With the cover, Poster (one line in large letters over the cover), Calm (small
+ones) and Wall (all in large letters). Lyrics without times stay a list in Focus
+and Poster, as there is no telling which line is sung. Poster fits its letters to
+the window, whatever the theme's size and gap, and is a list in a very low one.
+
 Up next can be shaped without stopping the music: with the mouse over a song,
 the arrow plays it next, the heart likes it and the cross takes it out this
 time. For eight seconds after a song is taken out, or after X, a bar offers to
@@ -87,6 +98,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | C | Copy a link to this track, for a friend with or without Drift |
 | F | Liked songs and their radio |
 | A | This track's artist, or back to Up next |
+| W | This track's lyrics, or back to Up next |
 | ← → | Seek 10 seconds |
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
@@ -135,6 +147,13 @@ from the dark theme, or the light one with `color-scheme: light`:
   --background-image: url("~/Pictures/sea.jpg");   /* none, cover, or url(); relative to the theme */
   --background-blur: 24px;
   --background-dim: 60%;
+  --lyrics-current: #ffffff;          /* the line being sung */
+  --lyrics-past: #6b6b6b;             /* the lines before it */
+  --lyrics-next: #a0a0a0;             /* the lines after it */
+  --lyrics-size: 24px;
+  --lyrics-weight: 700;               /* the line being sung */
+  --lyrics-gap: 12px;                 /* between the lines */
+  --lyrics-align: left;               /* or center */
 }
 ```
 

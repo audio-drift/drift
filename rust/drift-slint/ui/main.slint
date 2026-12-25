@@ -18,7 +18,17 @@ import { ListView, Palette, ScrollView } from "std-widgets.slint";
 
 // The pages the menu opens.
 // `track` is the track alone, in the layouts that have it.
-export enum Section { home, up-next, liked, artist, results, track }
+export enum Section { home, up-next, liked, artist, results, track, lyrics }
+
+// Why there are no lyrics to show, if there are none.
+export enum LyricsNote { none, loading, missing, failed }
+
+// How the lyrics look: all the lines; the one being sung between its neighbours; all beside the cover; one alone in
+// large letters over the cover; small ones with a mark; all in large letters, as one block.
+export enum LyricsLook { list, focus, cover, poster, calm, wall }
+
+// Where the lyrics' lines stand: where the look has them, or as the theme says.
+export enum LyricsAlign { auto, left, center }
 
 export enum WindowLayout { classic, menu, quiet, poster, one-line }
 
@@ -139,6 +149,16 @@ export global Theme {
     in property <color> volume-knob: #ffffff;
     in property <color> like: #ffd60a;
     in property <color> error: #ff6b6b;
+    // The lyrics: the line being sung, on the wall too, those before it and those after it.
+    in property <color> lyrics-current: #ffffff;
+    in property <color> lyrics-lit: #ffd60a;
+    in property <color> lyrics-past: #ffffff80;
+    in property <color> lyrics-next: #ffffffa6;
+    // The letters' size and the weight of the line being sung, 0 for the look's own, and the gap, -1px for that.
+    in property <length> lyrics-size;
+    in property <int> lyrics-weight;
+    in property <length> lyrics-gap: -1px;
+    in property <LyricsAlign> lyrics-align;
     // The picture under the window's controls, and how much of the background colour lies over it.
     in property <image> backdrop;
     in property <bool> has-backdrop;
@@ -178,6 +198,8 @@ global Icons {
     // A list, and what plays from it.
     out property <string> queue: "M 1.5 3.5 L 14.5 3.5 M 1.5 8 L 8.5 8 M 1.5 12.5 L 8.5 12.5 M 11 7.5 L 15 10.25 L 11 13 Z";
     out property <string> artist: "M 8 1.75 A 3 3 0 1 1 7.99 1.75 Z M 2 14.25 A 6 5.25 0 0 1 14 14.25";
+    // Lines of text.
+    out property <string> lyrics: "M 2 3.5 L 14 3.5 M 2 8 L 10 8 M 2 12.5 L 12.5 12.5";
     out property <string> search: "M 6.75 1.75 A 5 5 0 1 1 6.74 1.75 Z M 10.4 10.4 L 14.5 14.5";
     out property <string> gear: "M 6.52 3.22 L 6.83 1.20 L 9.17 1.20 L 9.48 3.22 L 10.33 3.58 L 11.98 2.37 L 13.63 4.02 L 12.42 5.67 L 12.78 6.52 L 14.80 6.83 L 14.80 9.17 L 12.78 9.48 L 12.42 10.33 L 13.63 11.98 L 11.98 13.63 L 10.33 12.42 L 9.48 12.78 L 9.17 14.80 L 6.83 14.80 L 6.52 12.78 L 5.67 12.42 L 4.02 13.63 L 2.37 11.98 L 3.58 10.33 L 3.22 9.48 L 1.20 9.17 L 1.20 6.83 L 3.22 6.52 L 3.58 5.67 L 2.37 4.02 L 4.02 2.37 L 5.67 3.58 Z M 8 5.8 A 2.2 2.2 0 1 1 7.99 5.8 Z";
 }
@@ -195,7 +217,7 @@ export global Shortcuts {
     // dozen milliseconds, and the others open something, so their repeats would close it again, or reach the
     // window that has just taken this one's place and swap straight back.
     public pure function once(key: string) -> bool {
-        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "c" || key == "a"
+        return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "c" || key == "a" || key == "w"
             || self.opens(key);
     }
 
@@ -1572,6 +1594,20 @@ export component MainWindow inherits Window {
     in property <[UpRow]> upcoming;
     in property <[GenreSection]> genres;
     in property <bool> loading-genres;
+    // The lyrics of the track playing, and the line being sung, -1 for none. Without times they are only text.
+    in property <[string]> lyrics;
+    in property <LyricsNote> lyrics-note;
+    in property <string> lyrics-source;
+    in property <bool> lyrics-timed;
+    in property <int> lyrics-line: -1;
+    // The look picked in Settings, and the one there is: without times no line can be told from the others, and on a
+    // low page the poster's letters would be smaller than the list's.
+    in property <LyricsLook> lyrics-look;
+    property <LyricsLook> look: (!root.lyrics-timed && (root.lyrics-look == LyricsLook.focus || root.lyrics-look == LyricsLook.poster))
+        || (root.lyrics-look == LyricsLook.poster && body.height < 200px) ? LyricsLook.list : root.lyrics-look;
+    // The cover for the looks that have it, and the line being sung as the poster has it.
+    in property <image> lyrics-cover;
+    in property <[PosterLine]> verse;
     // Discord, the updater and the platform.
     in property <bool> discord: true;
     in property <string> update-version;
@@ -1600,7 +1636,7 @@ export component MainWindow inherits Window {
 
     // What's typed in the search field.
     in-out property <string> field-text <=> field.text;
-    // The page: Home, Up next, the liked songs, an artist's card, or the search's results.
+    // The page: Home, Up next, the liked songs, an artist's card, the lyrics, or the search's results.
     in-out property <Section> section: Section.home;
     in-out property <bool> help;
     in-out property <bool> settings;
@@ -1629,6 +1665,10 @@ export component MainWindow inherits Window {
     callback open-home;
     // The liked songs show, and their covers are wanted.
     callback open-liked;
+    // A line of the lyrics, by the track's id and its row.
+    callback play-line(string, int);
+    // The page with the lyrics opened or closed.
+    callback show-lyrics(bool);
     callback play-genre(int);
     callback play-queued(int);
     // A song in Up next, by its id and the row it is on.
@@ -1658,6 +1698,7 @@ export component MainWindow inherits Window {
     callback report-bug;
     callback dismiss-crash;
     callback set-layout(WindowLayout);
+    callback set-lyrics-look(LyricsLook);
     // Asks for `suggestions` to what is in the field.
     callback suggest;
     callback pick-theme(string);
@@ -1684,9 +1725,12 @@ export component MainWindow inherits Window {
     property <bool> showing-home: root.section == Section.home;
     property <bool> showing-liked: root.section == Section.liked;
     property <bool> showing-artist: root.section == Section.artist;
+    property <bool> showing-lyrics: root.section == Section.lyrics;
+    changed showing-lyrics => { root.show-lyrics(root.showing-lyrics); }
     // The track alone, with no page over it.
     property <bool> showing-track: root.staged && root.section == Section.track;
-    property <bool> showing-up-next: !root.showing-results && !root.showing-home && !root.showing-liked && !root.showing-artist && !root.showing-track;
+    property <bool> showing-up-next: !root.showing-results && !root.showing-home && !root.showing-liked && !root.showing-artist && !root.showing-lyrics
+        && !root.showing-track;
     // Where to go once something plays, or a page is left.
     property <Section> rest: root.staged ? Section.track : Section.up-next;
     property <bool> menu-open;
@@ -1725,7 +1769,8 @@ export component MainWindow inherits Window {
     }
     // The page that shows, and the last one whose content was there for long enough to take presses. They differ as
     // soon as another opens, so a press that comes before the timer has started is held too.
-    property <int> page: root.showing-home ? 0 : root.showing-up-next ? 1 : root.showing-liked ? 2 : root.showing-artist ? 6 : root.showing-track ? 7 : 3 + root.tab;
+    property <int> page: root.showing-home ? 0 : root.showing-up-next ? 1 : root.showing-liked ? 2 : root.showing-artist ? 6 : root.showing-track ? 7
+        : root.showing-lyrics ? 8 : 3 + root.tab;
     property <int> settled-page;
     // What the radio's own songs come from, empty for a playlist.
     property <string> source: root.likes-radio ? Tr.tr("Liked") : root.genre;
@@ -1977,6 +2022,13 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Lyrics came or went, so what was under the mouse is another line now, or none.
+    public function lyrics-changed() {
+        if root.showing-lyrics {
+            root.hold-content();
+        }
+    }
+
     // Songs in Up next changed rows, so their buttons wait a moment: the second press of
     // a double click, or one already on its way, would hit a song it wasn't meant for.
     public function queue-moved() {
@@ -2059,7 +2111,9 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         // Where the track is alone the picture shows as it is, but for under the text.
-        background: !root.showing-track ? Theme.background.with-alpha(Theme.backdrop-dim)
+        // The lyrics are read from afar and lie all over it, so there it is dimmed enough for them.
+        background: root.showing-lyrics ? Theme.background.with-alpha(max(Theme.backdrop-dim, 0.75))
+            : !root.showing-track ? Theme.background.with-alpha(Theme.backdrop-dim)
             : root.layout == WindowLayout.quiet
                 ? @linear-gradient(0deg, Theme.background.with-alpha(Theme.backdrop-dim) 0%, Theme.background.with-alpha(0) 60%)
                 : @linear-gradient(90deg, Theme.background.with-alpha(Theme.backdrop-dim) 0%, Theme.background.with-alpha(0) 70%);
@@ -2147,6 +2201,7 @@ export component MainWindow inherits Window {
             if key == "l" { root.set-normalize(!root.normalize); return accept; }
             if key == "r" { root.set-repeat(!root.repeat); return accept; }
             if key == "g" { root.open(root.showing-home ? root.rest : Section.home); return accept; }
+            if key == "w" { root.open(root.showing-lyrics ? root.rest : Section.lyrics); return accept; }
             if key == "d" { root.set-discord(!root.discord); return accept; }
             if key == "s" { root.next-browser(); return accept; }
             if key == "b" { root.report-bug(); return accept; }
@@ -2828,6 +2883,11 @@ export component MainWindow inherits Window {
                         current: root.showing-liked;
                         clicked => { root.open(Section.liked); }
                     }
+                    Tab {
+                        text: Tr.tr("Lyrics");
+                        current: root.showing-lyrics;
+                        clicked => { root.open(Section.lyrics); }
+                    }
                     if root.card-open: Tab {
                         // Beside the search's tabs there is little room, and the other tabs' names stay whole.
                         widest: root.searching ? 84px : 160px;
@@ -2895,6 +2955,7 @@ export component MainWindow inherits Window {
                     text: root.showing-home ? Tr.tr("Home")
                         : root.showing-liked ? Tr.tr("Liked")
                         : root.showing-artist ? root.card-name
+                        : root.showing-lyrics ? Tr.tr("Lyrics")
                         : root.showing-results ? Tr.tr("Search results")
                         : Tr.tr("Up next");
                     font-size: 22px;
@@ -3567,6 +3628,266 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // The lyrics. A line with a time plays from there, and the one being sung stays in the middle.
+                if root.showing-lyrics && root.lyrics.length > 0 && root.look != LyricsLook.poster: HorizontalLayout {
+                    spacing: 28px;
+
+                    // The cover beside them, where there is room for both.
+                    if root.look == LyricsLook.cover && root.has-cover && body.width >= 660px && body.height >= 360px: VerticalLayout {
+                        width: 260px;
+                        alignment: center;
+                        spacing: 4px;
+                        Rectangle {
+                            height: 260px;
+                            border-radius: min(Theme.radius, 8px);
+                            clip: true;
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.lyrics-cover;
+                            }
+                        }
+                        Rectangle { height: 8px; }
+                        Label {
+                            text: root.track-title;
+                            font-size: 18px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        ArtistLinks {
+                            font-size: 15px;
+                            singers: root.singers;
+                            clicked(name) => {
+                                root.open-artist-of(root.track-id, name);
+                                root.show-artist();
+                            }
+                        }
+                    }
+
+                    words := ScrollView {
+                        horizontal-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: sheet-of-words.preferred-height;
+
+                        property <bool> focused: root.look == LyricsLook.focus;
+                        property <bool> calm: root.look == LyricsLook.calm;
+                        property <bool> wall: root.look == LyricsLook.wall;
+                        // The letters, those of the line being sung, and the gap between two lines.
+                        property <length> letters: Theme.lyrics-size > 0px
+                            ? Theme.lyrics-size * (self.calm ? 0.7 : self.wall ? 1.5 : 1)
+                            : self.calm ? 16px : self.wall ? clamp(body.width * 0.042, 20px, 40px) : self.focused ? 24px : 22px;
+                        property <length> sung-letters: self.letters * (self.calm || self.wall ? 1 : self.focused ? 1.4 : 1.15);
+                        property <int> sung-weight: Theme.lyrics-weight > 0 ? Theme.lyrics-weight : self.calm ? 600 : self.wall ? 900 : 700;
+                        property <length> gap: Theme.lyrics-gap >= 0px ? Theme.lyrics-gap : self.wall ? 0px : self.calm ? 8px : 12px;
+                        property <bool> centered: Theme.lyrics-align == LyricsAlign.center
+                            || (Theme.lyrics-align == LyricsAlign.auto && self.focused);
+
+                        // Scrolled by hand, it stays there for a while.
+                        scrolled => {
+                            gliding.running = false;
+                            looking.running = true;
+                            looking.restart();
+                        }
+                        // The middle of the line being sung, and where the page is to be for it.
+                        property <length> sung-at;
+                        // Before the first line it is at the top, also when the song starts over.
+                        property <length> wanted: root.lyrics-line < 0 && !self.focused ? 0px
+                            : clamp(self.visible-height / 2 - self.sung-at, min(0px, self.visible-height - self.content-height), 0px);
+                        changed wanted => { self.follow(); }
+                        // The page goes there smoothly, from where it is.
+                        property <length> away;
+                        property <duration> since;
+                        function follow() {
+                            if !looking.running {
+                                self.away = self.content-y;
+                                self.since = animation-tick();
+                                gliding.running = true;
+                            }
+                        }
+                        gliding := Timer {
+                            interval: 16ms;
+                            running: false;
+                            triggered => {
+                                words.glide(clamp((animation-tick() - words.since) / 250ms, 0, 1));
+                            }
+                        }
+                        function glide(way: float) {
+                            self.content-y = self.wanted + (self.away - self.wanted) * pow(1 - way, 3);
+                            if way >= 1 {
+                                gliding.running = false;
+                            }
+                        }
+                        // As it opens it is there at once, when its height is known.
+                        Timer {
+                            interval: 1ms;
+                            triggered => {
+                                self.running = false;
+                                words.glide(1);
+                            }
+                        }
+                        looking := Timer {
+                            interval: 5s;
+                            running: false;
+                            // Back to the song, as the next line may be long in coming.
+                            triggered => {
+                                self.running = false;
+                                words.follow();
+                            }
+                        }
+
+                        sheet-of-words := VerticalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            // Clear of the scroll bar.
+                            padding-right: 14px;
+                            // In focus the first line and the last stand in the middle too.
+                            padding-top: words.focused ? body.height / 2 : 0px;
+                            padding-bottom: self.padding-top;
+
+                            if !root.lyrics-timed: VerticalLayout {
+                                padding: 8px;
+                                Label {
+                                    text: Tr.tr("These lyrics come without times, so they don't follow the song");
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: words.centered ? center : left;
+                                    color: Theme.text-faint;
+                                }
+                            }
+                            for line[index] in root.lyrics: line-row := Rectangle {
+                                property <bool> sung: index == root.lyrics-line;
+                                // The page is around this one: the line being sung, or the first before that.
+                                property <bool> held: index == max(0, root.lyrics-line);
+                                // Its middle, which moves as the lines above it wrap in another width.
+                                property <length> middle: self.held ? self.y + self.height / 2 : -1px;
+                                changed middle => { self.tell(); }
+                                init => { self.tell(); }
+                                function tell() {
+                                    if self.held {
+                                        words.sung-at = self.middle;
+                                    }
+                                }
+
+                                // In focus only its neighbours show, or all of them while someone looks through them.
+                                visible: !words.focused || looking.running || abs(index - root.lyrics-line) <= 1;
+                                border-radius: min(4px, Theme.radius);
+                                background: line-touch.has-hover ? Theme.hover-soft : transparent;
+                                line-touch := TouchArea {
+                                    enabled: root.lyrics-timed;
+                                    mouse-cursor: root.lyrics-timed ? pointer : default;
+                                    clicked => {
+                                        looking.running = false;
+                                        words.follow();
+                                        root.play-line(root.track-id, index);
+                                    }
+                                }
+                                if words.calm && line-row.sung && !words.centered: Rectangle {
+                                    x: 0;
+                                    width: 3px;
+                                    background: Theme.accent;
+                                }
+                                VerticalLayout {
+                                    padding-top: words.gap / 2;
+                                    padding-bottom: words.gap / 2;
+                                    padding-left: words.calm ? 14px : 8px;
+                                    padding-right: 8px;
+                                    Label {
+                                        // A blank line between the verses is as high as the others.
+                                        text: line == "" ? " " : words.wall ? line.to-uppercase() : line;
+                                        accessible-label: line;
+                                        font-size: line-row.sung ? words.sung-letters : words.letters;
+                                        font-weight: line-row.sung ? words.sung-weight : words.wall ? 900 : words.calm ? 400 : 500;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: words.centered ? center : left;
+                                        color: !root.lyrics-timed ? Theme.text
+                                            : line-row.sung ? (words.wall ? Theme.lyrics-lit : Theme.lyrics-current)
+                                            : index < root.lyrics-line ? Theme.lyrics-past
+                                            // What is still to come is on the wall as if not lit yet.
+                                            : words.wall ? Theme.lyrics-next.transparentize(0.5) : Theme.lyrics-next;
+                                    }
+                                }
+                            }
+                            if root.lyrics-source != "": VerticalLayout {
+                                padding: 8px;
+                                padding-top: 16px;
+                                Label {
+                                    text: root.lyrics-source;
+                                    font-size: 13px;
+                                    horizontal-alignment: words.centered ? center : left;
+                                    color: Theme.text-faint;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Or the line being sung alone, as large as fits, over the cover, and the next one under it.
+                if root.showing-lyrics && root.lyrics.length > 0 && root.look == LyricsLook.poster: large := Rectangle {
+                    border-radius: min(Theme.radius, 12px);
+                    clip: true;
+
+                    // The widest line at 100 px says how large the letters may be.
+                    property <length> letters: min(120px, 100px * ((self.width - 56px) / max(1px, widest.preferred-width)),
+                        (self.height - 100px) / max(1, root.verse.length));
+
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.lyrics-cover;
+                        image-fit: ImageFit.cover;
+                    }
+                    if root.has-cover: Rectangle {
+                        background: @linear-gradient(0deg, Theme.background.with-alpha(0.92) 0%, Theme.background.with-alpha(0.6) 100%);
+                    }
+
+                    widest := VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        visible: false;
+                        for part in root.verse: Text {
+                            text: part.text;
+                            font-size: 100px;
+                            font-weight: Theme.lyrics-weight > 0 ? Theme.lyrics-weight : 900;
+                            letter-spacing: -3px;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        padding: 28px;
+                        padding-top: 0px;
+                        for part in root.verse: Text {
+                            height: large.letters;
+                            text: part.text;
+                            font-size: large.letters;
+                            font-weight: Theme.lyrics-weight > 0 ? Theme.lyrics-weight : 900;
+                            letter-spacing: -0.03 * large.letters;
+                            vertical-alignment: center;
+                            horizontal-alignment: Theme.lyrics-align == LyricsAlign.center ? center : left;
+                            color: Theme.lyrics-current;
+                        }
+                        Label {
+                            height: 44px;
+                            text: root.lyrics[root.lyrics-line + 1];
+                            font-size: 18px;
+                            vertical-alignment: bottom;
+                            horizontal-alignment: Theme.lyrics-align == LyricsAlign.center ? center : left;
+                            overflow: elide;
+                            color: Theme.lyrics-next;
+                        }
+                    }
+                }
+                if root.showing-lyrics && root.lyrics.length == 0: Label {
+                    width: 100%;
+                    height: 100%;
+                    text: !root.has-track ? Tr.tr("Nothing is playing")
+                        : root.lyrics-note == LyricsNote.loading ? Tr.tr("Loading…")
+                        : root.lyrics-note == LyricsNote.missing ? Tr.tr("YouTube Music has no lyrics for this track")
+                        : root.lyrics-note == LyricsNote.failed ? Tr.tr("Couldn't load the lyrics. Press W twice to try again.")
+                        : "";
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    color: Theme.text-muted;
+                }
+
                 HorizontalLayout {
                     visible: root.showing-up-next;
                     spacing: 24px;
@@ -3797,6 +4118,14 @@ export component MainWindow inherits Window {
                     key: "F";
                     current: root.showing-liked;
                     clicked => { root.open(Section.liked); }
+                }
+                NavItem {
+                    named: root.wide;
+                    outline: Icons.lyrics;
+                    text: Tr.tr("Lyrics");
+                    key: "W";
+                    current: root.showing-lyrics;
+                    clicked => { root.open(Section.lyrics); }
                 }
                 // Last, so that they move nothing above as they come and go.
                 if root.searching: NavItem {
@@ -4128,7 +4457,8 @@ export component MainWindow inherits Window {
             x: root.width - self.width - 20px;
             y: 58px;
             width: 260px;
-            height: sheet.preferred-height;
+            // No further than the window goes; the rest scrolls.
+            height: min(sheet.preferred-height, root.height - self.y - 12px);
             border-radius: Theme.radius;
             background: Theme.background.with-alpha(1);
 
@@ -4141,93 +4471,110 @@ export component MainWindow inherits Window {
             // Clicks beside the lines stay on it.
             TouchArea { }
 
-            sheet := VerticalLayout {
-                padding: 8px;
-                if !root.showing-track: MenuRow {
-                    text: Tr.tr("The track");
-                    clicked => {
-                        root.menu-picked();
-                        root.open(Section.track);
-                    }
-                }
-                MenuRow {
-                    text: Tr.tr("Up next");
-                    key: root.showing-track ? "Esc" : "";
-                    current: root.showing-up-next;
-                    clicked => {
-                        root.menu-picked();
-                        root.open(Section.up-next);
-                    }
-                }
-                MenuRow {
-                    text: Tr.tr("Liked");
-                    key: "F";
-                    current: root.showing-liked;
-                    clicked => {
-                        root.menu-picked();
-                        root.open(Section.liked);
-                    }
-                }
-                MenuRow {
-                    text: Tr.tr("Home");
-                    key: "G";
-                    current: root.showing-home;
-                    clicked => {
-                        root.menu-picked();
-                        root.open(Section.home);
-                    }
-                }
-                if root.searching: MenuRow {
-                    text: Tr.tr("Search results");
-                    current: root.showing-results;
-                    clicked => {
-                        root.menu-picked();
-                        root.menu-open = false;
-                        root.open-results(root.tab);
-                    }
-                }
-                if root.card-open: MenuRow {
-                    text: root.card-name;
-                    current: root.showing-artist;
-                    clicked => {
-                        root.menu-picked();
-                        root.menu-open = false;
-                        if !root.showing-artist {
-                            root.show-artist();
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                content-width: self.visible-width;
+                content-height: sheet.preferred-height;
+
+                sheet := VerticalLayout {
+                    width: 260px;
+                    padding: 8px;
+                    if !root.showing-track: MenuRow {
+                        text: Tr.tr("The track");
+                        clicked => {
+                            root.menu-picked();
+                            root.open(Section.track);
                         }
                     }
-                }
-                MenuRow {
-                    text: Tr.tr("Search");
-                    key: "/";
-                    clicked => {
-                        root.menu-picked();
-                        root.focus-search();
+                    MenuRow {
+                        text: Tr.tr("Up next");
+                        key: root.showing-track ? "Esc" : "";
+                        current: root.showing-up-next;
+                        clicked => {
+                            root.menu-picked();
+                            root.open(Section.up-next);
+                        }
                     }
-                }
-                MenuRow {
-                    text: Tr.tr("Settings");
-                    key: "T";
-                    clicked => {
-                        root.menu-picked();
-                        root.toggle-settings();
+                    MenuRow {
+                        text: Tr.tr("Liked");
+                        key: "F";
+                        current: root.showing-liked;
+                        clicked => {
+                            root.menu-picked();
+                            root.open(Section.liked);
+                        }
                     }
-                }
-                MenuRow {
-                    text: Tr.tr("Mini player");
-                    key: "I";
-                    clicked => {
-                        root.menu-picked();
-                        root.menu-open = false;
-                        root.shrink();
+                    MenuRow {
+                        text: Tr.tr("Lyrics");
+                        key: "W";
+                        current: root.showing-lyrics;
+                        clicked => {
+                            root.menu-picked();
+                            root.open(Section.lyrics);
+                        }
                     }
-                }
-                MenuRow {
-                    text: Tr.tr("Keyboard shortcuts");
-                    key: "?";
-                    clicked => {
-                        root.menu-picked();
-                        root.show-help();
+                    MenuRow {
+                        text: Tr.tr("Home");
+                        key: "G";
+                        current: root.showing-home;
+                        clicked => {
+                            root.menu-picked();
+                            root.open(Section.home);
+                        }
+                    }
+                    if root.searching: MenuRow {
+                        text: Tr.tr("Search results");
+                        current: root.showing-results;
+                        clicked => {
+                            root.menu-picked();
+                            root.menu-open = false;
+                            root.open-results(root.tab);
+                        }
+                    }
+                    if root.card-open: MenuRow {
+                        text: root.card-name;
+                        current: root.showing-artist;
+                        clicked => {
+                            root.menu-picked();
+                            root.menu-open = false;
+                            if !root.showing-artist {
+                                root.show-artist();
+                            }
+                        }
+                    }
+                    MenuRow {
+                        text: Tr.tr("Search");
+                        key: "/";
+                        clicked => {
+                            root.menu-picked();
+                            root.focus-search();
+                        }
+                    }
+                    MenuRow {
+                        text: Tr.tr("Settings");
+                        key: "T";
+                        clicked => {
+                            root.menu-picked();
+                            root.toggle-settings();
+                        }
+                    }
+                    MenuRow {
+                        text: Tr.tr("Mini player");
+                        key: "I";
+                        clicked => {
+                            root.menu-picked();
+                            root.menu-open = false;
+                            root.shrink();
+                        }
+                    }
+                    MenuRow {
+                        text: Tr.tr("Keyboard shortcuts");
+                        key: "?";
+                        clicked => {
+                            root.menu-picked();
+                            root.show-help();
+                        }
                     }
                 }
             }
@@ -4289,6 +4636,10 @@ export component MainWindow inherits Window {
                         Row {
                             KeyLabel { text: "F"; }
                             Label { text: Tr.tr("Liked songs and their radio"); }
+                        }
+                        Row {
+                            KeyLabel { text: "W"; }
+                            Label { text: Tr.tr("This track's lyrics"); }
                         }
                         Row {
                             KeyLabel { text: "A"; }
@@ -4465,6 +4816,42 @@ export component MainWindow inherits Window {
                                 text: Tr.tr("One line");
                                 highlighted: root.layout == WindowLayout.one-line;
                                 clicked => { root.set-layout(WindowLayout.one-line); }
+                            }
+                        }
+
+                        Rectangle { height: 6px; }
+                        Heading { text: Tr.tr("Lyrics"); }
+                        FlexboxLayout {
+                            spacing: 8px;
+                            Button {
+                                text: Tr.tr("List");
+                                highlighted: root.lyrics-look == LyricsLook.list;
+                                clicked => { root.set-lyrics-look(LyricsLook.list); }
+                            }
+                            Button {
+                                text: Tr.tr("Focus");
+                                highlighted: root.lyrics-look == LyricsLook.focus;
+                                clicked => { root.set-lyrics-look(LyricsLook.focus); }
+                            }
+                            Button {
+                                text: Tr.tr("With the cover");
+                                highlighted: root.lyrics-look == LyricsLook.cover;
+                                clicked => { root.set-lyrics-look(LyricsLook.cover); }
+                            }
+                            Button {
+                                text: Tr.tr("Poster");
+                                highlighted: root.lyrics-look == LyricsLook.poster;
+                                clicked => { root.set-lyrics-look(LyricsLook.poster); }
+                            }
+                            Button {
+                                text: Tr.tr("Calm");
+                                highlighted: root.lyrics-look == LyricsLook.calm;
+                                clicked => { root.set-lyrics-look(LyricsLook.calm); }
+                            }
+                            Button {
+                                text: Tr.tr("Wall");
+                                highlighted: root.lyrics-look == LyricsLook.wall;
+                                clicked => { root.set-lyrics-look(LyricsLook.wall); }
                             }
                         }
 
