@@ -331,6 +331,17 @@ fn an_id_only_track_is_named_by_its_mix_and_dislikes_stay_out() {
 }
 
 #[test]
+fn a_dislike_takes_every_copy_off_the_queue() {
+    let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::new(6));
+    for id in ["a", "b", "a", "c", "a"] {
+        radio.push_back(Track::new(id, id, ""));
+    }
+    radio.dislike("a");
+    let ids: Vec<&str> = radio.queue().iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["b", "c"]);
+}
+
+#[test]
 fn no_seeds_means_no_seed() {
     let mut radio = RadioQueue::new(Mode::Playlist, SplitMix64::from_entropy());
     assert!(radio.next_seed().is_none());

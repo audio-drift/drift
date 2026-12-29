@@ -346,9 +346,11 @@ impl<R: RandomSource> RadioQueue<R> {
         self.current = track;
     }
 
-    /// Keeps a video out of every radio from now on.
+    /// Keeps a video out of every radio from now on, and takes it off the queue.
     pub fn dislike(&mut self, id: impl Into<String>) {
-        self.disliked.insert(id.into());
+        let id = id.into();
+        self.queue.retain(|track| track.id != id);
+        self.disliked.insert(id);
     }
 
     /// Forgets the queue and what was seen, as a new radio starts.

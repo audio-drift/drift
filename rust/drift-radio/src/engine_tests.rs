@@ -712,6 +712,85 @@ fn disliked_track_stays_out_for_good() {
 }
 
 #[test]
+fn a_disliked_song_queued_again_leaves_up_next() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.radio().insert_at(1, track("m0", "Mix 0", "C"));
+    backend.radio().push_back(track("m0", "Mix 0", "C"));
+    assert_eq!(ids(&backend.queue()), ["m1", "m0", "m2", "m3", "m4", "s", "m0"]);
+    let before = backend.view();
+    backend.take_changes();
+    backend.command(Command::Dislike);
+    assert_eq!(backend.current().id, "m1");
+    let changes = backend.take_changes();
+    assert_eq!(ids(&backend.snapshot(&before, changes).upcoming), ["m2", "m3", "m4", "s"]);
+    backend.command(Command::Undo);
+    assert_eq!(backend.current().id, "m0");
+    assert_eq!(ids(&backend.queue()), ["m1", "m2", "m3", "m4", "s"]);
+    assert!(!backend.radio().is_disliked("m0"));
+}
+
+#[test]
+fn a_disliked_song_with_only_itself_up_next_makes_the_radio_look_for_more() {
+    for mix_comes in [false, true] {
+        let mut backend = fresh(&settings());
+        backend.command(Command::PlayId("a".into()));
+        backend.found("a", false);
+        backend.fail_last(); // no mix is on its way
+        backend.radio().push_back(track("a", "A", "X"));
+        let before = backend.view();
+        backend.take_changes();
+        backend.command(Command::Dislike);
+        assert_eq!((backend.io().loads.len(), backend.io().posts.len()), (1, 2));
+        assert_eq!(backend.status(), "Finding the next track…");
+        let changes = backend.take_changes();
+        assert!(backend.snapshot(&before, changes).upcoming.is_empty());
+        if mix_comes {
+            backend.add_radio(&track("a", "", ""), &mix(2));
+            assert_eq!(backend.current().id, "m0");
+        }
+        backend.command(Command::Undo);
+        assert_eq!(backend.current().id, "a");
+        assert_ne!(backend.status(), "Finding the next track…");
+        assert_eq!(ids(&backend.queue()), if mix_comes { vec!["m0", "m1"] } else { vec![] });
+        assert!(!backend.radio().is_disliked("a"));
+    }
+}
+
+#[test]
+fn previous_leaves_a_disliked_song_out_of_up_next() {
+    let mut backend = seeded(&settings(), &mix(2));
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    while backend.radio().take_at(0).is_some() {}
+    backend.command(Command::Dislike); // nothing to go on to
+    assert_eq!(backend.current().id, "m1");
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "m0");
+    assert!(backend.queue().iter().all(|t| t.id != "m1"));
+    backend.command(Command::Undo);
+    assert_eq!((backend.current().id.as_str(), backend.queue()[0].id.as_str()), ("m1", "m0"));
+}
+
+#[test]
+fn undo_leaves_another_disliked_song_out_of_up_next() {
+    let songs = [track("a", "A", "X"), track("b", "B", "X"), track("c", "C", "X"), track("d", "D", "X")];
+    let mut backend = seeded(&settings(), &songs);
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    backend.radio().push_front(songs[0].clone());
+    backend.command(Command::Next);
+    backend.command(Command::Dislike); // "a", played again
+    backend.command(Command::Dislike); // "c"
+    backend.command(Command::Previous);
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "a"); // as it played first
+    backend.command(Command::Undo);
+    assert_eq!(backend.current().id, "c");
+    assert!(backend.queue().iter().all(|t| t.id != "a"));
+}
+
+#[test]
 fn likes_come_and_go_with_the_track() {
     let mut backend = fresh(&settings());
     backend.command(Command::ToggleLike); // nothing plays yet
@@ -2955,6 +3034,17 @@ fn a_genre_that_fails_to_load_leaves_the_radio_as_it_was() {
     assert!(backend.radio().is_disliked("a"));
     assert_eq!(backend.current().id, "b");
     assert_eq!(backend.queue()[0].id, "c");
+}
+
+#[test]
+fn a_song_disliked_while_a_playlist_loads_leaves_the_radio_put_back() {
+    let mut backend = playing();
+    backend.radio().insert_at(1, track("a", "a", "X"));
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Dislike);
+    backend.fetched(offline());
+    assert_eq!(backend.current().id, "b");
+    assert_eq!(ids(&backend.queue()), ["c", "d", "e", "f", "g"]);
 }
 
 #[test]

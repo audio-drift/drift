@@ -24,7 +24,7 @@ Moods and genres (on Home, G key) come from YouTube Music's `browse` endpoint `F
 
 ## History and dislikes
 
-`history` holds the last `HISTORY` tracks for previous, which puts the current one back at the head of the queue. Disliked tracks (X key, the `disliked` setting) stay out of every radio; picking one by hand takes that back, and so does undo.
+`history` holds the last `HISTORY` tracks for previous, which puts the current one back at the head of the queue, unless it was disliked. Disliked tracks (X key, the `disliked` setting) stay out of every radio, and a dislike takes the copies queued already off too; picking one by hand takes that back, and so does undo.
 
 ## Up next and undo
 
