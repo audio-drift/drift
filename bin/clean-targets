@@ -1,0 +1,72 @@
+#!/bin/bash
+# Frees the disk of old builds: removes rust/target, and nothing else, from the
+# worktrees of this repository that nobody builds in any more. Cargo makes it again.
+#
+#   bin/clean-targets            says what it would remove
+#   bin/clean-targets --delete   removes it
+#
+# A copy kept outside the repository, for a timer, needs its path in DRIFT_REPO.
+#
+# A build goes once nothing in it has changed for MERGED_MIN minutes, if the
+# worktree is clean and its work is in origin/master, or else for IDLE_MIN.
+set -euo pipefail
+
+merged_min=${MERGED_MIN:-60}
+idle_min=${IDLE_MIN:-4320} # three days
+
+case "${1:-}" in
+    "") delete= ;;
+    --delete) delete=1 ;;
+    *) echo "usage: clean-targets [--delete]" >&2; exit 2 ;;
+esac
+
+repo=${DRIFT_REPO:-$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel)}
+
+# Whether merging $1 into origin/master would change nothing there: pull requests
+# are squashed, so its commits themselves are often not in it.
+merged() {
+    local tree
+    tree=$(git -C "$1" merge-tree --write-tree origin/master HEAD 2>/dev/null) || return 1
+    [[ $tree == "$(git -C "$1" rev-parse 'origin/master^{tree}')" ]]
+}
+
+# Whether cargo is building in $1: it holds a lock on one of these files.
+building() {
+    local lock
+    while IFS= read -r -d '' lock; do
+        flock -n "$lock" true || return 0
+    done < <(find "$1" -maxdepth 3 -name '.cargo*-lock' -print0)
+    return 1
+}
+
+# Whether a program from $1 is running, such as a drift being tried out.
+running() {
+    local exe
+    for exe in /proc/[0-9]*/exe; do
+        [[ $(readlink "$exe" 2>/dev/null) == "$1"/* ]] && return 0
+    done
+    return 1
+}
+
+while IFS= read -r tree; do
+    target=$tree/rust/target
+    # Only a real folder that cargo made.
+    [[ -d $target && ! -L $target && -f $target/CACHEDIR.TAG ]] || continue
+
+    limit=$idle_min why=unmerged
+    if [[ -z $(git -C "$tree" status --porcelain) ]] && merged "$tree"; then
+        limit=$merged_min why=merged
+    fi
+
+    size=$(du -sh "$target" | cut -f1)
+    if [[ -n $(find "$target" -mmin "-$limit" -print -quit) ]]; then
+        echo "keep    $size  $tree ($why, built in the last $limit min)"
+    elif building "$target" || running "$target"; then
+        echo "keep    $size  $tree (in use)"
+    elif [[ -n $delete ]]; then
+        rm -rf -- "$target"
+        echo "removed $size  $tree ($why)"
+    else
+        echo "remove  $size  $tree ($why)"
+    fi
+done < <(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p')
