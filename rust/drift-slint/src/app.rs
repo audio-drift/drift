@@ -4143,6 +4143,54 @@ mod tests {
         }
     }
 
+    /// Space, M, L, R, D, S and B do this once a press, however long it is held, and the arrows act on each repeat.
+    fn act_once_a_press<W: ComponentHandle>(screen: &Screen<W>, done: [&str; 7]) {
+        // On the Russian layout, and with Shift or Caps Lock too.
+        for keys in [
+            [" ", "m", "l", "r", "d", "s", "b"],
+            [" ", "M", "L", "R", "D", "S", "B"],
+            [" ", "ь", "д", "к", "в", "ы", "и"],
+            [" ", "Ь", "Д", "К", "В", "Ы", "И"],
+        ] {
+            assert_eq!(keys.map(|key| screen.hold(key)), done, "{keys:?} held");
+            assert_eq!(keys.map(|key| [screen.key(key), screen.key(key)]), done.map(|what| [what, what]));
+            // Pressed in the other window, before the swap.
+            assert_eq!(keys.map(|key| screen.repeat(key)), [""; 7]);
+        }
+        let arrows = [Key::LeftArrow, Key::RightArrow, Key::UpArrow, Key::DownArrow].map(|key| screen.hold(key));
+        let twice =
+            ["seek -10", "seek 10", "change-volume 5", "change-volume -5"].map(|what| format!("{what}, {what}"));
+        assert_eq!(arrows, twice);
+    }
+
+    #[test]
+    fn a_held_key_acts_once_in_the_mini_player() {
+        // It has no D, S and B.
+        act_once_a_press(&Screen::mini(), ["pause", "volume 0", "normalize false", "repeat true", "", "", ""]);
+    }
+
+    #[test]
+    fn a_held_key_acts_once_in_the_full_window() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.on_toggle_pause(says(&screen.heard, "pause"));
+        window.on_set_volume(tells(&screen.heard, "volume"));
+        window.on_set_normalize(tells(&screen.heard, "normalize"));
+        window.on_set_repeat(tells(&screen.heard, "repeat"));
+        window.on_set_discord(tells(&screen.heard, "discord"));
+        window.on_next_browser(says(&screen.heard, "browser"));
+        window.on_report_bug(says(&screen.heard, "report"));
+        window.on_seek(tells(&screen.heard, "seek"));
+        window.on_change_volume(tells(&screen.heard, "change-volume"));
+        window.set_volume(70);
+        let done = ["pause", "volume 0", "normalize false", "repeat true", "discord false", "browser", "report"];
+        act_once_a_press(&screen, done);
+
+        // In the search field they are typed, as often as they repeat.
+        screen.key("/");
+        assert_eq!((screen.hold("m") + &screen.hold(" "), window.get_field_text().as_str()), (String::new(), "mm  "));
+    }
+
     #[test]
     fn i_opens_the_mini_player() {
         let screen = Screen::new();

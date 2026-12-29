@@ -192,10 +192,12 @@ export global Shortcuts {
     }
 
     // Held down, these act once: N, P, X, H, Z and C would skip, dislike, like, bring back or copy a track every few
-    // dozen milliseconds, and the others open something, so their repeats would close it again, or reach the
-    // window that has just taken this one's place and swap straight back.
+    // dozen milliseconds, Space, M, L, R, D and S would switch something as often, and B would open a report each time.
+    // The others open something, so their repeats would close it again, or reach the window that has just taken this
+    // one's place and swap straight back.
     public pure function once(key: string) -> bool {
         return key == "n" || key == "p" || key == "x" || key == "h" || key == "z" || key == "c" || key == "a"
+            || key == " " || key == "m" || key == "l" || key == "r" || key == "d" || key == "s" || key == "b"
             || self.opens(key);
     }
 
