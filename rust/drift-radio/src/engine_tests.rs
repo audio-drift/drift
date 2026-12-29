@@ -165,6 +165,12 @@ impl Backend<FakeIo> {
         self.handle(Message::Mpv(mpv::Event::Position(seconds)));
     }
 
+    /// The current track's link is found, and it plays.
+    fn sounds(&mut self) {
+        self.resolved(Some("https://stream/it"));
+        self.plays_at(1.0);
+    }
+
     /// The file that has started plays from one second to another.
     fn hears(&mut self, from: i64, to: i64) {
         for second in from..=to {
@@ -1510,122 +1516,30 @@ fn genre_radio_returns_to_its_songs_sooner() {
 }
 
 #[test]
-fn more_genres_follow_the_catalog() {
+fn any_word_and_one_playlist_are_genres_too() {
     let mut backend = fresh(&settings());
-    // Drift's own show without the catalog, numbered from where it would end.
-    let sections = backend.view().genres;
-    assert_eq!(sections.len(), 1);
-    assert_eq!(sections[0].title, "More genres");
-    assert_eq!(sections[0].genres[0], ("Phonk".to_owned(), 0));
-
-    backend.command(Command::PlayGenre(0));
-    assert_eq!(backend.genre(), "Phonk");
-    assert_eq!(backend.status(), "Loading Phonk…");
-    assert_eq!(backend.io().posts[0].1.body["query"], "phonk");
-    backend.fail_last();
-    assert!(backend.error().contains("Phonk"));
-    assert_eq!(backend.io().posts.len(), 1);
-
-    // Any word is a genre too.
     backend.command(Command::PlayQuery("  city pop ".into()));
     assert_eq!(backend.genre(), "City pop");
-    assert_eq!(backend.io().posts.len(), 2);
+    assert_eq!(backend.status(), "Loading City pop…");
+    assert_eq!(backend.io().posts[0].1.body["query"], "city pop");
+    backend.fail_last();
+    assert!(backend.error().contains("City pop"));
+    assert_eq!(backend.io().posts.len(), 1);
 
-    // And one playlist from a search: its songs are read straight away.
+    // One playlist from a search: its songs are read straight away.
     backend.start_genre(Genre { title: "Phonk Hits".into(), playlist: "PLphonk".into(), ..Genre::default() });
     assert_eq!(backend.genre(), "Phonk Hits");
-    assert_eq!(backend.io().posts[2].1.body["playlistId"], "PLphonk");
+    assert_eq!(backend.io().posts[1].1.body["playlistId"], "PLphonk");
     backend.fail_last();
     assert!(backend.error().contains("Phonk Hits"));
-    assert_eq!(backend.io().posts.len(), 3);
+    assert_eq!(backend.io().posts.len(), 2);
 }
 
 #[test]
-fn moods_that_fail_say_nothing() {
+fn home_asks_youtube_music_for_nothing() {
     let mut backend = fresh(&settings());
-    for posts in [2, 4] {
-        backend.command(Command::OpenHome);
-        backend.command(Command::OpenHome); // they are on their way already
-        assert!(backend.view().loading_genres);
-        // Neither region's catalog loads: only the log says so, and Drift's own stay.
-        backend.fail_last();
-        assert_eq!(backend.io().posts.last().unwrap().1.region, "US");
-        backend.command(Command::OpenHome);
-        backend.fail_last();
-        let view = backend.view();
-        assert!(!view.loading_genres && view.error.is_empty() && view.status.is_empty());
-        assert_eq!((view.genres.len(), view.genres[0].title.as_str()), (1, "More genres"));
-        assert_eq!(backend.io().posts.len(), posts); // the next time Home opens asks again
-    }
-    // A catalog with nothing in it is no news either.
     backend.command(Command::OpenHome);
-    for _ in 0..2 {
-        let token = backend.io().posts.last().unwrap().0;
-        backend.handle(Message::Reply(token, Ok(b"{}".to_vec())));
-    }
-    assert!(!backend.view().loading_genres && backend.error().is_empty());
-    let log = crate::log::captured();
-    assert!(log.iter().any(|line| line.starts_with("[moods]") && line.contains("Connection refused")));
-    assert!(log.iter().any(|line| line.starts_with("[moods]") && line.contains("returned none")));
-}
-
-#[test]
-fn half_a_catalog_is_asked_for_again() {
-    let mut backend = fresh(&settings());
-    // What a region answers: this one mood, none for "", or nothing for a network that isn't there.
-    let answer = |backend: &mut Backend<FakeIo>, mood: Option<&str>| {
-        let token = backend.io().posts.last().unwrap().0;
-        let reply = mood.map(|title| {
-            let item = json!({"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": title}]},
-                "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "p"}}}});
-            let header = json!({"gridHeaderRenderer": {"title": {"runs": [{"text": "Moods"}]}}});
-            let items = if title.is_empty() { vec![] } else { vec![item] };
-            json!({"contents": [{"gridRenderer": {"header": header, "items": items}}]}).to_string().into_bytes()
-        });
-        backend.handle(Message::Reply(token, reply.ok_or_else(|| "Connection refused".to_owned())));
-    };
-    let moods = |backend: &mut Backend<FakeIo>| {
-        let sections = backend.view().genres;
-        let moods = sections.iter().filter(|section| section.title == "Moods");
-        moods.flat_map(|section| &section.genres).map(|(title, _)| title.clone()).collect::<Vec<_>>()
-    };
-    backend.command(Command::OpenHome);
-    answer(&mut backend, Some("Chill"));
-    answer(&mut backend, None);
-    assert_eq!(moods(&mut backend), ["Chill"]);
-
-    // What is there stays while it loads again, and if that brings nothing, not even an error, or a half again.
-    let mut posts = 2;
-    for (local, other) in [(None, None), (Some(""), Some("")), (None, Some("Focus"))] {
-        backend.command(Command::OpenHome);
-        backend.command(Command::OpenHome);
-        posts += 1;
-        assert!(backend.view().loading_genres);
-        assert_eq!((backend.io().posts.len(), moods(&mut backend)), (posts, vec!["Chill".to_owned()]));
-        answer(&mut backend, local);
-        assert_eq!(moods(&mut backend), ["Chill"]);
-        answer(&mut backend, other);
-        posts += 1;
-        assert_eq!(moods(&mut backend), ["Chill"]);
-        assert!(!backend.view().loading_genres && backend.error().is_empty());
-    }
-
-    // Whole, it isn't asked for any more.
-    backend.command(Command::OpenHome);
-    answer(&mut backend, Some("Chill"));
-    answer(&mut backend, Some("Focus"));
-    assert_eq!(moods(&mut backend), ["Chill", "Focus"]);
-    backend.command(Command::OpenHome);
-    assert_eq!(backend.io().posts.len(), posts + 2);
-
-    // It is loaded anew in another language, where the first region to fail counts as well.
-    backend.command(Command::SetLanguage("ru".into()));
-    assert!(moods(&mut backend).is_empty());
-    answer(&mut backend, None);
-    answer(&mut backend, Some("Focus"));
-    assert_eq!((backend.io().posts.len(), moods(&mut backend)), (posts + 4, vec!["Focus".to_owned()]));
-    backend.command(Command::OpenHome);
-    assert_eq!(backend.io().posts.len(), posts + 5);
+    assert!(backend.io().posts.is_empty());
 }
 
 #[test]
@@ -1725,7 +1639,7 @@ fn snapshots_share_lists_that_did_not_change() {
     let changes = backend.take_changes();
     assert_eq!(changes, changed::VOLUME);
     let second = backend.snapshot(&first, changes);
-    assert!(Arc::ptr_eq(&first.genres, &second.genres));
+    assert!(Arc::ptr_eq(&first.recents, &second.recents));
     assert!(Arc::ptr_eq(&first.upcoming, &second.upcoming));
 }
 
@@ -3916,4 +3830,302 @@ fn liked_artists_photos_come_a_few_at_once() {
     backend.command(Command::RowCovers(false));
     backend.command(Command::RowCovers(true));
     assert_eq!(backend.io().pictures.len(), asked);
+}
+
+/// What Home offers to start again: each one's title and what it is.
+fn recents(backend: &Backend<FakeIo>) -> Vec<(String, &'static str)> {
+    backend.view().recents.iter().map(|recent| (recent.track.title.clone(), recent.kind())).collect()
+}
+
+fn named(expected: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+    expected.iter().map(|(title, kind)| ((*title).to_owned(), *kind)).collect()
+}
+
+/// What yt-dlp lists for a playlist of this title, if it has one, with the song "p1".
+fn playlist_named(title: Option<&str>) -> Outcome {
+    let stdout = json!({"title": title, "entries": [{"id": "p1", "title": "One", "channel": "Band"}]});
+    Outcome::Finished { success: true, stdout: stdout.to_string().into_bytes(), stderr: Vec::new() }
+}
+
+#[test]
+fn what_was_started_last_is_remembered_and_starts_again() {
+    let mut backend = with_card();
+    backend.command(Command::PlayArtistSong("t".into()));
+    backend.sounds();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(playlist_named(Some("Road trip")));
+    backend.command(Command::PlayRelease("OLAKr".into()));
+    backend.answer_last(songs_of(&[("r1", "First"), ("r2", "Second")]));
+    backend.command(Command::PlayArtist);
+    backend.answer_last(songs_of(&[("k1", "Song")]));
+    let all = [("Кино", "Artist"), ("Album", "Album"), ("Road trip", "Playlist"), ("Top", "")];
+    assert_eq!(recents(&backend), named(&all));
+    // Each goes by its first song, whose cover it has.
+    let first: Vec<_> = backend.view().recents.iter().map(|recent| recent.track.id.clone()).collect();
+    assert_eq!(first, ["k1", "r1", "p1", "t"]);
+
+    // The last of the row starts again and again, so each gets its turn and goes to the front.
+    for (title, kind) in all.iter().rev() {
+        let last = backend.view().recents.last().expect("a start").key();
+        backend.take_changes();
+        backend.command(Command::PlayRecent(last));
+        match *kind {
+            "" => {
+                assert_eq!((backend.view().chain, backend.current().id.as_str()), (true, "t"));
+                backend.sounds();
+            }
+            "Playlist" => {
+                assert_eq!(backend.io().fetches.last().expect("yt-dlp's run").1, PLAYLIST);
+                backend.fetched(playlist_named(Some("Road trip")));
+            }
+            _ => {
+                assert_eq!(backend.genre(), *title);
+                let songs =
+                    if *kind == "Album" { vec![("r1", "First"), ("r2", "Second")] } else { vec![("k1", "Song")] };
+                backend.answer_last(songs_of(&songs));
+            }
+        }
+        if *kind == "Album" {
+            // In its order, as from the artist's card.
+            assert_eq!((backend.current().id.as_str(), ids(&backend.queue())), ("r1", vec!["r2"]));
+        }
+        assert_ne!(backend.take_changes() & changed::RECENTS, 0);
+        assert_eq!(recents(&backend)[0], ((*title).to_owned(), *kind));
+        assert_eq!(recents(&backend).len(), 4);
+    }
+    // One that isn't there any more does nothing.
+    let asked = backend.io().posts.len();
+    backend.command(Command::PlayRecent("gone".into()));
+    assert_eq!(backend.io().posts.len(), asked);
+}
+
+#[test]
+fn a_search_played_as_a_genre_is_remembered() {
+    let mut backend = playing();
+    backend.command(Command::PlayQuery("phonk".into()));
+    let card =
+        |page: &str| json!({"musicTwoRowItemRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": page}}}});
+    let page = json!({"a": [card("VLPLa"), card("VLPLb"), card("VLPLc")]});
+    backend.answer_last(page.to_string().into_bytes());
+    for id in ["1", "2", "3"] {
+        assert!(recents(&backend).is_empty()); // not before all of it has loaded
+        backend.answer_last(songs_of(&[(id, id)]));
+    }
+    assert_eq!(recents(&backend), named(&[("Phonk", "Radio")]));
+    backend.command(Command::PlayRecent("/phonk/".into()));
+    assert_eq!(backend.io().posts.last().unwrap().1.body["query"], "phonk");
+}
+
+#[test]
+fn what_does_not_load_is_not_remembered() {
+    let mut backend = playing();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(failure("ERROR: [youtube:tab] PLy: The playlist does not exist."));
+    backend.command(Command::PlayQuery("phonk".into()));
+    backend.fail_last();
+    backend.start_genre(Genre { title: "Empty".into(), playlist: "PLe".into(), ..Genre::default() });
+    backend.answer_last(b"{}".to_vec());
+    // Nor is one another start took over from, whose answer comes late.
+    backend.command(Command::Submit(PLAYLIST.into()));
+    let late = backend.io().fetches.last().unwrap().0;
+    backend.command(Command::PlayId("e".into()));
+    backend.handle(Message::Fetched(late, playlist_named(Some("Road trip"))));
+    assert_eq!(recents(&backend), []);
+}
+
+#[test]
+fn a_song_that_cannot_be_played_is_not_remembered() {
+    let mut backend = with_card();
+    backend.command(Command::PlayArtistSong("t".into()));
+    backend.answer_last(songs_of(&[("t", "Top"), ("w", "Next")]));
+    backend.resolved(None);
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true })); // mpv's own try
+    assert_eq!((backend.error(), backend.current().id.as_str()), ("Couldn't play “Top”, skipped it.", "w"));
+    // Nor is the one that plays instead, which nobody picked.
+    backend.sounds();
+    assert_eq!(recents(&backend), []);
+}
+
+#[test]
+fn a_song_picked_and_left_before_it_played_is_not_remembered() {
+    let mut backend = playing();
+    backend.command(Command::PlayId("p1".into()));
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(playlist_named(Some("Road trip")));
+    // The same song now plays as one of the playlist's.
+    assert_eq!(backend.current().id, "p1");
+    backend.sounds();
+    assert_eq!(recents(&backend), named(&[("Road trip", "Playlist")]));
+}
+
+#[test]
+fn a_song_that_plays_on_as_the_playlist_after_it_fails_is_remembered() {
+    let mut backend = with_card();
+    backend.command(Command::PlayArtistSong("t".into()));
+    backend.answer_last(songs_of(&[("t", "Top"), ("w", "Next")]));
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(failure("ERROR: [youtube:tab] PLy: The playlist does not exist."));
+    assert_eq!(backend.current().id, "t");
+    backend.sounds();
+    assert_eq!(recents(&backend), named(&[("Top", "")]));
+    // Once, not every second it plays, as each writes the file.
+    backend.take_changes();
+    backend.hears(2, 3);
+    assert_eq!(backend.take_changes() & changed::RECENTS, 0);
+}
+
+#[test]
+fn one_playlist_is_remembered_once_however_it_was_started() {
+    let mut backend = playing();
+    for link in [
+        PLAYLIST,
+        "https://music.youtube.com/playlist?list=PLy&si=AbCdEf123",
+        "https://www.youtube.com/playlist?list=PLy",
+        "https://music.youtube.com/watch?v=aaaaaaaaaaa&list=PLy",
+    ] {
+        backend.command(Command::Submit(link.into()));
+        backend.fetched(playlist_named(Some("Road trip")));
+    }
+    backend.start_genre(Genre { title: "Road trip".into(), playlist: "PLy".into(), ..Genre::default() });
+    backend.answer_last(songs_of(&[("p1", "One")]));
+    assert_eq!(recents(&backend), named(&[("Road trip", "Playlist")]));
+    // Nor does a search differ by its capitals.
+    let search = |query: &str| Genre { title: query.into(), query: query.into(), ..Genre::default() };
+    let key = |query: &str| Recent { genre: search(query), ..Recent::default() }.key();
+    assert_eq!(key("phonk"), key("PhonK"));
+    assert_ne!(key("phonk"), key("punk"));
+}
+
+#[test]
+fn covers_of_what_was_started_come_at_the_next_launch() {
+    let mut saved = Recents::default();
+    saved.add(Recent { track: Track::new("song", "A song", "X"), ..Recent::default() });
+    let mut backend = fresh(&settings());
+    backend.set_recents(saved);
+    backend.command(Command::RowCovers(true));
+    assert_eq!(backend.io().covers, ["song"]);
+}
+
+#[test]
+fn a_song_from_a_link_is_remembered_once_it_has_a_name() {
+    // The name comes before the song plays, or after.
+    let mut early = playing();
+    early.command(Command::PlayId("v".into()));
+    early.answer_last(songs_of(&[("v", "Named"), ("w", "Next")]));
+    assert_eq!(recents(&early), []);
+    early.sounds();
+    assert_eq!(recents(&early), named(&[("Named", "")]));
+
+    let mut backend = playing();
+    backend.command(Command::PlayId("v".into()));
+    backend.sounds();
+    assert_eq!(recents(&backend), []);
+    backend.answer_last(songs_of(&[("v", "Named"), ("w", "Next")]));
+    assert_eq!(recents(&backend), named(&[("Named", "")]));
+    // The songs that follow it in its radio were not started by anyone.
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), recents(&backend).len()), ("w", 1));
+    // A playlist without a title goes by its link.
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(playlist_named(None));
+    assert_eq!(recents(&backend), named(&[(PLAYLIST, "Playlist"), ("Named", "")]));
+}
+
+#[test]
+fn going_on_at_the_next_launch_is_no_start() {
+    let resumed = |genre: Option<Vec<&str>>, chain: bool| {
+        let settings = settings();
+        {
+            let mut s = settings.lock();
+            s.set("playlistUrl", PLAYLIST);
+            s.set("last/track", vec!["a", "Song A", "X"]);
+            s.set("last/chain", chain);
+            if let Some(genre) = genre {
+                s.set("last/genre", genre);
+            }
+        }
+        let mut backend = fresh(&settings);
+        backend.command(Command::Resume);
+        assert_eq!(backend.current().id, "a");
+        backend
+    };
+    let mut song = resumed(None, true);
+    song.sounds();
+    assert_eq!((recents(&song), song.position), (vec![], 1));
+    let mut playlist = resumed(None, false);
+    playlist.fetched(playlist_named(Some("Road trip")));
+    assert_eq!((recents(&playlist), ids(&playlist.queue())), (vec![], vec!["p1"]));
+    let mut genre = resumed(Some(vec!["Phonk Hits", "", "", "", "PLphonk"]), false);
+    genre.answer_last(songs_of(&[("p1", "One")]));
+    assert_eq!((recents(&genre), ids(&genre.queue())), (vec![], vec!["p1"]));
+}
+
+/// The radio with the artist of [`with_card`] liked and the card closed.
+fn with_liked_artist() -> Backend<FakeIo> {
+    let mut backend = with_card();
+    backend.command(Command::ToggleArtistLike);
+    backend.command(Command::CloseArtist);
+    backend
+}
+
+#[test]
+fn a_liked_artist_plays_without_the_card() {
+    let mut backend = with_liked_artist();
+    backend.command(Command::PlayLikedArtist("UCa".into()));
+    assert_eq!((backend.genre(), backend.status()), ("Кино", "Loading Кино…"));
+    // The page says which playlist has the artist's songs.
+    let asked = backend.io().posts.last().unwrap().1.clone();
+    assert_eq!((asked.endpoint, &asked.body["browseId"]), ("browse", &json!("UCa")));
+    backend.answer_last(artist_page("Кино"));
+    let asked = backend.io().posts.last().unwrap().1.clone();
+    assert_eq!((asked.endpoint, &asked.body["playlistId"]), ("next", &json!("RDAOx")));
+    backend.answer_last(songs_of(&[("k1", "Song"), ("k2", "Other")]));
+    assert!(["k1", "k2"].contains(&backend.current().id.as_str()));
+    assert_eq!((backend.card(), recents(&backend)), (None, named(&[("Кино", "Artist")])));
+    // The next launch, and Home, go straight to that playlist, and the card's Play is no other start.
+    assert_eq!(backend.settings.lock().strings("last/genre"), ["Кино", "", "", "", "RDAOx"]);
+    backend.command(Command::OpenArtist("UCa".into(), "Кино".into()));
+    backend.answer_last(artist_page("Кино"));
+    backend.command(Command::PlayArtist);
+    backend.answer_last(songs_of(&[("k1", "Song")]));
+    assert_eq!(recents(&backend).len(), 1);
+    // One that isn't liked does nothing.
+    let asked = backend.io().posts.len();
+    backend.command(Command::PlayLikedArtist("UCb".into()));
+    assert_eq!(backend.io().posts.len(), asked);
+}
+
+#[test]
+fn a_liked_artist_without_a_playlist_plays_the_songs_on_the_page() {
+    let mut backend = with_liked_artist();
+    backend.command(Command::PlayLikedArtist("UCa".into()));
+    let page = String::from_utf8(artist_page("Кино")).unwrap().replace("RDAOx", "");
+    backend.answer_last(page.into_bytes());
+    assert_eq!((backend.current().id.as_str(), backend.genre()), ("t", "Кино"));
+    assert_eq!(recents(&backend), named(&[("Кино", "Artist")]));
+}
+
+#[test]
+fn a_liked_artist_that_cannot_load_leaves_the_radio_as_it_was() {
+    let mut backend = with_liked_artist();
+    let queue = ids(&backend.queue()).join(" ");
+    backend.command(Command::PlayLikedArtist("UCa".into()));
+    backend.fail_last();
+    assert_eq!(backend.error(), "Couldn't load Кино: Connection refused");
+    assert_eq!((backend.genre(), ids(&backend.queue()).join(" ")), ("", queue.clone()));
+    // A page that is gone.
+    backend.command(Command::PlayLikedArtist("UCa".into()));
+    backend.answer_last(b"{}".to_vec());
+    assert_eq!(backend.error(), "Кино has no playable tracks.");
+    assert_eq!((backend.current().id.as_str(), ids(&backend.queue()).join(" ")), ("a", queue));
+    assert_eq!(recents(&backend), []);
+}
+
+#[test]
+fn the_demo_has_something_of_everything_on_home() {
+    let mut backend = fresh(&settings());
+    backend.demo(None);
+    let kinds: HashSet<_> = recents(&backend).into_iter().map(|(_, kind)| kind).collect();
+    assert_eq!(kinds, HashSet::from(["", "Playlist", "Album", "Artist", "Radio"]));
+    assert!(!backend.view().liked_artists.is_empty() && !backend.view().most_played.is_empty());
 }

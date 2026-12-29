@@ -156,8 +156,7 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
         app::observer(discord.clone(), Arc::clone(&others)),
         EngineOptions { demo: options.demo },
     );
-    // Moods and genres are named in the window's language. Home asks for them as it shows, so the engine is told
-    // before that, or they would be fetched twice.
+    // Artists are named in the window's language.
     engine.send(Command::SetLanguage(i18n.language()));
     let app = Rc::new(App::new(engine, i18n, discord.clone(), updater.clone(), settings));
     app::install(Rc::clone(&app));

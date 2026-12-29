@@ -2,7 +2,8 @@
 //! as a list of `{"id", "title", "artist", "duration", "plays"}`, the last left
 //! out at 0. A file of their own, as the settings are written whole on every
 //! track and the likes only grow. The liked artists are kept the same way in
-//! `artists.json`, as a list of `{"id", "name", "photo"}`.
+//! `artists.json`, as a list of `{"id", "name", "photo"}`, and so is what the
+//! radio was started from last, in `recent.json`.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use drift_core::{Tile, Track};
+use drift_core::{Genre, Tile, Track};
 use serde_json::{Value, json};
 
 use crate::{log, settings};
@@ -26,7 +27,7 @@ impl Store {
     fn open(path: &Path) -> (Self, Vec<Value>) {
         let name = path.file_name().unwrap_or_default().display();
         let unsaved = |error: &std::io::Error| {
-            log::note("likes", &format!("can't open {name}, so likes won't be saved: {error}"));
+            log::note("likes", &format!("can't open {name}, so changes to it won't be saved: {error}"));
             (Self::default(), Vec::new())
         };
         let items = match std::fs::read(path) {
@@ -261,6 +262,111 @@ impl LikedArtists {
     }
 }
 
+/// How many starts are kept, which is as many as Home shows.
+pub const RECENTS: usize = 8;
+
+/// What a radio was started from: a song, a playlist's link, or what plays as a [`Genre`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recent {
+    /// The song. For anything else, the id of its first song, for the cover, and the title of the whole.
+    pub track: Track,
+    /// The playlist's link, empty for anything else.
+    pub link: String,
+    /// The playlist, album, artist or search, with no title for anything else.
+    pub genre: Genre,
+}
+
+impl Recent {
+    /// What tells it from the others: a song's is its id. A playlist has one key by a link and from a search.
+    pub fn key(&self) -> String {
+        let Genre { title, params, query, playlist, .. } = &self.genre;
+        if !title.is_empty() {
+            format!("{params}/{}/{playlist}", query.to_lowercase())
+        } else if !self.link.is_empty() {
+            // Links to one playlist differ: the site, the song it was opened from, who shared it.
+            let list = self.link.split(['?', '&', '#']).find_map(|part| part.strip_prefix("list="));
+            list.filter(|id| !id.is_empty()).map_or_else(|| self.link.clone(), |id| format!("//{id}"))
+        } else {
+            self.track.id.clone()
+        }
+    }
+
+    /// What it is, for the window to translate; empty for a song, which has its artist to show.
+    pub fn kind(&self) -> &'static str {
+        let genre = &self.genre;
+        if genre.album {
+            "Album"
+        } else if genre.playlist.starts_with("RDAO") || genre.playlist.starts_with("UC") {
+            "Artist"
+        } else if !genre.playlist.is_empty() || !self.link.is_empty() {
+            "Playlist"
+        } else if !genre.title.is_empty() {
+            "Radio"
+        } else {
+            ""
+        }
+    }
+}
+
+/// What the radio was started from last, saved on every change.
+#[derive(Debug, Default)]
+pub struct Recents {
+    store: Store,
+    list: Arc<Vec<Recent>>,
+}
+
+impl Recents {
+    /// The user's.
+    pub fn open() -> Self {
+        settings::config_dir().map(|dir| Self::at(&dir.join("recent.json"))).unwrap_or_default()
+    }
+
+    /// Those kept in this file.
+    pub fn at(path: &Path) -> Self {
+        let (store, items) = Store::open(path);
+        let recent = |item: &Value| {
+            let genre: Vec<&str> = item["genre"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let recent = Recent {
+                track: read(item)?.0,
+                link: item["link"].as_str().unwrap_or_default().to_owned(),
+                genre: Genre::from_list(&genre),
+            };
+            (genre.is_empty() || recent.genre.is_playable()).then_some(recent)
+        };
+        Self { store, list: Arc::new(items.iter().filter_map(recent).take(RECENTS).collect()) }
+    }
+
+    /// The last one first.
+    pub fn list(&self) -> &Arc<Vec<Recent>> {
+        &self.list
+    }
+
+    /// The one with this [`Recent::key`].
+    pub fn get(&self, key: &str) -> Option<&Recent> {
+        self.list.iter().find(|recent| recent.key() == key)
+    }
+
+    /// Puts one first, in place of an earlier start of the same.
+    pub fn add(&mut self, recent: Recent) {
+        let key = recent.key();
+        let list = Arc::make_mut(&mut self.list);
+        list.retain(|other| other.key() != key);
+        list.insert(0, recent);
+        list.truncate(RECENTS);
+        self.store.save(&self.list, |r| {
+            let t = &r.track;
+            let mut item = json!({"id": t.id, "title": t.title, "artist": t.artist, "duration": t.duration});
+            if !r.link.is_empty() {
+                item["link"] = json!(r.link);
+            }
+            if !r.genre.title.is_empty() {
+                item["genre"] = json!(r.genre.to_list());
+            }
+            item
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +535,63 @@ mod tests {
         std::fs::write(&path, "{}").expect("a file");
         assert!(LikedArtists::at(&path).list().is_empty());
         assert_eq!(std::fs::read(dir.join("artists.json.broken")).expect("the old file"), b"{}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recents_are_saved_and_read_back() {
+        let dir = dir("recents");
+        let path = dir.join("recent.json");
+        let song = |id: &str| Recent { track: Track::new(id, id, "X"), ..Recent::default() };
+        let titled = |title: &str| Track::new("first", title, "");
+        let link = Recent {
+            track: titled("Road trip"),
+            link: "https://music.youtube.com/playlist?list=PLx".into(),
+            ..Recent::default()
+        };
+        let genre = |title: &str, query: &str, playlist: &str, album: bool| {
+            let [query, playlist] = [query, playlist].map(str::to_owned);
+            let genre = Genre { title: title.into(), query, playlist, album, ..Genre::default() };
+            Recent { track: titled(title), genre, ..Recent::default() }
+        };
+        let all = [
+            (song("a"), ""),
+            (link, "Playlist"),
+            (genre("Phonk Hits", "", "PLphonk", false), "Playlist"),
+            (genre("Album", "", "OLAKr", true), "Album"),
+            (genre("Кино", "", "RDAOx", false), "Artist"),
+            (genre("Little known", "", "UCa", false), "Artist"),
+            (genre("Phonk", "phonk", "", false), "Radio"),
+        ];
+        let mut recents = Recents::at(&path);
+        for (recent, kind) in &all {
+            assert_eq!(recent.kind(), *kind, "{recent:?}");
+            recents.add(recent.clone());
+        }
+        let expected: Vec<Recent> = all.iter().rev().map(|(recent, _)| recent.clone()).collect();
+        assert_eq!(**Recents::at(&path).list(), expected);
+        // Each is found by its own key.
+        assert!(expected.iter().all(|recent| recents.get(&recent.key()) == Some(recent)));
+        assert_eq!(recents.get("gone"), None);
+
+        // Started again it moves to the front, and only the last few stay.
+        recents.add(song("a"));
+        assert_eq!((recents.list().len(), &recents.list()[0]), (7, &song("a")));
+        for id in ["b", "c", "d"] {
+            recents.add(song(id));
+        }
+        let read = Recents::at(&path);
+        assert_eq!((read.list().len(), read.list()), (RECENTS, recents.list()));
+        assert_eq!(read.list()[..4], ["d", "c", "b", "a"].map(song));
+
+        // An odd entry is left out, as is one with nothing to play, and a broken file set aside.
+        let odd = r#"[{"title": "No id"}, 3, {"id": "a", "title": "a", "artist": "X", "genre": ["Nothing"]},
+            {"id": "a", "title": "a", "artist": "X", "genre": 5, "link": 7}]"#;
+        std::fs::write(&path, odd).expect("a file");
+        assert_eq!(**Recents::at(&path).list(), [song("a")]);
+        std::fs::write(&path, "{}").expect("a file");
+        assert!(Recents::at(&path).list().is_empty());
+        assert_eq!(std::fs::read(dir.join("recent.json.broken")).expect("the old file"), b"{}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

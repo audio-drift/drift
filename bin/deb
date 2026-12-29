@@ -44,8 +44,8 @@ Section: sound
 Priority: optional
 Homepage: https://github.com/audio-drift/drift
 Description: Endless YouTube Music radio from one of your playlists
- Paste a YouTube Music playlist link, search for a song or pick a mood or
- genre, and Drift keeps playing related music, through mpv and yt-dlp.
+ Paste a YouTube Music playlist link or search for a song, and Drift keeps
+ playing related music, through mpv and yt-dlp.
 EOF
 
 # xz: the zstd that newer dpkg-deb picks by default isn't read by every dpkg.

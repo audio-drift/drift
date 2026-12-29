@@ -2,15 +2,12 @@
 //! fixtures and run against both JSON backends.
 #![forbid(unsafe_code)]
 
-use drift_core::{
-    CHAIN_EMPTY_MIXES, Genre, Mode, RadioQueue, SplitMix64, Track, is_link, link_id, merge_genres, simd, song_key,
-};
+use drift_core::{CHAIN_EMPTY_MIXES, Mode, RadioQueue, SplitMix64, Track, is_link, link_id, simd, song_key};
 
 struct Backend {
     entries: fn(&[u8]) -> Vec<Track>,
     radio: fn(&[u8]) -> Vec<Track>,
     search: fn(&[u8]) -> Vec<Track>,
-    genres: fn(&[u8]) -> Vec<Genre>,
     playlists: fn(&[u8]) -> Vec<drift_core::Playlist>,
     genre_playlists: fn(&[u8]) -> Vec<String>,
 }
@@ -20,7 +17,6 @@ const BACKENDS: [Backend; 2] = [
         entries: drift_core::parse_entries,
         radio: drift_core::parse_radio,
         search: drift_core::parse_search,
-        genres: drift_core::parse_genres,
         playlists: drift_core::parse_playlists,
         genre_playlists: drift_core::parse_genre_playlists,
     },
@@ -28,7 +24,6 @@ const BACKENDS: [Backend; 2] = [
         entries: simd::parse_entries,
         radio: simd::parse_radio,
         search: simd::parse_search,
-        genres: simd::parse_genres,
         playlists: simd::parse_playlists,
         genre_playlists: simd::parse_genre_playlists,
     },
@@ -89,29 +84,6 @@ fn parses_youtube_music_search() {
 }
 
 #[test]
-fn parses_moods_and_genres() {
-    for b in &BACKENDS {
-        let genres = (b.genres)(
-            br#"{"contents": {"sectionListRenderer": {"contents": [
-            {"gridRenderer": {"header": {"gridHeaderRenderer": {"title": {"runs": [{"text": "Moods & moments"}]}}}, "items": [
-                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Chill"}]},
-                    "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "chill"}}}},
-                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Broken"}]}, "clickCommand": {}}}
-            ]}},
-            {"gridRenderer": {"header": {"gridHeaderRenderer": {"title": {"runs": [{"text": "Genres"}]}}}, "items": [
-                {"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Rock"}]},
-                    "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "rock"}}}}
-            ]}}
-        ]}}}"#,
-        );
-        assert_eq!(genres.len(), 2);
-        assert_eq!((genres[0].title.as_str(), genres[0].params.as_str()), ("Chill", "chill"));
-        assert_eq!(genres[0].section, "Moods & moments");
-        assert_eq!((genres[1].title.as_str(), genres[1].section.as_str()), ("Rock", "Genres"));
-    }
-}
-
-#[test]
 fn parses_genre_playlists() {
     for b in &BACKENDS {
         let ids = (b.genre_playlists)(
@@ -162,26 +134,6 @@ fn parses_playlist_search() {
         assert_eq!(playlists[0].details, "Phonk Wave • 1.2M views");
         assert_eq!((playlists[1].id.as_str(), playlists[1].details.as_str()), ("RDCLAK5uy_drift", "YouTube Music"));
     }
-}
-
-fn genre(title: &str, params: &str, section: &str) -> Genre {
-    Genre { title: title.into(), params: params.into(), section: section.into(), ..Genre::default() }
-}
-
-#[test]
-fn merges_regional_catalogs() {
-    let mut catalog =
-        vec![genre("Chill", "chill", "Moods"), genre("Rock", "rock", "Genres"), genre("Metal", "metal", "Genres")];
-    let us = [
-        genre("chill", "chill-us", "Moods"),
-        genre("Hip-hop", "hiphop", "Genres"),
-        genre("Holiday", "holiday", "Seasonal"),
-    ];
-    merge_genres(&mut catalog, &us, "US");
-    let titles: Vec<&str> = catalog.iter().map(|g| g.title.as_str()).collect();
-    assert_eq!(titles, ["Chill", "Rock", "Metal", "Hip-hop", "Holiday"]);
-    assert!(catalog[0].region.is_empty());
-    assert_eq!(catalog[3].region, "US");
 }
 
 #[test]

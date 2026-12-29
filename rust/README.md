@@ -6,7 +6,7 @@ port replaced it.
 
 - `drift-core/`: a `#![forbid(unsafe_code)]` port of the I/O-free half of the
   Qt app's backend: the yt-dlp and YouTube Music parsers, `song_key`,
-  `is_link`, `link_id`, `merge_genres`, and the seed/queue state machine
+  `is_link`, `link_id`, and the seed/queue state machine
   (`set_seeds`, `next_seed`, `add_radio`).
 - `drift-radio/`: everything of Drift but the window, on drift-core: the
   engine (on a thread of its own, with YouTube Music, yt-dlp and mpv),

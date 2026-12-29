@@ -1,5 +1,5 @@
 //! The response parsers: yt-dlp playlists and YouTube Music radio, search,
-//! moods and genres, playlists, and artists.
+//! playlists, and artists.
 //!
 //! Each parser has one generic body over [`JsonNode`] (`*_from`), and a
 //! byte-level entry point here that uses serde_json. [`crate::simd`] has the
@@ -7,7 +7,7 @@
 //! nothing, as `QJsonDocument::fromJson` did.
 
 use crate::document::parse_serde;
-use crate::model::{Artist, Genre, Playlist, Tile, Track};
+use crate::model::{Artist, Playlist, Tile, Track};
 use crate::node::{JsonNode, element, member, number_of, text_of};
 use crate::text::{DOT, first_section, flex_column, runs, seconds};
 use crate::walk::collect_renderers;
@@ -31,6 +31,15 @@ pub fn parse_entries(json: &[u8]) -> Vec<Track> {
     parse_serde(json).map(|root| entries_from(&root)).unwrap_or_default()
 }
 
+/// The title of a yt-dlp `--flat-playlist -J` playlist, empty if it has none.
+///
+/// ```
+/// assert_eq!(drift_core::parse_playlist_title(br#"{"title": "Road trip", "entries": []}"#), "Road trip");
+/// ```
+pub fn parse_playlist_title(json: &[u8]) -> String {
+    parse_serde(json).map(|root| playlist_title_from(&root)).unwrap_or_default()
+}
+
 /// Tracks of a YouTube Music radio mix (`youtubei/v1/next`).
 pub fn parse_radio(json: &[u8]) -> Vec<Track> {
     parse_serde(json).map(|root| radio_from(&root)).unwrap_or_default()
@@ -48,12 +57,6 @@ pub fn parse_radio(json: &[u8]) -> Vec<Track> {
 /// ```
 pub fn parse_search(json: &[u8]) -> Vec<Track> {
     parse_serde(json).map(|root| search_from(&root)).unwrap_or_default()
-}
-
-/// The moods and genres of `browse` `FEmusic_moods_and_genres`, each with
-/// its section.
-pub fn parse_genres(json: &[u8]) -> Vec<Genre> {
-    parse_serde(json).map(|root| genres_from(&root)).unwrap_or_default()
 }
 
 /// The playlists on a mood or genre's page (cards) or in a playlist search
@@ -114,6 +117,11 @@ pub fn entries_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Track> {
     tracks
 }
 
+/// [`parse_playlist_title`] on a parsed document.
+pub fn playlist_title_from<'a, N: JsonNode<'a>>(root: N) -> String {
+    text_of(member(root_object(root), "title")).to_owned()
+}
+
 /// Removes `" - Topic$"`; PCRE's `$` also matches before a final newline.
 fn strip_topic(artist: &str) -> String {
     const TOPIC: &str = " - Topic";
@@ -169,23 +177,6 @@ pub fn search_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Track> {
         tracks.push(Track { id: id.to_owned(), title, artist, duration, from_playlist: false });
     }
     tracks
-}
-
-/// [`parse_genres`] on a parsed document.
-pub fn genres_from<'a, N: JsonNode<'a>>(root: N) -> Vec<Genre> {
-    // One grid per section, its header the section's name, a button per mood or genre.
-    let mut genres = Vec::new();
-    for grid in collect_renderers(root_object(root), "gridRenderer") {
-        let section = runs(member(member(grid.get("header"), "gridHeaderRenderer"), "title"));
-        for button in collect_renderers(grid.get("items"), "musicNavigationButtonRenderer") {
-            let title = runs(button.get("buttonText"));
-            let params = text_of(member(member(button.get("clickCommand"), "browseEndpoint"), "params"));
-            if !title.is_empty() && !params.is_empty() {
-                genres.push(Genre { title, params: params.to_owned(), section: section.clone(), ..Genre::default() });
-            }
-        }
-    }
-    genres
 }
 
 fn browse_id<'a, N: JsonNode<'a>>(endpoint: Option<N>) -> &'a str {
