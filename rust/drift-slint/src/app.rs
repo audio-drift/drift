@@ -2275,6 +2275,175 @@ mod tests {
     }
 
     #[test]
+    fn the_track_alone_has_every_button_and_the_volume() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            window.on_next(says(&screen.heard, "next"));
+            window.on_previous(says(&screen.heard, "previous"));
+            window.on_dislike(says(&screen.heard, "dislike"));
+            window.on_toggle_like(says(&screen.heard, "like"));
+            window.on_set_repeat(tells(&screen.heard, "repeat"));
+            window.on_set_volume(tells(&screen.heard, "volume"));
+            let playing = |title| Snapshot {
+                playing: true,
+                has_previous: true,
+                volume: 40,
+                duration: 200,
+                ..plays("pRpeEdMmmQ0", title, "Somebody")
+            };
+            let mut next = None;
+            for (width, height) in [(600, 440), (959, 560), (960, 560), (1600, 900)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(300.0, 5.0) });
+                for title in ["Go on to it", "A very long name of a song that goes on and on (feat. Somebody Else)"] {
+                    copy(window, &playing(title), true);
+                    screen.settle();
+                    screen.settle();
+                    let case = format!("{title} at {width}x{height}");
+                    let buttons = [
+                        ("Previous track", "previous"),
+                        ("Pause", "pause"),
+                        ("Next track", "next"),
+                        ("Repeat this track", "repeat true"),
+                        ("Like this track", "like"),
+                        ("Never play this track again", "dislike"),
+                        ("Copy a link to this track", ""),
+                        ("Mute", "volume 0"),
+                        ("Volume", "volume 50"),
+                    ];
+                    let mut right = 0.0;
+                    for (name, says) in buttons {
+                        let place = screen.find(name).unwrap_or_else(|| panic!("{name}: {case}"));
+                        assert!(place.min_x() >= right && place.max_x() <= width as f32 - 16.0, "{name}: {case}");
+                        right = place.max_x();
+                        assert_eq!(screen.click_on(name), says, "{name}: {case}");
+                    }
+                    assert_eq!(COPIED.take(), LINK, "{case}");
+                    // The wheel turns it, on the speaker too.
+                    let (x, y) = screen.spot("Mute");
+                    let position = LogicalPosition::new(x, y);
+                    window.window().dispatch_event(WindowEvent::PointerScrolled {
+                        position,
+                        delta_x: 0.0,
+                        delta_y: 60.0,
+                    });
+                    assert_eq!(screen.heard.take(), ["volume 45"], "{case}");
+                    // The artist is beside them, or over them in a narrow window, and in Quiet at any width.
+                    let artist = screen.find("Open the artist Somebody").expect("the artist");
+                    let first = screen.find("Previous track").expect("the first button");
+                    if width >= 960 && layout != WindowLayout::Quiet {
+                        assert!(artist.max_y() > first.min_y() && artist.max_x() < first.min_x(), "{case}");
+                    } else {
+                        assert!(artist.max_y() < first.min_y(), "{case}");
+                    }
+                    // The poster's letters end well above both.
+                    if let Some(line) = screen.find("IT") {
+                        assert!(line.max_y() + 30.0 <= artist.min_y(), "{line:?} {artist:?}: {case}");
+                    }
+                    // Next is in the same place whatever plays.
+                    let place = screen.spot("Next track");
+                    assert_eq!(*next.get_or_insert(place), place, "{case}");
+                }
+                next = None;
+            }
+            // It goes on past the window's edge while the button is held.
+            let bar = screen.spot("Volume");
+            assert_eq!(screen.drag(bar, (bar.0, 2000.0)), "volume 50, volume 50");
+            assert_eq!(screen.drag(bar, (3000.0, 2000.0)), "volume 50, volume 100");
+        });
+    }
+
+    #[test]
+    fn a_double_click_that_leaves_the_field_presses_no_button() {
+        for title in ["Song", "Search YouTube Music", ""] {
+            let run = move || {
+                let screen = alone(WindowLayout::OneLine);
+                let window = &screen.window;
+                // What is in the field is a link.
+                window.on_is_link(|_| true);
+                window.on_dislike(says(&screen.heard, "dislike"));
+                window.on_next(says(&screen.heard, "next"));
+                window.window().set_size(PhysicalSize::new(600, 440));
+                screen.settle();
+                let (next, dislike) = (screen.spot("Next track"), screen.spot("Never play this track again"));
+                screen.key("/");
+                if title.starts_with("Search") {
+                    window.set_field_text("s".into());
+                }
+                screen.settle();
+                assert_eq!(screen.find("Next track"), None);
+                for (x, y) in [next, dislike] {
+                    // A song over where the buttons come back, or what is beside it.
+                    let first = if title.is_empty() { screen.click(590.0, y) } else { screen.click(x, y) };
+                    assert_eq!(first.is_empty(), title.is_empty(), "{first}");
+                    screen.wait(100);
+                    assert_eq!(screen.click(x, y), "", "after {first:?}");
+                    screen.settle();
+                    assert!(!screen.click(x, y).is_empty(), "the button works again");
+                    screen.key("/");
+                    if title.starts_with("Search") {
+                        window.set_field_text("s".into());
+                    }
+                    screen.settle();
+                }
+            };
+            std::thread::spawn(run).join().unwrap_or_else(|_| panic!("on {title:?}"));
+        }
+    }
+
+    #[test]
+    fn the_one_lines_status_stays_clear_of_the_track() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        window.set_crashed(true);
+        window.set_update_version("9".into());
+        for height in [440, 680] {
+            window.window().set_size(PhysicalSize::new(600, height));
+            for lines in 1..=4 {
+                let error = "Something is wrong and it takes a whole line to say what it is, or so. ".repeat(lines);
+                let changed = changed::ERROR | changed::STATUS;
+                screen.hear(&Snapshot { error, status: "Loading…".into(), changed, ..Snapshot::default() });
+                screen.settle();
+                let end = screen.find("Loading…").expect("the status").max_y();
+                let title = screen.find("Northern Lights").map(|place| place.min_y());
+                assert!(title.is_none_or(|top| top >= end), "{title:?} {end}: {lines} at {height}");
+                assert!(title.is_some() || height == 440, "{lines}");
+                assert!(screen.spot("Pause").1 > end, "{lines} at {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_one_line_offers_never_covers_the_track() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        window.on_suggest(|| {});
+        let row = Suggestion { id: "a".into(), title: "A song".into(), ..Suggestion::default() };
+        window.set_suggestions(model(vec![row; SUGGESTIONS]));
+        window.set_update_version("9".into());
+        screen.key("/");
+        screen.key("s");
+        let mut seen = [0, 0];
+        for width in [600, 1000] {
+            for crashed in [false, true] {
+                window.set_crashed(crashed);
+                for height in (440..=900).step_by(20) {
+                    window.window().set_size(PhysicalSize::new(width, height));
+                    screen.settle();
+                    let end = screen.find("Search YouTube Music").expect("the search").max_y();
+                    let tops = ["Northern Lights", "Pause"].map(|name| screen.find(name).map(|place| place.min_y()));
+                    assert!(tops.iter().flatten().all(|top| *top >= end), "{tops:?}, {end}: {width}x{height}");
+                    seen[usize::from(tops[1].is_some())] += 1;
+                }
+            }
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    }
+
+    #[test]
     fn typing_goes_on_after_another_app() {
         in_each_alone(|layout| {
             let screen = alone(layout);

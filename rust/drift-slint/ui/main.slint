@@ -737,6 +737,27 @@ component HeartButton inherits IconButton {
     key: "H";
 }
 
+// `active` while the track repeats.
+component RepeatButton inherits IconButton {
+    // Two arrows round a loop, with a 1 in it.
+    outline: "M 1.5 9 L 1.5 5 Q 1.5 2.5 4 2.5 L 14 2.5 M 12 0.75 L 14 2.5 L 12 4.25 M 14.5 7 L 14.5 11 Q 14.5 13.5 12 13.5 L 2 13.5 M 4 11.75 L 2 13.5 L 4 15.25 M 6.75 6.5 L 8.5 5.5 L 8.5 10.5";
+    tip: root.active ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track");
+    key: "R";
+}
+
+component DislikeButton inherits IconButton {
+    // A circle struck through.
+    outline: "M 8 1.5 A 6.5 6.5 0 1 1 7.99 1.5 Z M 3.4 3.4 L 12.6 12.6";
+    tip: Tr.tr("Never play this track again");
+    key: "X";
+}
+
+component LinkButton inherits IconButton {
+    outline: Icons.link;
+    tip: Tr.tr("Copy a link to this track");
+    key: "C";
+}
+
 // The volume: the speaker mutes and unmutes, the bar sets it, the wheel anywhere on it turns it.
 component VolumeControl inherits Rectangle {
     in property <int> volume;
@@ -1407,20 +1428,28 @@ component KeyLabel inherits Label {
     font-weight: 600;
 }
 
-// The track's buttons where the track is alone on the window.
+// The track's buttons and the volume where the track is alone on the window, in the classic layout's order.
 component StageButtons inherits Rectangle {
     // On a plate of its own, over the background picture.
     in property <bool> glass;
-    // Play and next alone.
-    in property <bool> few;
+    // Room for gaps between them and a longer volume bar.
+    in property <bool> roomy;
     in property <bool> has-track;
     in property <bool> has-previous;
+    in property <bool> has-link;
     in property <bool> playing;
+    in property <bool> repeat;
     in property <bool> liked;
+    in property <int> volume;
     callback previous;
     callback toggle-pause;
     callback next;
+    callback toggle-repeat;
     callback toggle-like;
+    callback dislike;
+    callback copy-link;
+    callback set-volume(int);
+    callback toggle-mute;
 
     height: root.glass ? 56px : 44px;
     border-radius: Theme.radius > 0 ? min(Theme.radius + 4px, self.height / 2) : 0px;
@@ -1430,15 +1459,17 @@ component StageButtons inherits Rectangle {
 
     HorizontalLayout {
         padding: root.glass ? 6px : 0px;
-        spacing: 6px;
-        if !root.few: VerticalLayout {
+        // The bar ends as far from the plate's edge as Previous's arrow starts.
+        padding-right: root.glass ? 16px : 0px;
+        spacing: root.roomy ? 6px : 2px;
+        VerticalLayout {
             alignment: center;
             IconButton {
                 icon: "M 2 2 L 4 2 L 4 14 L 2 14 Z M 14 2 L 14 14 L 5 8 Z";
                 enabled: root.has-previous;
                 tip: Tr.tr("Previous track");
                 key: "P";
-                tip-align: root.glass ? 0 : -1;
+                tip-align: -1;
                 clicked => { root.previous(); }
             }
         }
@@ -1460,13 +1491,44 @@ component StageButtons inherits Rectangle {
                 clicked => { root.next(); }
             }
         }
-        if !root.few: VerticalLayout {
+        Rectangle { width: 8px; }
+        VerticalLayout {
+            alignment: center;
+            RepeatButton {
+                active: root.repeat;
+                clicked => { root.toggle-repeat(); }
+            }
+        }
+        VerticalLayout {
             alignment: center;
             HeartButton {
                 liked: root.liked;
                 enabled: root.has-track;
-                tip-align: root.glass ? 1 : 0;
                 clicked => { root.toggle-like(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            DislikeButton {
+                enabled: root.has-track;
+                clicked => { root.dislike(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            LinkButton {
+                enabled: root.has-link;
+                clicked => { root.copy-link(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            VolumeControl {
+                width: root.roomy ? 152px : 112px;
+                height: 36px;
+                volume: root.volume;
+                set-volume(volume) => { root.set-volume(volume); }
+                toggle-mute => { root.toggle-mute(); }
             }
         }
     }
@@ -1710,6 +1772,8 @@ export component MainWindow inherits Window {
     property <int> offers: root.offered + (root.is-blank(field.text) ? 0 : 1);
     out property <int> offer-pick: root.search-picked ? root.offered : min(root.suggested, root.offers - 1);
     property <bool> offering: root.asking && field.has-focus;
+    // Where the track is alone, room for its buttons beside its name or artist; in a narrower window they are under them.
+    property <bool> stage-roomy: root.width >= 960px;
     property <float> played: root.duration > 0 ? clamp(root.position / root.duration, 0, 1) : 0;
     property <string> clocks: root.clock(root.position) + " / " + root.clock(root.duration);
     property <bool> showing-playlists: root.tab == 1;
@@ -2168,7 +2232,13 @@ export component MainWindow inherits Window {
             height: root.height;
             visible: root.showing-track;
             enabled: root.showing-track;
-            clicked => { content.focus(); }
+            clicked => {
+                // What the field had the place of comes back under the mouse, as after a song was picked in One line.
+                if field.has-focus {
+                    root.hold-content();
+                }
+                content.focus();
+            }
 
             // Its name and artist in the corner, and the buttons while the mouse is in the window.
             if root.layout == WindowLayout.quiet: quiet := Rectangle {
@@ -2220,19 +2290,31 @@ export component MainWindow inherits Window {
                         animate opacity { duration: 200ms; }
 
                         HorizontalLayout {
+                            // Past the title's column, which is narrower.
                             x: 0;
                             y: 20px;
+                            width: root.width - 80px;
                             height: 44px;
+                            alignment: start;
                             spacing: 20px;
                             StageButtons {
+                                roomy: root.stage-roomy;
                                 has-track: root.has-track;
                                 has-previous: root.has-previous;
+                                has-link: root.share-link != "";
                                 playing: root.playing;
+                                repeat: root.repeat;
                                 liked: root.liked;
+                                volume: root.volume;
                                 previous => { root.previous(); }
                                 toggle-pause => { root.toggle-pause(); }
                                 next => { root.next(); }
+                                toggle-repeat => { root.set-repeat(!root.repeat); }
                                 toggle-like => { root.toggle-like(); }
+                                dislike => { root.dislike(); }
+                                copy-link => { link.copy(); }
+                                set-volume(volume) => { root.set-volume(volume); }
+                                toggle-mute => { root.toggle-mute(); }
                             }
                             Label {
                                 text: root.clocks;
@@ -2266,7 +2348,7 @@ export component MainWindow inherits Window {
                 property <length> top: root.error != "" || root.crashed || root.update-version != "" ? root.below : 32px;
                 // The widest line at 100 px says how large the letters may be.
                 property <length> letters: min(280px, 100px * (self.across / max(1px, measure.preferred-width)),
-                    (root.height - 128px - self.top) / (max(1, root.poster-lines.length) * 0.9));
+                    (root.height - (root.stage-roomy ? 128px : 168px) - self.top) / (max(1, root.poster-lines.length) * 0.9));
                 // The position comes in whole seconds, which on large letters are jumps of several pixels. In between
                 // it goes on by the clock, up to the next second and no further, as the track may have stalled.
                 property <float> at: 0;
@@ -2363,11 +2445,13 @@ export component MainWindow inherits Window {
                     wrap: word-wrap;
                 }
 
+                // Beside the buttons, or over them in a narrow window.
                 HorizontalLayout {
                     x: 40px;
-                    y: parent.height - self.height - 28px;
-                    width: root.width - 68px;
-                    height: 56px;
+                    y: poster-buttons.y - (root.stage-roomy ? 0px : self.height + 8px);
+                    // No further than the picture is dimmed.
+                    width: (root.stage-roomy ? poster-buttons.x - 20px : root.width * 0.62) - self.x;
+                    height: root.stage-roomy ? 56px : 32px;
                     spacing: 20px;
                     VerticalLayout {
                         horizontal-stretch: 0;
@@ -2393,17 +2477,29 @@ export component MainWindow inherits Window {
                         color: Theme.text-muted;
                         overflow: elide;
                     }
-                    StageButtons {
-                        glass: true;
-                        has-track: root.has-track;
-                        has-previous: root.has-previous;
-                        playing: root.playing;
-                        liked: root.liked;
-                        previous => { root.previous(); }
-                        toggle-pause => { root.toggle-pause(); }
-                        next => { root.next(); }
-                        toggle-like => { root.toggle-like(); }
-                    }
+                }
+                poster-buttons := StageButtons {
+                    x: root.stage-roomy ? root.width - self.width - 28px : 40px;
+                    y: parent.height - self.height - 28px;
+                    width: self.preferred-width;
+                    glass: true;
+                    roomy: root.stage-roomy;
+                    has-track: root.has-track;
+                    has-previous: root.has-previous;
+                    has-link: root.share-link != "";
+                    playing: root.playing;
+                    repeat: root.repeat;
+                    liked: root.liked;
+                    volume: root.volume;
+                    previous => { root.previous(); }
+                    toggle-pause => { root.toggle-pause(); }
+                    next => { root.next(); }
+                    toggle-repeat => { root.set-repeat(!root.repeat); }
+                    toggle-like => { root.toggle-like(); }
+                    dislike => { root.dislike(); }
+                    copy-link => { link.copy(); }
+                    set-volume(volume) => { root.set-volume(volume); }
+                    toggle-mute => { root.toggle-mute(); }
                 }
             }
 
@@ -2424,7 +2520,10 @@ export component MainWindow inherits Window {
                         accessible-label: offer.title;
                         offer-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.take(index); }
+                            clicked => {
+                                root.take(index);
+                                root.hold-content();
+                            }
                         }
                         HorizontalLayout {
                             padding-left: 10px;
@@ -2462,7 +2561,10 @@ export component MainWindow inherits Window {
                         accessible-label: search-text.text;
                         search-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.take(root.offered); }
+                            clicked => {
+                                root.take(root.offered);
+                                root.hold-content();
+                            }
                         }
                         Path {
                             x: 20px;
@@ -2484,42 +2586,65 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // In a low window what the line offers takes its place.
-                if root.has-track && !(root.offering && root.height < 640px): HorizontalLayout {
-                    x: 40px;
-                    y: parent.height - self.height - 32px;
-                    width: min(self.preferred-width, root.width - 80px);
-                    height: 48px;
-                    spacing: 14px;
-                    SmallCover {
-                        width: 48px;
+                if root.has-track: Rectangle {
+                    // Where what the line offers starts, or the status.
+                    property <length> under: max(root.below, root.height * 0.27) + 80px;
+
+                    // In a low window what the line offers takes its place, whether all six rows of it are there or not.
+                    visible: !root.offering || self.under + 6 * 48px + 12px <= now.y;
+
+                    now := HorizontalLayout {
+                        // The lines on errors and updates may push the status down to here.
+                        visible: self.y >= parent.under + 20px;
+                        x: 40px;
+                        y: now-buttons.y + (root.stage-roomy ? 4px : -self.height - 12px);
+                        width: min(self.preferred-width, root.stage-roomy ? now-buttons.x - 20px - self.x : now-buttons.width);
                         height: 48px;
-                        has-cover: root.has-cover;
-                        cover: root.small-cover;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Label {
-                            text: root.track-title;
-                            overflow: elide;
+                        spacing: 14px;
+                        SmallCover {
+                            width: 48px;
+                            height: 48px;
+                            has-cover: root.has-cover;
+                            cover: root.small-cover;
                         }
-                        ArtistLinks {
-                            singers: root.singers;
-                            clicked(name) => {
-                                root.open-artist-of(root.track-id, name);
-                                root.show-artist();
+                        VerticalLayout {
+                            alignment: center;
+                            Label {
+                                text: root.track-title;
+                                overflow: elide;
+                            }
+                            ArtistLinks {
+                                singers: root.singers;
+                                clicked(name) => {
+                                    root.open-artist-of(root.track-id, name);
+                                    root.show-artist();
+                                }
                             }
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        StageButtons {
-                            few: true;
-                            has-track: root.has-track;
-                            playing: root.playing;
-                            toggle-pause => { root.toggle-pause(); }
-                            next => { root.next(); }
-                        }
+                    now-buttons := StageButtons {
+                        // Not after the title: under a mouse that presses Next again and again they stay where they are.
+                        x: root.stage-roomy ? root.width - self.width - 28px : 40px;
+                        y: parent.height - self.height - 28px;
+                        width: self.preferred-width;
+                        glass: true;
+                        roomy: root.stage-roomy;
+                        has-track: root.has-track;
+                        has-previous: root.has-previous;
+                        has-link: root.share-link != "";
+                        playing: root.playing;
+                        repeat: root.repeat;
+                        liked: root.liked;
+                        volume: root.volume;
+                        previous => { root.previous(); }
+                        toggle-pause => { root.toggle-pause(); }
+                        next => { root.next(); }
+                        toggle-repeat => { root.set-repeat(!root.repeat); }
+                        toggle-like => { root.toggle-like(); }
+                        dislike => { root.dislike(); }
+                        copy-link => { link.copy(); }
+                        set-volume(volume) => { root.set-volume(volume); }
+                        toggle-mute => { root.toggle-mute(); }
                     }
                 }
                 // Loading and the like, under the line while there is nothing else there.

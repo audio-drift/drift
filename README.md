@@ -41,8 +41,9 @@ keys are the same.
   type to narrow them down, with moods and genres among them, or to search YouTube
   Music. The arrows pick, Enter plays.
 
-In these three the button in the corner opens the menu, and Esc goes to Up next
-and back. A theme's picture or the track's cover as the background suits them.
+In these three the track's buttons and the volume are along the bottom, the button
+in the corner opens the menu, and Esc goes to Up next and back. A theme's picture or
+the track's cover as the background suits them.
 
 In the Spotify-like layout the menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
 search's results and an artist join them while they are open. In a narrow window
