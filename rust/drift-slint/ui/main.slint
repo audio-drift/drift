@@ -3137,26 +3137,31 @@ export component MainWindow inherits Window {
 
                     results-scope := FocusScope {
                         vertical-stretch: 1;
+                        property <int> count: root.showing-playlists ? root.playlists.length
+                            : root.showing-artists ? root.artists.length : root.results.length;
+                        // The picked row of the open tab: its last one if the pick comes from a longer list, -1 if it is empty.
+                        property <int> current: min(root.picked, self.count - 1);
+                        // An empty tab on the way scrolls the list to its top.
+                        changed current => { results-list.ensure-row-visible(self.current, ScrollBehavior.instant); }
                         key-pressed(event) => {
-                            let count = root.showing-playlists ? root.playlists.length
-                                : root.showing-artists ? root.artists.length : root.results.length;
                             if event.text == Key.Return {
-                                // The pick may come from a longer list, and the songs may have found nothing.
-                                if root.picked < count {
-                                    root.play-result(root.picked);
+                                if self.current >= 0 {
+                                    root.play-result(self.current);
                                 }
                                 return accept;
                             }
                             if event.text == Key.UpArrow {
-                                if root.picked > 0 {
-                                    root.pick(root.picked - 1);
+                                if self.current > 0 {
+                                    root.pick(self.current - 1);
                                 } else {
                                     field.focus();
                                 }
                                 return accept;
                             }
                             if event.text == Key.DownArrow {
-                                root.pick(min(root.picked + 1, count - 1));
+                                if self.current >= 0 {
+                                    root.pick(min(self.current + 1, self.count - 1));
+                                }
                                 return accept;
                             }
                             if event.text == Key.LeftArrow { root.tab = max(0, root.tab - 1); return accept; }
@@ -3168,7 +3173,7 @@ export component MainWindow inherits Window {
                             for row[index] in root.showing-playlists ? root.playlists : root.showing-artists ? root.artists : root.results: Rectangle {
                                 height: root.classic ? 40px : 48px;
                                 border-radius: min(4px, Theme.radius);
-                                background: results-scope.has-focus && index == root.picked ? (root.classic ? Theme.card : Theme.hover)
+                                background: results-scope.has-focus && index == results-scope.current ? (root.classic ? Theme.card : Theme.hover)
                                     : touch.has-hover ? Theme.hover-soft : transparent;
                                 touch := TouchArea {
                                     mouse-cursor: pointer;
