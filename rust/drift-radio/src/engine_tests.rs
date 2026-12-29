@@ -803,7 +803,7 @@ fn likes_come_and_go_with_the_track() {
     backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
     backend.take_changes();
     backend.command(Command::ToggleLike);
-    assert_eq!(backend.take_changes(), changed::LIKES | changed::MOST_PLAYED);
+    assert_eq!(backend.take_changes(), changed::LIKES | changed::MOST_PLAYED | changed::PLAYS);
     assert!(backend.view().liked);
     assert_eq!(backend.view().likes[0].duration, 200.0);
     backend.command(Command::Next);
@@ -1039,7 +1039,8 @@ fn home_gets_the_most_played_songs() {
     assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), changed::MOST_PLAYED);
     let first = backend.view();
     assert_eq!(ids(&first.most_played), ["a", "9", "8", "7", "6", "5", "4", "3"]);
-    // Another play leaves it first, so there is nothing to draw anew.
+    assert_eq!(*first.plays, [1, 0, 0, 0, 0, 0, 0, 0]);
+    // Another play leaves it first, so only its count is drawn anew.
     backend.command(Command::Next);
     backend.command(Command::Previous);
     backend.starts();
@@ -1047,7 +1048,8 @@ fn home_gets_the_most_played_songs() {
     backend.take_changes();
     backend.hears(100, 100);
     assert_eq!(backend.likes.plays("a"), 2);
-    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), 0);
+    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES | changed::PLAYS), changed::PLAYS);
+    assert_eq!(backend.view().plays[0], 2);
     assert!(Arc::ptr_eq(&first.most_played, &backend.view().most_played));
     // A like that goes makes room for the next one.
     backend.command(Command::Unlike("9".into()));

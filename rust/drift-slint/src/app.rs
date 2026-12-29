@@ -42,7 +42,7 @@ use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
     GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
-    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
+    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout, terminal,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -65,27 +65,37 @@ struct Sides {
 
 impl Sides {
     fn of(window: &MainWindow) -> Self {
-        if window.get_layout() == WindowLayout::Classic {
-            Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 }
-        } else {
-            Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 }
+        match window.get_layout() {
+            WindowLayout::Classic => Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 },
+            // So few pixels that each is seen.
+            WindowLayout::Terminal => Self { track: 30.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 },
+            _ => Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 },
         }
     }
 }
 
 /// The window's layout: one of [`LAYOUTS`], or the classic one for anything else.
 const LAYOUT: &str = "layout";
-const LAYOUTS: [(&str, WindowLayout); 5] = [
+const LAYOUTS: [(&str, WindowLayout); 6] = [
     ("classic", WindowLayout::Classic),
     ("spotify-like", WindowLayout::Menu),
     ("quiet", WindowLayout::Quiet),
     ("poster", WindowLayout::Poster),
     ("one-line", WindowLayout::OneLine),
+    ("terminal", WindowLayout::Terminal),
 ];
 
 fn layout(settings: &Settings) -> WindowLayout {
     let name = settings.string(LAYOUT);
     LAYOUTS.iter().find(|(known, _)| *known == name).map_or(WindowLayout::Classic, |(_, layout)| *layout)
+}
+
+/// Gives the window its layout, with the font the terminal is written in.
+fn put_layout(window: &MainWindow, layout: WindowLayout) {
+    if layout == WindowLayout::Terminal && window.get_monospace().is_empty() {
+        window.set_monospace(terminal::font());
+    }
+    window.set_layout(layout);
 }
 
 /// The layout shows the track alone, its pages a step away.
@@ -338,7 +348,7 @@ impl App {
         self.wire(&window);
         self.engine.send(Command::RowCovers(true));
         let view = self.engine.snapshot();
-        window.set_layout(self.layout());
+        put_layout(&window, self.layout());
         // The classic layout has no button for the playlist played last, but its link.
         if self.classic() {
             window.set_field_text(view.playlist_url.as_str().into());
@@ -359,6 +369,7 @@ impl App {
         }
         window.set_section(section);
         window.set_tab(tab);
+        terminal::list(&window, &view);
         let _ = window.show();
         window.invoke_focus_content();
         *self.window.borrow_mut() = Some(window);
@@ -609,6 +620,7 @@ impl App {
             self.revision.set(self.revision.get() + 1);
             if let Some(window) = self.window() {
                 window.global::<Tr>().set_revision(self.revision.get());
+                terminal::list(&window, &self.engine.snapshot());
             }
             if let Some(mini) = self.mini() {
                 mini.global::<Tr>().set_revision(self.revision.get());
@@ -700,8 +712,9 @@ impl App {
         theme.set_volume_fill(color(palette.progress.unwrap_or(themes::fade(palette.text, 0.8))));
         theme.set_volume_knob(color(palette.progress.unwrap_or(palette.text)));
         theme.set_like(color(palette.like.unwrap_or(accent)));
-        // The classic layout's corners are only rounded where the system says so.
-        let radius = if self.classic() && !theme::has_rounding() { 0 } else { look.radius };
+        // The corners of the classic layout and the terminal are only rounded where the system says so.
+        let square = matches!(self.layout(), WindowLayout::Classic | WindowLayout::Terminal);
+        let radius = if square && !theme::has_rounding() { 0 } else { look.radius };
         theme.set_radius(palette.radius.unwrap_or(radius) as f32);
         theme.set_light(palette.light);
     }
@@ -818,7 +831,7 @@ impl App {
         let name = LAYOUTS.iter().find(|(_, known)| *known == layout).map_or("classic", |(name, _)| *name);
         self.settings.lock().set(LAYOUT, name);
         if let Some(window) = self.window() {
-            window.set_layout(layout);
+            put_layout(&window, layout);
             if staged(layout) {
                 window.set_section(Section::Track);
             } else if window.get_section() == Section::Track {
@@ -1105,6 +1118,11 @@ impl App {
                 suggest(&window, &app.engine.snapshot());
             }
         }));
+        window.on_list_rows(call(|app| {
+            if let Some(window) = app.window() {
+                terminal::list(&window, &app.engine.snapshot());
+            }
+        }));
         window.on_open_liked(send(|| Command::OpenLiked));
         // On a screen of another scale the pictures are made anew, to its pixels.
         window.on_rescaled(call(|app| {
@@ -1345,16 +1363,16 @@ fn clock(seconds: f64) -> SharedString {
     format!("{}:{:02}", s / 60, s % 60).into()
 }
 
-fn length(track: &Track) -> SharedString {
+pub fn length(track: &Track) -> SharedString {
     if track.duration > 0.0 { clock(track.duration) } else { SharedString::new() }
 }
 
-fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
 }
 
 /// Makes `model` hold `rows`, touching only those that differ, so the elements drawn for them stay.
-fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+pub fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
@@ -1616,7 +1634,7 @@ fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
 
 /// The artists of a song, "9mice, Егор Крид & madk1d". A name with "&" or a comma of its own comes in parts, each of
 /// which leads to that artist.
-fn singers(artist: &str) -> ModelRc<Singer> {
+pub fn singers(artist: &str) -> ModelRc<Singer> {
     const SEPARATORS: [&str; 2] = [", ", " & "];
     let (mut singers, mut rest, mut before) = (Vec::new(), artist, "");
     while !rest.is_empty() {
@@ -1857,6 +1875,7 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
     } else if changed(changed::ROW_COVERS) {
         resync(&window.get_results(), |shown| song_rows(&view.results, view, shown, row_side));
     }
+    terminal::refresh(window, view, all);
 }
 
 /// The same for the mini player.
@@ -2131,6 +2150,9 @@ mod tests {
         // The track is alone in the others, and Up next stands for that elsewhere.
         window.invoke_set_layout(WindowLayout::Poster);
         assert_eq!((window.get_section(), app.layout()), (Section::Track, WindowLayout::Poster));
+        window.invoke_set_layout(WindowLayout::Terminal);
+        assert_eq!((window.get_section(), app.layout()), (Section::UpNext, WindowLayout::Terminal));
+        assert!(window.get_rows().row_count() > 1);
         window.invoke_set_layout(WindowLayout::Classic);
         assert_eq!((window.get_section(), app.layout()), (Section::UpNext, WindowLayout::Classic));
         uninstall();
@@ -3663,7 +3685,7 @@ mod tests {
         fn laid_out(layout: WindowLayout) -> Self {
             let clock = OffScreen::start();
             let window = MainWindow::new().expect("a window off screen");
-            window.set_layout(layout);
+            put_layout(&window, layout);
             window.window().set_size(PhysicalSize::new(600, 560));
             window.set_section(Section::UpNext);
             window.show().expect("shown off screen");
@@ -4445,6 +4467,343 @@ mod tests {
         install(Rc::clone(&app));
         engine_has(&app, |view| !view.current.id.is_empty());
         app
+    }
+
+    /// The Terminal layout with a track of 200 seconds playing, on Up next.
+    fn terminal_with(view: Snapshot) -> (Screen<MainWindow>, Rc<RefCell<Snapshot>>) {
+        let screen = Screen::laid_out(WindowLayout::Terminal);
+        let window = &screen.window;
+        window.on_open_home(|| {});
+        window.on_toggle_pause(says(&screen.heard, "pause"));
+        window.on_play_liked(tells(&screen.heard, "liked"));
+        window.on_play_likes(says(&screen.heard, "likes"));
+        window.on_play_genre(tells(&screen.heard, "genre"));
+        window.on_play_similar(tells(&screen.heard, "similar"));
+        window.on_play_playlist(tells(&screen.heard, "playlist"));
+        window.on_play_query(tells(&screen.heard, "query"));
+        window.on_open_found_artist(tells(&screen.heard, "found artist"));
+        window.on_clear_results(says(&screen.heard, "clear"));
+        window.on_change_volume(tells(&screen.heard, "volume"));
+        window.on_unlike(tells(&screen.heard, "unlike"));
+        window.on_submit(tells(&screen.heard, "submit"));
+        window.on_is_blank(|text| text.trim().is_empty());
+        window.on_is_link(|text| is_link(&text));
+        hear_artists(&screen);
+        let seen = Rc::new(RefCell::new(view.clone()));
+        let (weak, now) = (window.as_weak(), Rc::clone(&seen));
+        window.on_list_rows(move || terminal::list(&weak.upgrade().expect("the window"), &now.borrow()));
+        copy(window, &view, true);
+        screen.settle();
+        (screen, seen)
+    }
+
+    /// The snapshot changes, for the window and for what it asks for later.
+    fn tell(screen: &Screen<MainWindow>, seen: &RefCell<Snapshot>, view: Snapshot) {
+        seen.replace(view.clone());
+        screen.hear(&view);
+    }
+
+    /// Songs told apart by a letter each.
+    fn named(ids: &str) -> Arc<Vec<Track>> {
+        let song = |id: char| Track::new(id.to_string(), format!("Song {id}"), "Artist");
+        Arc::new(ids.chars().map(song).collect())
+    }
+
+    fn listened() -> Snapshot {
+        Snapshot {
+            current: Track::new("a", "Northern Lights", "Somebody"),
+            playing: true,
+            duration: 200,
+            likes: named("bcd"),
+            most_played: named("cb"),
+            plays: Arc::new(vec![4, 1]),
+            upcoming: named("xyz"),
+            genres: vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }].into(),
+            ..Snapshot::default()
+        }
+    }
+
+    /// The row the terminal's cursor is on.
+    fn picked(window: &MainWindow) -> String {
+        window.get_rows().row_data(index(window.get_cursor())).map_or_else(String::new, |row| row.title.into())
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_goes_through_every_page() {
+        let (screen, _) = terminal_with(listened());
+        let window = &screen.window;
+        // Up next: the track playing, then what follows it. J and K stop at the ends, and the arrows are the volume.
+        assert_eq!((picked(window).as_str(), window.get_rows_total()), ("Northern Lights", 4));
+        assert_eq!(screen.key(Key::Return), "pause");
+        assert_eq!(screen.key("k"), "");
+        assert_eq!(picked(window), "Northern Lights");
+        assert_eq!((screen.key(Key::DownArrow).as_str(), picked(window).as_str()), ("volume -5", "Northern Lights"));
+        let songs: Vec<String> = ["j", "j", "j", "j"].map(|key| (screen.key(key), picked(window)).1).into();
+        assert_eq!(songs, ["Song x", "Song y", "Song z", "Song z"]);
+        // The same on the Russian layout, and held down it goes on.
+        screen.key("л");
+        assert_eq!(picked(window), "Song y");
+        screen.hold("k");
+        assert_eq!(picked(window), "Northern Lights");
+        screen.key("j");
+        assert_eq!(screen.key(Key::Return), "play 0");
+        assert_eq!(picked(window), "Northern Lights", "the list is at its top again");
+
+        // Home: past the headings, down to the genres.
+        screen.key("g");
+        screen.settle();
+        assert_eq!(picked(window), "Play all");
+        screen.key("j");
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song c", "liked c"));
+        assert_eq!(window.get_section(), Section::UpNext);
+        screen.key("g");
+        screen.settle();
+        "jjj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Chill", "genre 7"));
+
+        // The mouse does the same.
+        screen.key("f");
+        screen.settle();
+        assert_eq!((screen.click_on("Play all").as_str(), window.get_section()), ("likes", Section::UpNext));
+        // Nothing is played behind a panel.
+        screen.key("?");
+        assert_eq!(screen.key(Key::Return), "");
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_stays_on_its_song() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        "jj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!(picked(window), "Song y");
+        let queue = |ids: &str| {
+            let view = Snapshot { upcoming: named(ids), changed: changed::UPCOMING, ..listened() };
+            tell(&screen, &seen, view);
+        };
+        queue("yzw");
+        assert_eq!((picked(window).as_str(), window.get_cursor()), ("Song y", 1));
+        assert_eq!(screen.key(Key::Return), "play 0");
+        screen.wait(301);
+        // Gone, so an Enter on its way isn't for the song in its place.
+        screen.key("j");
+        queue("zw");
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song z", ""));
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "play 0");
+        // Nor is a press.
+        queue("wz");
+        assert_eq!(screen.click_on("Song w, Artist"), "");
+        screen.wait(301);
+        assert_eq!(screen.click_on("Song w, Artist"), "play 0");
+        // Songs that come at the end move nothing.
+        queue("wzx");
+        assert_eq!(screen.click_on("Song z, Artist"), "play 1");
+    }
+
+    #[test]
+    fn the_terminal_s_rows_have_the_buttons_of_the_others() {
+        let (screen, seen) = terminal_with(listened());
+        let over = |name: &str| {
+            let (x, y) = screen.spot(name);
+            screen.window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+            update_timers_and_animations();
+        };
+        over("Song y, Artist");
+        assert_eq!(screen.click_on("Play next"), "first y");
+        assert_eq!(screen.click_on("Remove from Up next"), "cross y");
+        over("Song y, Artist");
+        assert!(!screen.window.get_undoing());
+        tell(&screen, &seen, Snapshot { undo: undoable("Song y", false).undo, changed: changed::UNDO, ..listened() });
+        assert!(screen.find("Undo").is_some());
+        assert_eq!(screen.key("z"), "undo");
+
+        screen.key("f");
+        screen.settle();
+        over("Song c, Artist");
+        assert_eq!(screen.click_on("Remove Song c from Liked"), "unlike c");
+        assert_eq!(screen.click_on("Open the artist Artist"), "artist of b Artist");
+        assert_eq!(screen.window.get_section(), Section::Artist);
+    }
+
+    #[test]
+    fn the_terminal_searches_in_its_last_line() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        screen.key("/");
+        screen.key("q");
+        assert_eq!(window.get_field_text(), "q");
+        assert_eq!(screen.key(Key::Return), "submit q");
+        let tile = |title: &str| Tile { title: title.to_owned(), ..Tile::default() };
+        let found = Snapshot {
+            results: named("mn"),
+            artists: Arc::new(vec![tile("Someone")]),
+            playlists: Arc::new(vec![drift_core::Playlist { title: "Mix".to_owned(), ..Default::default() }]),
+            query: "q".to_owned(),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        tell(&screen, &seen, found);
+        screen.settle();
+        // Songs, artists and playlists in one list, where the arrows pick too.
+        assert_eq!((window.get_section(), picked(window).as_str()), (Section::Results, "Song m"));
+        let down = || (screen.key(Key::DownArrow), picked(window));
+        let rows: Vec<String> = (0..4).map(|_| down().1).collect();
+        assert_eq!(rows, ["Song n", "Someone", "Radio from all of them", "Mix"]);
+        assert_eq!(screen.key(Key::Return), "playlist 0");
+        assert_eq!((window.get_section(), window.get_field_text().as_str()), (Section::UpNext, ""));
+
+        window.set_section(Section::Results);
+        screen.settle();
+        "jj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!((screen.key(Key::Return).as_str(), window.get_section()), ("found artist 0", Section::Artist));
+        window.set_section(Section::Results);
+        screen.settle();
+        // Up from the first row leads back to the field, Esc from it to the list, and once more to Up next.
+        screen.key(Key::UpArrow);
+        assert_eq!(screen.key("w"), "");
+        assert_eq!(window.get_field_text(), "w");
+        screen.key(Key::Escape);
+        assert_eq!(window.get_section(), Section::Results);
+        assert_eq!((screen.key(Key::Escape).as_str(), window.get_section()), ("clear", Section::UpNext));
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_starts_anew_with_each_search() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        let found = |ids: &str, playlists: Arc<Vec<drift_core::Playlist>>| Snapshot {
+            results: named(ids),
+            playlists,
+            query: "q".into(),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        let some = Arc::new(vec![drift_core::Playlist { title: "Mix".to_owned(), ..Default::default() }]);
+        // The playlists may come before the songs.
+        tell(&screen, &seen, found("", Arc::clone(&some)));
+        screen.settle();
+        assert_eq!(picked(window), "Radio from all of them");
+        tell(&screen, &seen, found("abcdefghijklmnopqrstuvwxyz", some));
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song a", ""));
+        screen.settle();
+        (0..20).for_each(|_| _ = screen.key("j"));
+        assert_eq!(picked(window), "Song u");
+        assert!(screen.find("Song u, Artist").is_some() && screen.find("Song a, Artist").is_none());
+
+        // One of the songs is found again, but the cursor doesn't go with it.
+        screen.key("/");
+        screen.key("q");
+        assert_eq!(screen.key(Key::Return), "submit q");
+        tell(&screen, &seen, found("ABCDEFGHIJKLMNOPQRSTuVWXYZ", Arc::default()));
+        screen.settle();
+        assert_eq!(picked(window), "Song A");
+        assert!(screen.find("Song A, Artist").is_some());
+        assert_eq!(
+            (screen.click_on("Close search results").as_str(), window.get_section()),
+            ("clear", Section::UpNext)
+        );
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_keeps_its_place_and_sight() {
+        // The same song twice.
+        let (screen, seen) = terminal_with(Snapshot { upcoming: named("xyxz"), ..listened() });
+        let window = &screen.window;
+        "jjj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        tell(&screen, &seen, Snapshot { upcoming: named("xyxz"), changed: changed::LIKES, ..listened() });
+        assert_eq!(window.get_cursor(), 3);
+        // A second Enter isn't for the row that plays now.
+        assert_eq!((screen.key(Key::Return).as_str(), screen.key(Key::Return).as_str()), ("play 2", ""));
+
+        // Many leave at once, and the list goes with the cursor.
+        let queue = |ids: &str| {
+            let view = Snapshot { upcoming: named(ids), changed: changed::UPCOMING, ..listened() };
+            tell(&screen, &seen, view);
+            screen.settle();
+        };
+        queue("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        (0..30).for_each(|_| _ = screen.key("j"));
+        assert_eq!(picked(window), "Song D");
+        queue("yzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(picked(window), "Song D");
+        assert!(screen.find("Song D, Artist").is_some());
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_gets_past_all_that_is_no_row() {
+        let none = Arc::default();
+        let view = Snapshot {
+            most_played: Arc::clone(&none),
+            likes: none,
+            plays: Arc::default(),
+            playlist_url: "https://x?list=1".into(),
+            loading_genres: true,
+            ..listened()
+        };
+        let (screen, _) = terminal_with(view);
+        screen.key("g");
+        screen.settle();
+        assert_eq!(picked(&screen.window), "Play my playlist");
+        screen.key("j");
+        assert_eq!(picked(&screen.window), "Chill");
+        screen.key("k");
+        assert_eq!(picked(&screen.window), "Play my playlist");
+    }
+
+    #[test]
+    fn the_terminal_closes_the_artist_and_rests_without_a_track() {
+        let (screen, seen) = terminal_with(Snapshot { artist: card("Someone").artist, ..listened() });
+        screen.show(Section::Artist);
+        assert_eq!(
+            (screen.click_on("Close the artist").as_str(), screen.window.get_section()),
+            ("close", Section::UpNext)
+        );
+        tell(&screen, &seen, Snapshot { changed: changed::CURRENT | changed::PLAYING, ..Snapshot::default() });
+        assert_eq!(screen.click_on("Play"), "");
+    }
+
+    #[test]
+    fn the_terminal_fits_a_small_window() {
+        let (screen, seen) = terminal_with(Snapshot {
+            has_previous: true,
+            artist: card("Симфонический оркестр Московской филармонии").artist,
+            ..listened()
+        });
+        let window = &screen.window;
+        let found = Snapshot { changed: changed::RESULTS, results: named("m"), ..seen.borrow().clone() };
+        tell(&screen, &seen, found);
+        for language in ["en", "ru"] {
+            translated(&window.global::<Tr>(), language);
+            let i18n = I18n::new(language);
+            for (width, height) in [(600, 440), (859, 440), (860, 440), (1000, 680)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                for section in [Section::Home, Section::UpNext, Section::Results] {
+                    screen.show(section);
+                    let place =
+                        |name: &str| screen.find(&i18n.tr(name)).unwrap_or_else(|| panic!("{name}, {language}"));
+                    let names = ["Home", "Up next", "Liked", "Search results", "Search", "Settings", "Show shortcuts"];
+                    let head = names.map(place);
+                    // The keys have the room they need, however long the names beside them.
+                    assert!(head[1].width() > 20.0 && head.iter().all(|key| key.width() > 4.0), "{head:?}, {width}");
+                    assert!(head.windows(2).all(|two| two[0].max_x() < two[1].min_x()), "{head:?}, {width}");
+                    assert!(place("Volume").min_x() > head[6].max_x() && place("Volume").max_x() < width as f32);
+                    // Each of the track's keys has a place of its own, inside the window.
+                    let keys = ["Pause", "Next track", "Previous track", "Remove this track from Liked"];
+                    let more = [
+                        "Repeat this track",
+                        "Copy a link to this track",
+                        "Mini player",
+                        "Never play this track again",
+                    ];
+                    let like = if window.get_liked() { keys[3] } else { "Like this track" };
+                    let keys: Vec<_> = keys[..3].iter().chain([&like]).chain(&more).map(|name| place(name)).collect();
+                    for (i, key) in keys.iter().enumerate() {
+                        assert!(key.max_x() <= width as f32 && key.max_y() <= height as f32 - 30.0, "{key:?}, {width}");
+                        assert!(keys[i + 1..].iter().all(|other| !key.intersects(other)), "{keys:?}, {width}");
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the full window and the mini player show, if they exist; and whether the mini player is to.

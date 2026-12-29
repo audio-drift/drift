@@ -23,6 +23,7 @@ mod mpris;
 mod nowplaying;
 #[cfg(windows)]
 mod smtc;
+mod terminal;
 #[cfg(windows)]
 mod tray;
 

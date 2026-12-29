@@ -27,11 +27,11 @@ play "Radio from all of them", where they take turns as a playlist's songs do. T
 your computer, in `likes.json` beside the settings (`~/.config/drift`,
 `%APPDATA%\drift` on Windows, `~/Library/Application Support/drift` on macOS).
 
-The window has five layouts, picked under Layout in Settings (T): Classic, the
+The window has six layouts, picked under Layout in Settings (T): Classic, the
 default, with the track and its controls on top and tabs under them;
-Spotify-like, with a menu on the left and the player along the bottom; and three
-that show the track alone over the background picture. All do the same, and the
-keys are the same.
+Spotify-like, with a menu on the left and the player along the bottom; three
+that show the track alone over the background picture; and Terminal, all in text.
+All do the same, and the keys are the same.
 
 - Quiet: the track's name, its artist and a thin line of progress. The buttons and
   the search field come while the mouse is in the window.
@@ -41,7 +41,13 @@ keys are the same.
   type to narrow them down, with moods and genres among them, or to search YouTube
   Music. The arrows pick, Enter plays.
 
-In these three the track's buttons and the volume are along the bottom, the button
+- Terminal: the track in one frame, with a cover of a few large pixels, and the page
+  in another as a list of rows, in the system's monospace font. J and K go through
+  the rows and Enter plays or opens one, so the mouse is not needed. Up next says at
+  what time each song starts, and Home how often each liked song played. The search
+  is the window's last line.
+
+In Quiet, Poster and One line the track's buttons and the volume are along the bottom, the button
 in the corner opens the menu, and Esc goes to Up next and back. A theme's picture or
 the track's cover as the background suits them.
 
@@ -92,6 +98,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
+| J K | Next or previous row, in the Terminal layout |
 | / or Ctrl+F | Search or change playlist (Ctrl+L too) |
 | G | Home: your most played, moods and genres |
 | Esc | Close the artist or the search results, go to Up next, leave the field |
