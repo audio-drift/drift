@@ -3373,6 +3373,98 @@ mod tests {
         assert_eq!((screen.key("\u{1b}").as_str(), window.get_section()), ("clear", Section::UpNext));
     }
 
+    /// A search that found these songs, and so many playlists and artists.
+    fn found(ids: &str, playlists: usize, artists: usize) -> Snapshot {
+        let playlist = |n| drift_core::Playlist { title: format!("Playlist {n}"), ..drift_core::Playlist::default() };
+        let artist = |n| Tile { title: format!("Singer {n}"), ..Tile::default() };
+        Snapshot {
+            results: songs(ids),
+            playlists: Arc::new((0..playlists).map(playlist).collect()),
+            artists: Arc::new((0..artists).map(artist).collect()),
+            changed: changed::RESULTS,
+            ..Snapshot::default()
+        }
+    }
+
+    /// The callbacks of the search and its results.
+    fn hear_results(screen: &Screen<MainWindow>) {
+        let (window, heard) = (&screen.window, &screen.heard);
+        window.on_submit(tells(heard, "search"));
+        window.on_play_similar(tells(heard, "song"));
+        window.on_play_playlist(tells(heard, "playlist"));
+        window.on_open_found_artist(tells(heard, "artist"));
+    }
+
+    #[test]
+    fn a_results_tab_without_rows_has_nothing_to_pick() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_results(&screen);
+        for (view, there, back, plays) in [
+            (found("ab", 0, 0), Key::RightArrow, Key::LeftArrow, "song 0"),
+            (found("", 2, 0), Key::LeftArrow, Key::RightArrow, "playlist 0"),
+            (found("", 2, 0), Key::RightArrow, Key::LeftArrow, "playlist 0"),
+        ] {
+            window.set_tab(0);
+            window.set_field_text("".into());
+            screen.hear(&view);
+            screen.key(there);
+            let empty = (Section::Results, window.get_tab());
+            screen.key(Key::DownArrow);
+            assert_eq!(screen.key("\n"), "", "{empty:?}");
+            assert_eq!((window.get_section(), window.get_tab()), empty);
+            // Up gives the keyboard to the search field, as from the first row, and Down takes it back.
+            screen.key(Key::UpArrow);
+            screen.key("q");
+            assert_eq!(window.get_field_text(), "q", "{empty:?}");
+            screen.key(Key::DownArrow);
+            assert_eq!(screen.key("\n"), "", "{empty:?}");
+            screen.key(back);
+            assert_eq!((screen.key("\n").as_str(), window.get_section()), (plays, Section::UpNext));
+        }
+    }
+
+    #[test]
+    fn the_picked_result_is_a_row_of_the_open_tab() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_results(&screen);
+        let press = |keys: &[Key]| keys.iter().for_each(|key| drop(screen.key(*key)));
+        let pick_last_song = || {
+            window.set_tab(0);
+            window.invoke_focus_content();
+            screen.hear(&found("abcdefghijklmnopqrst", 0, 10));
+            press(&[Key::DownArrow; 22]);
+            assert_eq!(window.get_picked(), 19);
+        };
+        pick_last_song();
+        assert_eq!(screen.key("\n"), "song 19");
+
+        // Past the empty tab there are fewer rows, and the picked one is in sight.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::DownArrow]);
+        screen.settle();
+        press(&[Key::RightArrow]);
+        screen.settle();
+        assert!(screen.find("Singer 9").is_some());
+        assert_eq!(screen.key("\n"), "artist 9");
+        pick_last_song();
+        press(&[Key::RightArrow, Key::RightArrow, Key::UpArrow]);
+        assert_eq!(screen.key("\n"), "artist 8");
+
+        // The playlists come while their tab has the keyboard.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::DownArrow]);
+        screen.hear(&found("abcdefghijklmnopqrst", 10, 10));
+        assert_eq!(screen.key("\n"), "playlist 9");
+
+        // From the empty tab Up goes to the search field at once.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::UpArrow]);
+        screen.key("q");
+        assert_eq!(window.get_field_text(), "q");
+    }
+
     #[test]
     fn liked_artists_open_their_cards() {
         let screen = Screen::new();
