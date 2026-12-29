@@ -106,7 +106,7 @@ const PICTURES_AT_ONCE: usize = 24;
 /// Says in the `last/genre` setting that its playlist is an album.
 const ALBUM: &str = "album";
 /// What the window says while the track waits for YouTube to be reached.
-const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
+pub(crate) const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
 /// The setting with the ids of the album's songs still in Up next, in its order.
 const ALBUM_LEFT: &str = "last/albumLeft";
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.

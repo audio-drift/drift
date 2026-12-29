@@ -288,4 +288,122 @@ mod tests {
         assert_eq!(plural_category("fr", 0), "one");
         assert_eq!(plural_category("en", 1), "one");
     }
+
+    /// The window's and the Rust side's sources, without comment lines and tests.
+    fn sources() -> Vec<(String, String)> {
+        let rust = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut sources = Vec::new();
+        for dir in ["drift-radio/src", "drift-slint/src", "drift-slint/ui"] {
+            for entry in std::fs::read_dir(rust.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name == "engine_tests.rs" || !(name.ends_with(".rs") || name.ends_with(".slint")) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+                let lines: Vec<_> = code.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+                sources.push((name, lines.join("\n")));
+            }
+        }
+        sources
+    }
+
+    /// The string literal that `text` starts with, unescaped, and its length in the source.
+    fn literal(text: &str) -> Option<(String, usize)> {
+        let mut chars = text.strip_prefix('"')?.char_indices().peekable();
+        let mut out = String::new();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => return Some((out, i + 2)),
+                '\\' => match chars.next()?.1 {
+                    'n' => out.push('\n'),
+                    // A line continued on the next one.
+                    '\n' => while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {},
+                    other => out.push(other),
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// The literals in the first argument of every call of `function`: both sides of
+    /// `tr(playing ? "Pause" : "Play")`, but not what a condition compares with.
+    fn first_arguments(code: &str, function: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for (at, _) in code.match_indices(function) {
+            if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let start = at + function.len();
+            let (mut i, mut depth) = (start, 0);
+            while let Some(c) = code[i..].chars().next() {
+                match c {
+                    '"' => {
+                        let (text, length) = literal(&code[i..]).expect("a literal that ends");
+                        let before = code[start..i].trim_end();
+                        if !before.ends_with("==") && !before.ends_with("!=") {
+                            found.push(text);
+                        }
+                        i += length;
+                        continue;
+                    }
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => break,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => break,
+                    _ => {}
+                }
+                i += c.len_utf8();
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn finds_the_strings_to_translate() {
+        let code = r#"Tr.tr(a == "x" ? "One" : "T\"wo"); self.tr(
+            "Three",
+        ); Tr.arg("Four %1", "no"); str("no"); tr(title)"#;
+        assert_eq!(first_arguments(code, "tr("), ["One", "T\"wo", "Three"]);
+        assert_eq!(first_arguments(code, "Tr.arg("), ["Four %1"]);
+    }
+
+    /// A string that a catalog lacks shows in English, and nothing else says so.
+    #[test]
+    fn every_string_is_in_every_catalog() {
+        let (mut plain, mut counted) = (Vec::new(), Vec::new());
+        for (file, code) in sources() {
+            for function in ["tr(", "Tr.arg("] {
+                plain.extend(first_arguments(&code, function).into_iter().map(|text| (file.clone(), text)));
+            }
+            counted.extend(first_arguments(&code, "trn(").into_iter().map(|text| (file.clone(), text)));
+        }
+        // These reach tr() by name, not as literals.
+        plain.push(("engine.rs".into(), crate::engine::UNREACHABLE.into()));
+        plain.extend(crate::engine::MORE_GENRES.iter().map(|(title, _)| ("engine.rs".into(), (*title).into())));
+        assert!(plain.len() > 100 && !counted.is_empty(), "the search finds the strings no more");
+
+        let mut missing = Vec::new();
+        for (language, text) in CATALOGS {
+            let catalog: Map<String, Value> = serde_json::from_str(text).unwrap();
+            for (file, string) in &plain {
+                if *language != "en" && catalog.get(string).and_then(Value::as_str).is_none_or(str::is_empty) {
+                    missing.push(format!("{language}.json: {string:?} ({file})"));
+                }
+            }
+            for (file, string) in &counted {
+                for n in 0..=100 {
+                    let form = plural_category(language, n);
+                    if catalog.get(string).and_then(|forms| forms.get(form)).and_then(Value::as_str).is_none() {
+                        missing.push(format!("{language}.json: {string:?}, the form {form:?} ({file})"));
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "not translated:\n{}", missing.join("\n"));
+    }
 }

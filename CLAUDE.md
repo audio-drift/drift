@@ -47,7 +47,7 @@ A session that already starts in a worktree uses that one. If the name is taken,
 - The main checkout: no edits, `switch`, `pull` or `reset` there. To catch up with master, commit first, then `git fetch origin && git rebase origin/master` in your own worktree.
 - What all worktrees share in git: no `git stash` (one stack for all of them), no `git config` changes.
 - Builds: keep each worktree's own `rust/target` (no shared `CARGO_TARGET_DIR`), and never kill `cargo`, `rustc` or `drift` by name.
-- The running Drift: only one runs at a time, on the user's settings, so it may be the user's or another agent's. `cargo test` and `clippy` are always fine, but ask before starting or quitting the app; `bin\build-windows.ps1 -Run` stops every Drift there is, while without `-Run` it stops only its own worktree's.
+- The running Drift: only one runs at a time, on the user's settings, so it may be the user's or another agent's. `cargo test` and `clippy` are always fine, but ask before starting or quitting the app, except in `bin/try`'s sandbox, which can't meet it; `bin\build-windows.ps1 -Run` stops every Drift there is, while without `-Run` it stops only its own worktree's.
 
 Once the branch is merged, remove your own worktree, without `--force`: if git refuses, there is work left in it.
 
@@ -76,6 +76,12 @@ On Windows, `powershell -ExecutionPolicy Bypass -File bin\build-windows.ps1` bui
 
 On macOS, `bin/build-macos` builds `dist/Drift.app` to test locally, as the release workflow builds it but for this Mac's architecture only; it starts nothing.
 
+On Linux, `bin/try` builds this checkout's Drift and runs it in a sandbox nobody sees: a virtual display, its own home and runtime folder, no network. No need to ask first, and several can run at once. `--shot` takes a picture, `--keys` presses keys, `--lang` picks the language; its head lists the rest. It needs `bubblewrap` and Xvfb, `xdotool` for the keys and ImageMagick for the picture: if one is missing, say so rather than start Drift outside it.
+
+```sh
+bin/try --lang ru --keys "question" --shot /tmp/help.png    # --demo, unless drift's arguments follow
+```
+
 Runtime needs `mpv` and `yt-dlp` on every platform. Drift looks for each beside `drift` (`drift.exe`) first, then on `PATH` (`tools::find`; on macOS Homebrew's bin folders come first, as a Finder launch has none; on Windows `yt-dlp\yt-dlp.exe` there comes before `yt-dlp.exe`). On a Windows dev machine put `mpv.exe` and the folder `yt-dlp` next to the `drift.exe` that runs, from the same sources the release workflow uses:
 
 ```powershell
@@ -95,7 +101,11 @@ Easy to forget with something new:
 - A command that works without a network or mpv goes into `local` in `Backend::command`, or the demo ignores it.
 - A key goes into the help overlay and the README's table, and into `Shortcuts.once` if holding it must not repeat it.
 - A parser needs both entry points, and its lines in `drift-core/tests/properties.rs`, which checks that they agree.
-- No test finds a string missing from `ru.json`: it just shows in English.
+- A string that reaches `tr` through a variable goes into `every_string_is_in_every_catalog` (`i18n.rs`) by hand: the test finds only literals in the call, and one it misses just shows in English.
+
+**The same correction twice becomes a check.** When a mistake comes up again, or a rule here would only repeat one, make it a test, a clippy lint or a step in CI, and drop the sentence that asked for it. What needs judgment stays as text.
+
+**What Drift costs is part of whether it works.** The window is drawn on the CPU and stays open for hours. A change to drawing, an animation, a timer, a cache or how often a `Snapshot` goes out is measured before and after, both release builds in the same state (the same song playing, then hidden), with no build or other Drift running meanwhile: `rust/measure.ps1` on Windows; on Linux `pidstat -r -u -p <pid> 1 30`. Give both sets of numbers in the report. A rise is fixed, or named with its reason; it is never made up for by drawing less often or dropping a feature.
 
 ## Architecture
 
@@ -123,4 +133,4 @@ How each part works and why is in `architecture/`. Before you change a part, or 
 
 ## Checks
 
-`.github/workflows/checks.yml` runs `cargo fmt --check`, clippy with warnings as errors and the tests on Linux, Windows and macOS, for every pull request and every push to master.
+`.github/workflows/checks.yml` runs `cargo fmt --check`, clippy with warnings as errors and the tests on Linux, Windows and macOS, and `actionlint` over the workflows, for every pull request and every push to master. Actions are pinned to a commit, with the version in a comment beside it; a new one is pinned the same way.
