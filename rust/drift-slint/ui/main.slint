@@ -2649,10 +2649,14 @@ export component MainWindow inherits Window {
                         toggle-mute => { root.toggle-mute(); }
                     }
                 }
-                // Loading and the like, under the line while there is nothing else there.
-                if !root.offering && root.status != "": Label {
+                // Loading and the like, under the line, or over it while what the line offers is there. With no room
+                // for that under the lines on errors and the undo bar, it is above them, beside the menu's button.
+                if root.status != "": Label {
+                    property <length> over: field-area.y - self.height - 12px;
                     x: field-area.x;
-                    y: field-area.y + field-area.height + 12px;
+                    y: !root.offering ? field-area.y + field-area.height + 12px
+                        : self.over >= root.below + (root.undoing ? 56px : 0px) ? self.over
+                        : slot.absolute-position.y + slot.height - self.height;
                     width: field-area.width;
                     text: root.status;
                     font-size: 13px;

@@ -2533,6 +2533,47 @@ mod tests {
     }
 
     #[test]
+    fn the_one_line_shows_its_status_with_the_keyboard_in_it_too() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        let says = |status: &str| {
+            screen.hear(&Snapshot { status: status.into(), changed: changed::STATUS, ..Snapshot::default() });
+            screen.settle();
+            screen.read()
+        };
+        let sizes = [(600, 440), (600, 500), (1100, 700)];
+        for (width, height, above) in sizes.into_iter().flat_map(|(w, h)| ["", "undo", "lines"].map(|a| (w, h, a))) {
+            let case = format!("{width}x{height} {above}");
+            let lines = above == "lines";
+            window.window().set_size(PhysicalSize::new(width, height));
+            window.set_crashed(lines);
+            window.set_update_version(if lines { "9" } else { "" }.into());
+            let error = if lines { "Something is wrong" } else { "" }.to_owned();
+            let undo = undoable("Song", false).undo.filter(|_| above == "undo");
+            screen.hear(&Snapshot { error, undo, changed: changed::ERROR | changed::UNDO, ..Snapshot::default() });
+            screen.key("/");
+            screen.key("s");
+            let without = says("");
+            for status in ["Searching…", "Nothing found."] {
+                let mut shown = says(status);
+                let at = shown.iter().position(|(name, _)| name == status);
+                let (_, place) = shown.remove(at.unwrap_or_else(|| panic!("no {status} in {case}")));
+                assert!(place.min_y() >= 0.0 && place.max_x() <= width as f32, "{place:?}, {case}");
+                // It moves nothing, and lies over nothing.
+                assert_eq!(shown, without, "{case}");
+                assert_eq!(shown.into_iter().find(|(_, other)| other.intersects(&place)), None, "{place:?}, {case}");
+            }
+            // Under the line, once the keyboard has left it.
+            screen.key(Key::Escape);
+            let shown = says("Searching…");
+            let places: Vec<_> = shown.iter().filter(|(name, _)| name == "Searching…").map(|(_, at)| at).collect();
+            assert_eq!(places.len(), 1, "{case}");
+            let under = height as f32 * 0.27 + 80.0;
+            assert!(lines || (places[0].min_y() - under).abs() < 1.0, "{places:?}, {case}");
+        }
+    }
+
+    #[test]
     fn what_comes_late_leaves_the_pick() {
         let screen = alone(WindowLayout::OneLine);
         let weak = screen.window.as_weak();
