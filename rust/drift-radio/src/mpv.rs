@@ -76,13 +76,12 @@ pub struct Mpv {
 const POLL: Duration = Duration::from_millis(250);
 
 impl Mpv {
-    /// Starts mpv and connects to it on a thread that calls `events` for each event.
-    pub fn start(events: impl Fn(Event) + Send + 'static) -> Result<Self, Failure> {
-        let socket = socket_path();
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&socket);
+    /// What mpv is started with.
+    fn arguments(socket: &Path) -> Vec<String> {
         let mut args = vec![
             "--idle=yes".to_owned(),
+            // Kept open, as mpv.conf may ask, a track pauses at its end and the next one never comes.
+            "--keep-open=no".into(),
             "--no-video".into(),
             "--force-window=no".into(),
             "--audio-display=no".into(),
@@ -105,8 +104,16 @@ impl Mpv {
             // In a folder of its own, where mpv doesn't look. Appended, a path with a comma stays whole.
             args.push(format!("--script-opts-append=ytdl_hook-ytdl_path={}", ytdlp.display()));
         }
+        args
+    }
+
+    /// Starts mpv and connects to it on a thread that calls `events` for each event.
+    pub fn start(events: impl Fn(Event) + Send + 'static) -> Result<Self, Failure> {
+        let socket = socket_path();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&socket);
         let mut command = tools::command(&tools::find("mpv"));
-        command.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
+        command.args(Self::arguments(&socket)).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(target_os = "linux")]
         end_with_parent(&mut command);
         let child = command.spawn().map_err(|_| Failure::NotInstalled)?;
@@ -430,6 +437,11 @@ mod tests {
         let events = read(&[reply(1, 1), start(1), duration(200.0)], 2, &mut playback);
         assert_eq!(events, [Event::Started(7), Event::Duration(200.0)]);
         playback
+    }
+
+    #[test]
+    fn tracks_end_whatever_mpv_conf_says() {
+        assert!(Mpv::arguments(Path::new("socket")).contains(&"--keep-open=no".to_owned()));
     }
 
     #[test]
