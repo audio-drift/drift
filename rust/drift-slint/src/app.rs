@@ -2339,9 +2339,11 @@ mod tests {
                     } else {
                         assert!(artist.max_y() < first.min_y(), "{case}");
                     }
-                    // The poster's letters end well above both.
-                    if let Some(line) = screen.find("IT") {
-                        assert!(line.max_y() + 30.0 <= artist.min_y(), "{line:?} {artist:?}: {case}");
+                    // The poster's letters end well above both. A line's text is taller than the line, by as much as
+                    // the system's font has above and below its letters, so where it ends comes from the lines' step.
+                    if let (Some(above), Some(line)) = (screen.find("TO"), screen.find("IT")) {
+                        let end = line.center().y + (line.center().y - above.center().y) / 2.0;
+                        assert!(end + 40.0 <= artist.min_y(), "{end} {artist:?}: {case}");
                     }
                     // Next is in the same place whatever plays.
                     let place = screen.spot("Next track");

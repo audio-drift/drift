@@ -6,15 +6,17 @@ name: Release
 on:
   push:
     # master too: a tag run can only restore caches saved on the default branch,
-    # so without it every release compiles every crate again.
+    # so without it every release compiles every crate again. It also tries the packaging.
     branches: [master]
     tags: ['v*']
-    # Only what goes into the build. Tags are built whatever changed: GitHub doesn't
-    # apply path filters to them. src/ is the Qt app, apart from the catalogs drift-radio
-    # builds in; rust/drift-slint/build.rs takes the icon from pkgbuild/.
+    # Only what changes the caches or the packaging; Checks compiles the rest of the code.
+    # A release's version is in Cargo.lock, so each one leaves warm caches for the next.
+    # Tags are built whatever changed: GitHub doesn't apply path filters to them.
     paths:
-      - rust/**
-      - src/i18n/**
+      - rust/Cargo.toml
+      - rust/Cargo.lock
+      - rust/*/Cargo.toml
+      - rust/*/build.rs
       - pkgbuild/**
       - bin/deb
       - bin/build-macos
@@ -62,6 +64,8 @@ jobs:
           workspaces: rust
           # Its own key misses the workspace Cargo.toml, where the release profile is.
           key: ${{ hashFiles('rust/Cargo.toml') }}
+          # No other tag could restore what a tag saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # The C runtime linked in, so drift.exe runs without the Visual C++ redistributable.
       # With --target the flag leaves the build scripts and proc macros alone.
@@ -152,6 +156,8 @@ jobs:
           workspaces: rust
           # Its own key misses the workspace Cargo.toml, where the release profile is.
           key: ${{ hashFiles('rust/Cargo.toml') }}
+          # No other tag could restore what a tag saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build package
         run: |
@@ -190,6 +196,8 @@ jobs:
           workspaces: rust
           # Its own key misses the workspace Cargo.toml, where the release profile is.
           key: ${{ hashFiles('rust/Cargo.toml') }}
+          # No other tag could restore what a tag saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build
         run: cargo build --release --locked -p drift-slint --manifest-path rust/Cargo.toml
@@ -230,6 +238,8 @@ jobs:
           workspaces: rust
           # Its own key misses the workspace Cargo.toml, where the release profile is.
           key: ${{ hashFiles('rust/Cargo.toml') }}
+          # No other tag could restore what a tag saves.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # dist/Drift.app, universal, as bin/build-macos builds it locally.
       - name: Build
