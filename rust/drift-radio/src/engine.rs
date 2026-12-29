@@ -705,6 +705,8 @@ pub struct Backend<I: Io> {
     status: String,
     error: String,
     error_clears_on_play: bool,
+    /// It does once another track is the current one.
+    error_clears_on_next: bool,
     failures: u32,
     play_failures: u32,
     mix_seed: Track,
@@ -857,6 +859,7 @@ impl<I: Io> Backend<I> {
             status: String::new(),
             error: String::new(),
             error_clears_on_play: false,
+            error_clears_on_next: false,
             failures: 0,
             play_failures: 0,
             mix_seed: Track::default(),
@@ -1666,8 +1669,9 @@ impl<I: Io> Backend<I> {
             }
         };
         self.close_artist();
-        // It has nothing to do with the radio, so the next track to play takes it away.
-        self.set_error(&error, true);
+        // It has nothing to do with the radio, so the next track to play takes it away, not the current one.
+        self.set_error(&error, false);
+        self.error_clears_on_next = true;
     }
 
     fn close_artist(&mut self) {
@@ -2407,6 +2411,7 @@ impl<I: Io> Backend<I> {
         self.resume_at = 0;
         self.looked_at = None;
         self.lost = None;
+        self.error_clears_on_play |= self.error_clears_on_next;
         {
             let c = &self.current;
             let mut set = vec![
@@ -3607,6 +3612,7 @@ impl<I: Io> Backend<I> {
 
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
+        self.error_clears_on_next = false;
         if error != self.error {
             if !error.is_empty() {
                 crate::log::note("error", error);

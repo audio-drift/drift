@@ -3800,6 +3800,114 @@ fn a_card_that_cannot_load_closes_and_says_why() {
     assert_eq!((backend.card(), backend.error()), (None, "YouTube Music has no page for Кино."));
 }
 
+const NO_PAGE: &str = "YouTube Music has no page for Кино.";
+
+impl Backend<FakeIo> {
+    /// The card of "Кино" can't be loaded: it has no page.
+    fn finds_no_page(&mut self) {
+        self.command(Command::OpenArtistOf("v".into(), "Кино".into()));
+        self.answer_last(song_of(""));
+        assert_eq!(self.error(), NO_PAGE);
+    }
+}
+
+#[test]
+fn an_artists_error_stays_until_another_track_plays() {
+    for (offline, error) in [(false, NO_PAGE), (true, "Couldn't load Кино: Connection refused")] {
+        let mut backend = playing();
+        backend.finds_the_rest();
+        backend.command(Command::OpenArtistOf("v".into(), "Кино".into()));
+        if offline {
+            backend.fail_last();
+        } else {
+            backend.answer_last(song_of(""));
+        }
+        backend.hears(6, 20);
+        assert_eq!(backend.error(), error);
+        // On repeat, or paused for a while, it is still the same track.
+        backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+        backend.handle(Message::Mpv(mpv::Event::Paused(false)));
+        backend.hears(0, 5);
+        assert_eq!(backend.error(), error);
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+        assert_eq!(backend.current().id, "b");
+        // Said of the file before.
+        backend.hears(6, 6);
+        backend.plays_at(0.0);
+        assert_eq!(backend.error(), error);
+        backend.hears(1, 1);
+        assert_eq!(backend.error(), "");
+    }
+}
+
+#[test]
+fn an_artists_error_with_nothing_playing_goes_with_the_first_track() {
+    let mut backend = seeded(&settings(), &mix(3));
+    backend.finds_no_page();
+    backend.command(Command::TogglePause);
+    assert_eq!((backend.awaiting_stream, backend.error()), (true, NO_PAGE));
+    backend.finds_the_rest();
+    backend.plays_at(1.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m0", ""));
+}
+
+#[test]
+fn an_artists_error_and_a_tracks_take_each_others_place() {
+    // The track's comes last, and goes with the first sound of the next one.
+    let mut backend = seeded(&settings(), &mix(3));
+    backend.command(Command::TogglePause);
+    backend.finds_no_page();
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m1", "Couldn't play “Mix 0”, skipped it."));
+    backend.resolved(Some("https://stream/m1"));
+    backend.plays_at(1.0);
+    assert_eq!(backend.error(), "");
+
+    // The artist's comes last, and stays as the track that waited for its link starts.
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("b", UNREACHABLE));
+    backend.finds_no_page();
+    backend.wait_is_over();
+    backend.finds_the_rest();
+    backend.plays_at(1.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("b", NO_PAGE));
+
+    // One who has a page takes it away at once.
+    backend.command(Command::OpenArtist("UCa".into(), "Кино".into()));
+    backend.answer_last(artist_page("Кино"));
+    assert_eq!((backend.card(), backend.error()), (Some(("Кино".into(), false)), ""));
+}
+
+#[test]
+fn a_playlists_error_after_an_artists_outlives_the_next_track() {
+    let mut backend = playing();
+    backend.finds_the_rest();
+    backend.finds_no_page();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(failure("ERROR: [youtube:tab] PLy: The playlist does not exist."));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    backend.plays_at(1.0);
+    assert_eq!(backend.current().id, "b");
+    assert!(backend.error().contains("does not exist"), "{}", backend.error());
+}
+
+#[test]
+fn an_unreachable_youtube_is_forgotten_with_the_first_sound() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    // The one before still has its link.
+    backend.command(Command::Previous);
+    backend.plays_at(0.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("a", UNREACHABLE));
+    backend.hears(1, 1);
+    assert_eq!(backend.error(), "");
+}
+
 #[test]
 fn the_card_plays_the_artist_a_release_and_a_song() {
     for (command, genre, playlist) in
