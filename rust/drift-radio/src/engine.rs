@@ -703,6 +703,9 @@ pub struct Backend<I: Io> {
     /// A [`Message::Refill`] that tries the load again is on its way.
     load_retry_due: bool,
     status: String,
+    /// "Loading…" while the current track has to wait for its link, until it is heard. Shown when there is
+    /// no other status.
+    loading: String,
     error: String,
     error_clears_on_play: bool,
     /// It does once another track is the current one.
@@ -857,6 +860,7 @@ impl<I: Io> Backend<I> {
             load_failures: 0,
             load_retry_due: false,
             status: String::new(),
+            loading: String::new(),
             error: String::new(),
             error_clears_on_play: false,
             error_clears_on_next: false,
@@ -1098,6 +1102,7 @@ impl<I: Io> Backend<I> {
             Command::PlayUrl(url) => {
                 self.current = Track::new(FILE, url.clone(), "");
                 self.awaiting_stream = false;
+                self.set_loading(false);
                 self.loaded_stream = true;
                 self.paused = false;
                 self.load(&url);
@@ -1151,7 +1156,7 @@ impl<I: Io> Backend<I> {
 
     /// The status line.
     pub fn status(&self) -> &str {
-        &self.status
+        if self.status.is_empty() { &self.loading } else { &self.status }
     }
 
     /// The error line.
@@ -1180,7 +1185,7 @@ impl<I: Io> Backend<I> {
             volume: self.volume,
             normalize: self.normalize,
             repeat: self.repeat,
-            status: self.status.clone(),
+            status: self.status().to_owned(),
             error: self.error.clone(),
             upcoming: if share(changed::UPCOMING) { Arc::clone(&previous.upcoming) } else { Arc::new(self.queue()) },
             results: if share(changed::RESULTS) {
@@ -2398,6 +2403,7 @@ impl<I: Io> Backend<I> {
             return;
         };
         self.waiting = false;
+        self.set_loading(false);
         self.paused = paused;
         if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
             self.history.push(std::mem::take(&mut self.current));
@@ -2486,6 +2492,7 @@ impl<I: Io> Backend<I> {
         }
         self.set_quality(String::new());
         self.awaiting_stream = true;
+        self.set_loading(true);
         // It is looked for at once, though YouTube couldn't be reached a moment ago.
         self.look_again = None;
         self.loaded_stream = false;
@@ -2506,6 +2513,10 @@ impl<I: Io> Backend<I> {
         self.loads += 1;
         self.starting = true;
         self.opening_page = !self.loaded_stream || self.current.id == FILE;
+        if !self.loaded_stream {
+            // mpv's own yt-dlp looks for the link.
+            self.set_loading(true);
+        }
         self.sought = None;
         self.ended = false;
         self.io.mpv_load(self.loads, url, self.paused);
@@ -2641,6 +2652,8 @@ impl<I: Io> Backend<I> {
         crate::log::note("yt-dlp", &format!("couldn't reach YouTube, looking for links again in {wait} s"));
         if self.awaiting_stream {
             self.set_error(&self.tr(UNREACHABLE), true);
+            // Nothing loads until the next try, and the error says there will be one.
+            self.set_loading(false);
             // That it got no further with the last link was the network's doing.
             self.looked_at = None;
         }
@@ -3157,6 +3170,7 @@ impl<I: Io> Backend<I> {
                 }
             }
             self.ended = true;
+            self.set_loading(false);
             self.play_next();
             return;
         }
@@ -3198,6 +3212,7 @@ impl<I: Io> Backend<I> {
     /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
     fn skip_failed(&mut self) {
         self.ended = true;
+        self.set_loading(false);
         self.play_failures += 1;
         if self.play_failures >= MAX_FAILURES {
             // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
@@ -3236,6 +3251,10 @@ impl<I: Io> Backend<I> {
                     self.seek_to(at);
                 } else {
                     self.hear(value);
+                    // Paused, it is ready to play.
+                    if value > 0.0 || self.paused {
+                        self.set_loading(false);
+                    }
                 }
                 if position > 0 {
                     self.play_failures = 0;
@@ -3266,6 +3285,9 @@ impl<I: Io> Backend<I> {
                 if paused != self.paused {
                     self.paused = paused;
                     self.emit(changed::PLAYING);
+                    if paused && !self.awaiting_stream && !self.opening_page {
+                        self.set_loading(false);
+                    }
                 }
             }
             mpv::Event::Volume(value) => {
@@ -3293,6 +3315,9 @@ impl<I: Io> Backend<I> {
                 self.set_error(&message, false);
                 // A track whose link is looked for has yet to be loaded.
                 self.ended = !self.awaiting_stream;
+                if self.ended {
+                    self.set_loading(false);
+                }
                 // The next track starts another mpv; with none installed there is nothing to set up.
                 if !matches!(failure, Failure::NotInstalled) {
                     self.set_up_mpv();
@@ -3610,6 +3635,16 @@ impl<I: Io> Backend<I> {
         }
     }
 
+    fn set_loading(&mut self, on: bool) {
+        let loading = if on { self.tr("Loading…") } else { String::new() };
+        if loading != self.loading {
+            self.loading = loading;
+            if self.status.is_empty() {
+                self.emit(changed::STATUS);
+            }
+        }
+    }
+
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
         self.error_clears_on_next = false;
@@ -3619,6 +3654,10 @@ impl<I: Io> Backend<I> {
             }
             error.clone_into(&mut self.error);
             self.emit(changed::ERROR);
+        }
+        // The error may have said it instead: that YouTube can't be reached.
+        if error.is_empty() && self.awaiting_stream {
+            self.set_loading(true);
         }
     }
 
