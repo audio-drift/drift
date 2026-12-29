@@ -10,6 +10,8 @@ Fable thinks, Opus does. A session on Claude Fable plans the work, makes the dec
 
 Everything else is done by subagents on Opus 5.5 (the `Agent` tool with `model: "opus"`, `claude-opus-5-5`), in the task's worktree: every edit, to code, docs, catalogs and workflows alike, and also setting up the worktree, the tests, clippy and builds, searches through the code, the git and `gh` work the user has asked for, and anything written for someone else to read. When the review finds something wrong, Fable sends it back with what to fix instead of fixing it.
 
+**A heavy or parallel task** goes another way, whichever model leads the session: the `triage` skill sizes up a development task first, and hands such a one to an orchestrator on Opus 5.6 xhigh, with developers on Opus 5.6 low.
+
 **A brief** is all the subagent knows of the task, so it fills in each line:
 
 ```text
