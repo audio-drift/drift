@@ -25,6 +25,13 @@ Write down two to five cases from what was asked alone, before you open the diff
 
 Now read the files in `architecture/` that CLAUDE.md's table names, then the diff, against your cases and note which it handles, and where. Then look for what else uses the code it changed.
 
+Look too for what a hurried author leaves behind, and report it only where the diff added it:
+
+- a comment that repeats the code or tells the story of the change;
+- a check, a fallback or a swallowed error for something that can't happen there;
+- a helper, a setting or an argument with one use, or one the file already had under another name;
+- drawing, a timer, an animation or a cache changed with no numbers from before and after (CLAUDE.md, "What Drift costs").
+
 ## 3. The tests
 
 1. Run the narrowest tests that cover the change, by name, in the worktree's `rust/`. "0 passed" with everything filtered out means the name matched nothing: that is no pass.
@@ -39,7 +46,7 @@ Now read the files in `architecture/` that CLAUDE.md's table names, then the dif
 3. A case of yours that no test covers: write the test in the copy and run it there. If it fails with the change in, it is a finding, and its code goes into your report.
 4. Delete the copy as the very last step, once every case has run: it is yours, and its `target` is large.
 
-Don't start or quit Drift, and don't run the ignored tests, which ask YouTube, unless the brief says so. Fmt, clippy and the whole suite are the author's and CI's to run.
+Don't start or quit Drift, except in `bin/try`'s sandbox (Linux), and don't run the ignored tests, which ask YouTube, unless the brief says so. Fmt, clippy and the whole suite are the author's and CI's to run.
 
 ## 4. Report
 
@@ -49,4 +56,4 @@ Don't start or quit Drift, and don't run the ignored tests, which ask YouTube, u
 - **New tests**: for each, whether it fails without the change.
 - **Not checked**: what you couldn't, and why, such as another system.
 
-No findings is a good answer: don't pad the report with style or with bugs that were there before, beyond a line for a bad one.
+No findings is a good answer: don't pad the report with matters of taste or with bugs that were there before, beyond a line for a bad one.

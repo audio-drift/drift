@@ -8,7 +8,7 @@
 
 ## Languages
 
-`i18n.rs`: flat JSON catalogs in `drift-radio/i18n/<omarchy-lang>.json` (English source text → translation; plural strings map to CLDR-category objects), embedded by `build.rs`. `main.slint` translates through its `Tr` global (`Tr.tr("…")`, `Tr.arg("… %1", value)`), not Slint's `@tr`, and Rust through `I18n::tr` and `trn` (counted strings, `%n`). A string with no translation shows as its English source, so `en.json` holds only the plural forms: add every new string to the other catalogs (`ru.json`), and a counted one to `en.json` too. The language is Omarchy's (`~/.config/omarchy/language`) on Linux and the system's on Windows and macOS.
+`i18n.rs`: flat JSON catalogs in `drift-radio/i18n/<omarchy-lang>.json` (English source text → translation; plural strings map to CLDR-category objects), embedded by `build.rs`. `main.slint` translates through its `Tr` global (`Tr.tr("…")`, `Tr.arg("… %1", value)`), not Slint's `@tr`, and Rust through `I18n::tr` and `trn` (counted strings, `%n`). A string with no translation shows as its English source, so `en.json` holds only the plural forms: add every new string to the other catalogs (`ru.json`), and a counted one to `en.json` too (`every_string_is_in_every_catalog` fails otherwise). The language is Omarchy's (`~/.config/omarchy/language`) on Linux and the system's on Windows and macOS.
 
 ## The system's look
 
