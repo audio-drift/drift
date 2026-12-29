@@ -3367,8 +3367,8 @@ impl<I: Io> Backend<I> {
 
     fn previous(&mut self) {
         let Some(previous) = self.history.pop() else { return };
-        // The track being left comes back right after the one before it.
-        if !self.current.id.is_empty() {
+        // The track being left comes back right after the one before it, unless it was disliked.
+        if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
             let current = std::mem::take(&mut self.current);
             self.radio.push_front(current);
         }
@@ -3393,6 +3393,8 @@ impl<I: Io> Backend<I> {
         self.unlike(&id);
         self.radio.dislike(id);
         self.save_dislikes();
+        // Up next may be empty now, with no next track to announce that.
+        self.emit(changed::UPCOMING);
         self.next();
     }
 
@@ -3424,7 +3426,8 @@ impl<I: Io> Backend<I> {
         self.queue_changed();
     }
 
-    /// Takes back a dislike, and the song plays on from where it was. The one playing comes after it.
+    /// Takes back a dislike, and the song plays on from where it was. The one playing comes after it,
+    /// unless it was disliked too.
     /// With nothing to go on to the song may never have stopped, and is left alone.
     fn forgive(&mut self, track: Track, position: i64, mut play: Play, like: Option<(usize, Track)>) {
         if self.radio.undislike(&track.id) {
@@ -3451,7 +3454,7 @@ impl<I: Io> Backend<I> {
         if current.id == track.id {
             // It played on to its end after the dislike, and may have been counted there.
             play = self.play;
-        } else if !current.id.is_empty() {
+        } else if !current.id.is_empty() && !self.radio.is_disliked(&current.id) {
             self.radio.push_front(current);
         }
         self.radio.push_front(track);
