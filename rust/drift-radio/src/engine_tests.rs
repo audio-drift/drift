@@ -1683,6 +1683,131 @@ fn search_lists_songs_playlists_and_artists() {
     assert_eq!(backend.status(), "Nothing found.");
 }
 
+/// Searches, and gives the tokens of the three answers to come: songs, playlists, artists.
+fn search(backend: &mut Backend<FakeIo>, query: &str) -> [u64; 3] {
+    backend.command(Command::Submit(query.into()));
+    backend.take_changes();
+    let posts = &backend.io().posts;
+    [3, 2, 1].map(|back| posts[posts.len() - back].0)
+}
+
+/// What a search answers with one row, the song or, with an id in "VL", the playlist.
+fn row_of(id: &str) -> Vec<u8> {
+    let title = json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Found"}]}}});
+    let row = json!({
+        "playlistItemData": {"videoId": id},
+        "navigationEndpoint": {"browseEndpoint": {"browseId": id}},
+        "flexColumns": [title],
+    });
+    json!({"contents": [{"musicResponsiveListItemRenderer": row}]}).to_string().into_bytes()
+}
+
+/// The ids of the songs and the playlists the window is told of, if it is told.
+fn told(backend: &mut Backend<FakeIo>) -> Option<(Vec<String>, Vec<String>)> {
+    let view = backend.view();
+    (backend.take_changes() & changed::RESULTS != 0).then(|| {
+        let songs = view.results.iter().map(|song| song.id.clone()).collect();
+        (songs, view.playlists.iter().map(|playlist| playlist.id.clone()).collect())
+    })
+}
+
+fn lists(songs: &[&str], playlists: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    Some((owned(songs), owned(playlists)))
+}
+
+#[test]
+fn playlists_found_first_wait_for_the_songs() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), None);
+    assert_eq!(backend.status(), "Searching…");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+    assert!(backend.status().is_empty());
+}
+
+#[test]
+fn playlists_found_after_the_songs_are_told_at_once() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &[]));
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+}
+
+#[test]
+fn playlists_show_without_any_songs() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), None);
+    backend.handle(Message::Reply(songs, Err("offline".into())));
+    assert_eq!(told(&mut backend), lists(&[], &["p"]));
+    assert_eq!(backend.view().error, "Couldn't search YouTube Music: offline");
+    assert!(backend.status().is_empty());
+
+    let [songs, playlists, artists] = search(&mut backend, "bar");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLq"))));
+    backend.handle(Message::Reply(artists, Ok(b"{}".to_vec())));
+    assert_eq!(told(&mut backend), None);
+    backend.handle(Message::Reply(songs, Ok(b"{}".to_vec())));
+    assert_eq!(told(&mut backend), lists(&[], &["q"]));
+    assert!(backend.status().is_empty() && backend.view().error.is_empty());
+}
+
+#[test]
+fn a_search_that_finds_nothing_says_so_after_its_last_answer() {
+    for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 1, 0]] {
+        let mut backend = fresh(&settings());
+        let tokens = search(&mut backend, "foo");
+        for answer in order {
+            assert_ne!(backend.status(), "Nothing found.");
+            backend.handle(Message::Reply(tokens[answer], Ok(b"{}".to_vec())));
+        }
+        assert_eq!(backend.status(), "Nothing found.");
+        assert_eq!(told(&mut backend), lists(&[], &[]));
+    }
+}
+
+#[test]
+fn another_search_takes_nothing_from_the_one_before() {
+    // The first one's playlists come before the second search, or after it.
+    for before in [true, false] {
+        let mut backend = fresh(&settings());
+        let [old_songs, old_playlists, _] = search(&mut backend, "foo");
+        if before {
+            backend.handle(Message::Reply(old_playlists, Ok(row_of("VLold"))));
+        }
+        let [songs, playlists, _] = search(&mut backend, "bar");
+        backend.handle(Message::Reply(old_songs, Ok(row_of("old"))));
+        if !before {
+            backend.handle(Message::Reply(old_playlists, Ok(row_of("VLold"))));
+        }
+        assert_eq!(told(&mut backend), None);
+        assert_eq!(backend.status(), "Searching…");
+        backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+        assert_eq!(told(&mut backend), lists(&["s"], &[]));
+        backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+        assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+    }
+}
+
+#[test]
+fn a_playlist_the_window_does_not_show_yet_is_not_played() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    // The window still has the rows of the search before.
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    backend.command(Command::PlayPlaylist(0));
+    assert_eq!(backend.genre(), "");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    backend.command(Command::PlayPlaylist(0));
+    assert_eq!(backend.genre(), "Found");
+}
+
 #[test]
 fn volume_and_leveling_are_saved() {
     let settings = settings();
