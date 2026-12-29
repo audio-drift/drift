@@ -1592,7 +1592,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn play_playlist(&mut self, index: usize) {
-        if let Some(playlist) = self.playlists.get(index).cloned() {
+        // Until the songs are in, the window has the rows of the search before.
+        if self.search_request.is_none()
+            && let Some(playlist) = self.playlists.get(index).cloned()
+        {
             self.start_genre(Genre { title: playlist.title, playlist: playlist.id, ..Genre::default() });
         }
     }
@@ -2178,7 +2181,10 @@ impl<I: Io> Backend<I> {
                 self.playlists = simd::parse_playlists(&json);
             }
             self.nothing_found();
-            self.emit(changed::RESULTS);
+            // The window opens the first list to come, which is to be the songs'.
+            if self.search_request.is_none() {
+                self.emit(changed::RESULTS);
+            }
         } else if self.artist_search_request == Some(token) {
             self.artist_search_request = None;
             // An extra too. The window opens the first list to come, which is to be the songs'.
