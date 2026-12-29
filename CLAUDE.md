@@ -133,4 +133,4 @@ How each part works and why is in `architecture/`. Before you change a part, or 
 
 ## Checks
 
-`.github/workflows/checks.yml` runs `cargo fmt --check`, clippy with warnings as errors and the tests on Linux, Windows and macOS, and `actionlint` over the workflows, for every pull request and every push to master. Actions are pinned to a commit, with the version in a comment beside it; a new one is pinned the same way.
+`.github/workflows/checks.yml` runs `cargo fmt --check`, clippy with warnings as errors and the tests on Linux, Windows and macOS, and `actionlint` over the workflows, for every pull request and for pushes to master that touch `rust/`. A pull request without Rust in it is checked on Linux only (the step `Scope`): what the build or the tests come to read outside `rust/` goes into its paths and those of the push. Actions are pinned to a commit, with the version in a comment beside it; a new one is pinned the same way.
