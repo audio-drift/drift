@@ -26,7 +26,7 @@ const ARTISTS: usize = 3;
 const GENRES: usize = 4;
 
 /// The layouts by their names in Settings.
-pub const NAMES: [(&str, WindowLayout); 7] = [
+pub const NAMES: [(&str, WindowLayout); 8] = [
     ("Classic", WindowLayout::Classic),
     ("Spotify-like", WindowLayout::Menu),
     ("Quiet", WindowLayout::Quiet),
@@ -34,6 +34,7 @@ pub const NAMES: [(&str, WindowLayout); 7] = [
     ("One line", WindowLayout::OneLine),
     ("Terminal", WindowLayout::Terminal),
     ("Palette", WindowLayout::Palette),
+    ("Glass", WindowLayout::Glass),
 ];
 
 /// Where a song was found, and so what else can be done with it.
