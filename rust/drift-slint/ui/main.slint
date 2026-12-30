@@ -1,15 +1,17 @@
-// Drift's window, in one of five layouts (`layout`). The classic one is a
+// Drift's window, in one of six layouts (`layout`). The classic one is a
 // single column: the search row, the track with its controls, tabs, and the
 // page. The Spotify-like one is laid out as music players usually are: the menu on the left
 // (icons alone in a narrow window), the player along the bottom, and between
 // them the search field, the error, crash and update lines, and one page: Home
 // (the liked songs played most, and the moods and genres), Up next, the liked
 // artists and songs, an artist's card or the search's results; the undo bar
-// over those, and the settings and the shortcuts over everything. The other
-// three (`staged`) show the track alone, over the background picture: Quiet its
+// over those, and the settings and the shortcuts over everything. Three of the
+// others (`staged`) show the track alone, over the background picture: Quiet its
 // name, Poster its name in letters that fill as it plays, One line a question to
 // answer. Their pages open over that from a menu in the corner, with the
-// Spotify-like layout's player under them. At the end, the mini player, a small window that takes its place.
+// Spotify-like layout's player under them. The terminal is all text: the track
+// in one frame, the page in another as one list of rows (`rows`), which J and K
+// go through. At the end, the mini player, a small window that takes its place.
 // The Rust side copies the engine's snapshot into the properties below and
 // answers the callbacks; what is only the window's (the tab, the pick) lives
 // here.
@@ -20,7 +22,7 @@ import { ListView, Palette, ScrollView } from "std-widgets.slint";
 // `track` is the track alone, in the layouts that have it.
 export enum Section { home, up-next, liked, artist, results, track }
 
-export enum WindowLayout { classic, menu, quiet, poster, one-line }
+export enum WindowLayout { classic, menu, quiet, poster, one-line, terminal }
 
 // A line of the poster, and what part of the track fills it.
 export struct PosterLine {
@@ -109,6 +111,51 @@ export struct ThemeCard {
 export struct GenreSection {
     title: string,
     genres: [GenreButton],
+}
+
+// What a row of the terminal is, and so what Enter does on it.
+export enum TermKind {
+    // Not for the cursor: a section's name, and something said in passing.
+    heading, note,
+    // Up next: the track playing, and what follows it.
+    now, queued,
+    // Liked songs: all of them, and one.
+    all-liked, liked,
+    // The playlist played last; a mood or genre.
+    playlist, genre,
+    // An artist by their page's id; on an artist's card, the artist's radio, like, songs and releases.
+    artist, play-artist, like-artist, top-song, release,
+    // What the search found, by its place there, and the playlists together.
+    found, found-artist, found-playlist, found-all,
+}
+
+export struct TermRow {
+    kind: TermKind,
+    id: string,
+    // Its place among those of its kind, or a genre's number.
+    index: int,
+    title: string,
+    // A song's artist, a playlist's author and views, a release's year, or how many listen to an artist.
+    details: string,
+    // The artists by name, each to be pressed, on the Liked page.
+    singers: [Singer],
+    // A song's length, or how often it played.
+    length: string,
+    // When it starts, "21:47".
+    time: string,
+    // How often it played, next to the song played most; below 0 for no bar.
+    share: float,
+    // It is what plays.
+    current: bool,
+    liked: bool,
+    from-playlist: bool,
+    // It has a cross that takes its like back.
+    unlikes: bool,
+    // Counted without headings and notes, from 1.
+    nth: int,
+    // The rows the cursor goes to from here, -1 for none.
+    above: int,
+    below: int,
 }
 
 // The theme's colours (drift-radio's themes.rs), with the system's accent and
@@ -298,6 +345,8 @@ component SearchField inherits Rectangle {
     in property <bool> plain;
     // Over the background picture, which mustn't show in the text.
     in property <bool> glass;
+    // Nothing round the text at all, as in a terminal's last line.
+    in property <bool> bare;
     // The one line: large letters over a line, and nothing round them.
     in property <bool> big;
     in property <length> font-size: 15px;
@@ -313,14 +362,14 @@ component SearchField inherits Rectangle {
     }
 
     border-radius: root.big ? 0px : min(Theme.radius, 8px);
-    background: root.big ? transparent : root.glass ? Theme.background.with-alpha(0.62) : Theme.input;
-    border-width: root.big ? 0px : 1px;
+    background: root.big || root.bare ? transparent : root.glass ? Theme.background.with-alpha(0.62) : Theme.input;
+    border-width: root.big || root.bare ? 0px : 1px;
     border-color: Theme.border;
     forward-focus: input;
 
     HorizontalLayout {
-        padding-left: root.big ? 0px : 12px;
-        padding-right: root.big ? 0px : 6px;
+        padding-left: root.big || root.bare ? 0px : 12px;
+        padding-right: root.big || root.bare ? 0px : 6px;
         spacing: root.plain ? 4px : 10px;
 
         if !root.plain: Rectangle {
@@ -451,7 +500,7 @@ component SearchField inherits Rectangle {
     }
 
     // The accent under the field while it has focus, as LineEdit's.
-    if input.has-focus || root.big: Rectangle {
+    if !root.bare && (input.has-focus || root.big): Rectangle {
         x: root.big ? 0px : max(parent.border-radius, 4px);
         y: parent.height - self.height;
         width: parent.width - 2 * self.x;
@@ -1113,6 +1162,9 @@ component GenreTile inherits Rectangle {
 // Without room for all of them each gives some, so that every one can still be pressed.
 component ArtistLinks inherits Rectangle {
     in property <[Singer]> singers;
+    in property <brush> ink: Theme.text-muted;
+    // Under the mouse.
+    in property <brush> hover-color: Theme.text;
     in property <length> font-size: 13px;
     out property <bool> hovered: root.over >= 0;
     // Names the artist.
@@ -1135,7 +1187,7 @@ component ArtistLinks inherits Rectangle {
                 min-width: self.preferred-width;
                 text: singer.before;
                 font-size: root.font-size;
-                color: Theme.text-muted;
+                color: root.ink;
             }
             link := Rectangle {
                 accessible-role: button;
@@ -1148,13 +1200,13 @@ component ArtistLinks inherits Rectangle {
                     width: 100%;
                     text: singer.name;
                     font-size: root.font-size;
-                    color: touch.has-hover ? Theme.text : Theme.text-muted;
+                    color: touch.has-hover ? root.hover-color : root.ink;
                     overflow: elide;
                 }
                 if touch.has-hover: Rectangle {
                     y: parent.height - 1px;
                     height: 1px;
-                    background: Theme.text;
+                    background: root.hover-color;
                 }
                 touch := TouchArea {
                     mouse-cursor: pointer;
@@ -1628,15 +1680,431 @@ component MenuRow inherits Rectangle {
     }
 }
 
+// The terminal's frame: a line all round, with its name in the upper one.
+component TermFrame inherits Rectangle {
+    in property <string> name;
+    in property <brush> line: Theme.text-faint;
+    in property <brush> name-color: Theme.text-muted;
+
+    // Drawn in parts, as the background picture shows between them.
+    Rectangle { x: 0; y: 10px; width: 14px; height: 1px; background: root.line; }
+    Rectangle { x: name.x + name.width + 8px; y: 10px; width: root.width - self.x; height: 1px; background: root.line; }
+    Rectangle { x: 0; y: 10px; width: 1px; height: root.height - 10px; background: root.line; }
+    Rectangle { x: root.width - 1px; y: 10px; width: 1px; height: root.height - 10px; background: root.line; }
+    Rectangle { x: 0; y: root.height - 1px; height: 1px; background: root.line; }
+    name := Label {
+        x: 22px;
+        y: 0;
+        width: min(self.preferred-width, root.width - 44px);
+        height: 20px;
+        text: root.name;
+        color: root.name-color;
+        overflow: elide;
+    }
+    @children
+}
+
+// A key and what it does, to press with the mouse too.
+component TermKey inherits Rectangle {
+    in property <string> key;
+    in property <string> text;
+    // Its full name, where the text is short.
+    in property <string> label: root.text;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    // The key alone.
+    in property <bool> short;
+    callback clicked;
+
+    height: 20px;
+    horizontal-stretch: 0;
+    // A name alone gives way in a narrow line, a key and what stands beside it don't.
+    min-width: min(line.preferred-width, root.key != "" ? line.preferred-width : 40px);
+    preferred-width: line.preferred-width;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { touch.clicked(); }
+
+    line := HorizontalLayout {
+        width: 100%;
+        spacing: 7px;
+        if root.key != "": Label {
+            min-width: self.preferred-width;
+            text: root.key;
+            font-weight: 600;
+            color: !root.enabled ? Theme.disabled : root.active ? Theme.accent : Theme.text;
+            accessible-role: none;
+        }
+        if !root.short: Label {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: !root.enabled ? Theme.disabled : root.active ? Theme.accent : touch.has-hover ? Theme.text : Theme.text-muted;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A sign at the end of a terminal's row that does something with its song.
+component TermSign inherits Rectangle {
+    in property <string> sign;
+    in property <brush> ink;
+    in property <string> song;
+    in property <bool> settling;
+    out property <bool> hovered: touch.has-hover;
+    // Names the song the press began on: the list may move before the release.
+    callback clicked(string);
+
+    property <string> pressed-song;
+
+    accessible-role: button;
+    clip: true;
+    Text {
+        text: root.sign;
+        color: root.ink;
+        font-weight: touch.has-hover ? 700 : 400;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.pressed-song = root.settling ? "" : root.song;
+            }
+        }
+        clicked => {
+            if root.pressed-song != "" {
+                root.clicked(root.pressed-song);
+            }
+        }
+    }
+}
+
+// A row of the terminal's list.
+component TermLine inherits Rectangle {
+    in property <TermRow> data;
+    // The cursor is on it.
+    in property <bool> picked;
+    // A letter's width.
+    in property <length> letter;
+    // The list has just moved, and a press now was meant for the row that was here before.
+    in property <bool> settling;
+    // The list has times on the left.
+    in property <bool> timed;
+    // What the songs of the radio's own are from.
+    in property <string> source;
+    callback clicked;
+    callback first(string);
+    callback heart(string);
+    callback cross(string);
+    callback singer(string);
+
+    property <bool> plain: root.data.kind == TermKind.heading || root.data.kind == TermKind.note;
+    property <bool> on-links;
+    property <bool> hovered: touch.has-hover || first.hovered || heart.hovered || cross.hovered || root.on-links;
+    property <brush> ink: root.picked ? Theme.accent-foreground : root.data.current ? Theme.accent : Theme.text;
+    property <brush> pale: root.picked ? Theme.accent-foreground : Theme.text-muted;
+    // The row the press began on.
+    property <TermKind> pressed-kind;
+    property <string> pressed-id;
+    property <int> pressed-index: -1;
+    // What the sign under the mouse does, in the artist's place.
+    property <string> tip: first.hovered ? Tr.tr("Play next")
+        : heart.hovered ? (root.data.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track"))
+        : !cross.hovered ? ""
+        : root.data.unlikes ? Tr.tr("Remove this track from Liked") : Tr.tr("Remove from Up next");
+
+    height: 23px;
+    background: root.picked && !root.plain ? Theme.accent : root.hovered && !root.plain ? Theme.hover : transparent;
+
+    if !root.plain: Rectangle {
+        accessible-role: button;
+        accessible-label: root.data.details != "" ? root.data.title + ", " + root.data.details : root.data.title;
+        accessible-item-selected: root.picked;
+        accessible-action-default => { root.clicked(); }
+    }
+    if root.plain: Label {
+        x: 14px;
+        width: root.width - 28px;
+        height: 100%;
+        text: root.data.kind == TermKind.heading ? "── " + root.data.title : root.data.title;
+        color: root.data.kind == TermKind.heading ? Theme.text-faint : Theme.text-muted;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        enabled: !root.plain;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.pressed-kind = root.data.kind;
+                root.pressed-id = root.data.id;
+                root.pressed-index = root.settling ? -1 : root.data.index;
+            }
+        }
+        clicked => {
+            // Up next's songs keep their id and not their place.
+            if root.pressed-index >= 0 && root.pressed-kind == root.data.kind && root.pressed-id == root.data.id
+                && (root.data.id != "" || root.pressed-index == root.data.index) {
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        visible: !root.plain;
+        padding-left: 14px;
+        // Clear of the scroll bar.
+        padding-right: 18px;
+        spacing: root.letter;
+
+        Label {
+            width: root.letter * (root.timed ? 5 : 1);
+            text: root.data.current || root.data.kind == TermKind.play-artist || root.data.kind == TermKind.all-liked
+                || root.data.kind == TermKind.playlist || root.data.kind == TermKind.found-all ? "▶" : root.data.time;
+            color: root.data.time != "" ? root.pale : root.ink;
+            accessible-role: none;
+        }
+        Label {
+            horizontal-stretch: 5;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: root.data.title;
+            color: root.ink;
+            font-weight: root.data.current ? 600 : 400;
+            overflow: elide;
+            accessible-role: none;
+        }
+        // The rest begins at the same place on every row, whatever is on it.
+        HorizontalLayout {
+            horizontal-stretch: root.data.details != "" || root.data.length != "" || root.timed || root.tip != "" ? 4 : 0;
+            min-width: 0px;
+            preferred-width: 0px;
+            spacing: root.letter;
+            // How often it played.
+            if root.data.share >= 0: Rectangle {
+                horizontal-stretch: 2;
+                min-width: 0px;
+                preferred-width: 0px;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * root.data.share;
+                    height: 11px;
+                    background: root.picked ? Theme.accent-foreground : Theme.accent;
+                }
+            }
+            if root.data.share < 0: Rectangle {
+                horizontal-stretch: 2;
+                min-width: 0px;
+                preferred-width: 0px;
+                Label {
+                    width: 100%;
+                    height: 100%;
+                    visible: root.data.singers.length == 0 || root.tip != "";
+                    text: root.tip != "" ? root.tip : root.data.details;
+                    color: root.pale;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                ArtistLinks {
+                    x: 0;
+                    width: 100%;
+                    visible: root.tip == "";
+                    singers: root.data.singers;
+                    ink: root.pale;
+                    hover-color: root.picked ? Theme.accent-foreground : Theme.text;
+                    clicked(name) => { root.singer(name); }
+                    changed hovered => { root.on-links = self.hovered; }
+                }
+            }
+            if root.data.from-playlist && !root.hovered && root.width >= root.letter * 80: Label {
+                max-width: root.letter * 14;
+                text: root.source != "" ? root.source : Tr.tr("playlist");
+                color: root.picked ? Theme.accent-foreground : Theme.accent;
+                overflow: elide;
+                accessible-role: none;
+            }
+            // The signs are always there, without a width until the mouse is over the row.
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                first := TermSign {
+                    visible: root.hovered && root.data.kind == TermKind.queued;
+                    width: self.visible ? root.letter * 3 : 0px;
+                    sign: "↑";
+                    ink: root.ink;
+                    song: root.data.id;
+                    settling: root.settling;
+                    accessible-label: Tr.tr("Play next");
+                    clicked(id) => { root.first(id); }
+                }
+                heart := TermSign {
+                    visible: root.data.kind == TermKind.queued && (root.hovered || root.data.liked);
+                    width: self.visible ? root.letter * 3 : 0px;
+                    sign: "♥";
+                    ink: root.picked ? Theme.accent-foreground : root.data.liked ? Theme.like : Theme.text-faint;
+                    song: root.data.id;
+                    settling: root.settling;
+                    accessible-label: root.data.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track");
+                    clicked(id) => { root.heart(id); }
+                }
+                cross := TermSign {
+                    visible: root.hovered && (root.data.kind == TermKind.queued || root.data.unlikes);
+                    // A liked song keeps its place free, so the heart stays where it is.
+                    width: self.visible || (root.data.kind == TermKind.queued && root.data.liked) ? root.letter * 3 : 0px;
+                    sign: "×";
+                    ink: root.ink;
+                    song: root.data.id;
+                    settling: root.settling;
+                    accessible-label: root.data.unlikes ? Tr.arg("Remove %1 from Liked", root.data.title) : Tr.tr("Remove from Up next");
+                    clicked(id) => { root.cross(id); }
+                }
+            }
+            if root.data.length != "" || root.timed: Label {
+                min-width: root.letter * 5;
+                text: root.data.length;
+                horizontal-alignment: right;
+                color: root.picked ? Theme.accent-foreground : Theme.text-faint;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// Where the track is, as a terminal draws it, in steps of a letter.
+component TermSeek inherits Rectangle {
+    in property <float> value;
+    in property <float> maximum;
+    in property <bool> enabled;
+    in property <length> letter;
+    out property <float> shown: touch.pressed ? root.dragged : root.value;
+    callback seek(float);
+
+    property <float> dragged;
+    property <float> fraction: root.maximum > 0 ? clamp(root.shown / root.maximum, 0, 1) : 0;
+    property <length> done: round(root.width * root.fraction / root.letter) * root.letter;
+
+    height: 20px;
+    Rectangle {
+        height: 1px;
+        background: Theme.text-faint;
+    }
+    Rectangle {
+        x: 0;
+        width: min(root.width, root.done);
+        height: 3px;
+        background: root.enabled ? Theme.progress : transparent;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        moved => { root.dragged = clamp(self.mouse-x / root.width, 0, 1) * root.maximum; }
+        pointer-event(event) => {
+            if event.button != PointerEventButton.left {
+                return;
+            }
+            root.dragged = clamp(self.mouse-x / root.width, 0, 1) * root.maximum;
+            if event.kind == PointerEventKind.up {
+                root.seek(root.dragged);
+            }
+        }
+    }
+}
+
+// The volume in ten steps, and its number.
+component TermVolume inherits Rectangle {
+    in property <int> volume;
+    in property <length> letter;
+    callback set-volume(int);
+    callback toggle-mute;
+
+    height: 20px;
+    horizontal-stretch: 0;
+    min-width: root.letter * 19;
+    max-width: self.min-width;
+    TouchArea {
+        scroll-event(event) => {
+            if event.delta-y > 0 {
+                root.set-volume(min(100, root.volume + 5));
+            } else if event.delta-y < 0 {
+                root.set-volume(max(0, root.volume - 5));
+            }
+            accept
+        }
+    }
+    TermKey {
+        x: 0;
+        width: root.letter * 2;
+        key: "m";
+        short: true;
+        label: root.volume == 0 ? Tr.tr("Unmute") : Tr.tr("Mute");
+        active: root.volume == 0;
+        clicked => { root.toggle-mute(); }
+    }
+    cells := Rectangle {
+        x: root.letter * 3;
+        width: root.letter * 10;
+        accessible-role: slider;
+        accessible-label: Tr.tr("Volume");
+        accessible-value: root.volume;
+        accessible-value-minimum: 0;
+        accessible-value-maximum: 100;
+        accessible-value-step: 5;
+        for cell in 10: Rectangle {
+            x: cell * root.letter;
+            width: root.letter - 2px;
+            height: 11px;
+            background: root.volume >= cell * 10 + 5 ? Theme.volume-fill : Theme.track;
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    root.set-volume(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.set-volume(round(clamp(self.mouse-x / self.width, 0, 1) * 100));
+                }
+            }
+        }
+    }
+    Label {
+        x: root.width - self.width;
+        width: root.letter * 5;
+        height: 20px;
+        text: root.volume + "%";
+        horizontal-alignment: right;
+        color: Theme.text-muted;
+    }
+}
+
 export component MainWindow inherits Window {
     // The layout: the classic one, a single column with the track on top and tabs under it, the one most music apps
     // have, with a menu and the player along the bottom, or one with the track alone and its pages a step away.
     in property <WindowLayout> layout: WindowLayout.classic;
     property <bool> classic: root.layout == WindowLayout.classic;
-    property <bool> staged: !root.classic && root.layout != WindowLayout.menu;
+    property <bool> terminal: root.layout == WindowLayout.terminal;
+    property <bool> staged: !root.classic && !root.terminal && root.layout != WindowLayout.menu;
     // The track's title as the poster has it, and what the one line offers.
     in property <[PosterLine]> poster-lines;
     in property <[Suggestion]> suggestions;
+    // The terminal's font, its list of the page `rows-section`, the row the cursor is on (-1 for none) and how many there
+    // are for it, and when the track began (terminal.rs).
+    in property <string> monospace;
+    in property <[TermRow]> rows;
+    in property <Section> rows-section: Section.track;
+    in-out property <int> cursor: -1;
+    // The user has moved the cursor since the page opened, or since the last search.
+    out property <bool> cursor-moved;
+    in property <int> rows-total;
+    in property <int> started: -1;
     // The engine's snapshot.
     in property <bool> has-track;
     in property <string> track-id;
@@ -1779,6 +2247,8 @@ export component MainWindow inherits Window {
     callback set-layout(WindowLayout);
     // Asks for `suggestions` to what is in the field.
     callback suggest;
+    // Asks for the terminal's `rows` of the page.
+    callback list-rows;
     callback pick-theme(string);
     callback set-background(string);
     // A picture from disk, through the system's file dialog.
@@ -1816,7 +2286,7 @@ export component MainWindow inherits Window {
     // The mouse is in the window, or the keyboard in the field.
     property <bool> awake: stage.has-hover || field-area.has-hover || corner.has-hover || field.has-focus || root.menu-open
         || menu-settling.on;
-    property <bool> field-shown: !root.showing-track || root.asking || field.has-focus || root.field-asked || !root.has-track
+    property <bool> field-shown: root.terminal ? field.has-focus || root.field-asked : !root.showing-track || root.asking || field.has-focus || root.field-asked || !root.has-track
         || (root.layout == WindowLayout.quiet && root.awake);
     // Where the lines on errors, a crash and updates end, and what is under them may start.
     property <length> below: body.y;
@@ -1837,8 +2307,8 @@ export component MainWindow inherits Window {
     property <bool> showing-artists: root.tab == 2;
     // Where the artist's card was opened from, and closing it goes back to.
     property <Section> artist-from: Section.up-next;
-    // The classic layout's rows have no covers.
-    property <bool> liked-covers: root.showing-liked && !root.classic;
+    // The classic layout's rows and the terminal's have no covers.
+    property <bool> liked-covers: root.showing-liked && !root.classic && !root.terminal;
     changed liked-covers => {
         if root.liked-covers {
             root.open-liked();
@@ -1856,8 +2326,15 @@ export component MainWindow inherits Window {
     out property <bool> undoing: undo-time.on;
     // Room for the names in the menu, and for the track's cover beside Up next.
     property <bool> wide: root.width >= 860px;
-    property <length> menu-width: root.staged ? 0px : root.wide ? 208px : 64px;
-    property <length> player-height: 96px;
+    property <length> menu-width: root.staged || root.terminal ? 0px : root.wide ? 208px : 64px;
+    property <length> player-height: root.terminal ? 0px : 96px;
+    // A letter's width in the terminal, whose letters are all as wide.
+    property <length> letter: ten-letters.preferred-width / 10;
+    ten-letters := Text {
+        visible: false;
+        text: "0000000000";
+        accessible-role: none;
+    }
     // A page's width, clear of the scroll bar, and how many songs, releases or artists stand side by side there.
     property <length> room: root.classic ? root.width - 48px : root.width - root.menu-width - 54px;
     out property <int> tiles-across: root.classic || root.room >= 720px ? 4 : 2;
@@ -1896,6 +2373,14 @@ export component MainWindow inherits Window {
         content.focus();
     }
 
+    // As wide as the terminal's first line is with all the names in it.
+    names := Text {
+        visible: false;
+        text: "g  esc  f  /  t  ?" + Tr.tr("Home") + Tr.tr("Up next") + Tr.tr("Liked") + Tr.tr("Search") + Tr.tr("Settings")
+            + "                    " + (root.searching ? Tr.tr("Search results") : "") + (root.card-open ? "00000000000000000000" : "");
+        accessible-role: none;
+    }
+
     // The search field and the lists follow the theme's light or dark.
     property <bool> light-theme: Theme.light;
     changed light-theme => {
@@ -1914,7 +2399,7 @@ export component MainWindow inherits Window {
     function focus-search() {
         root.menu-open = false;
         // It takes the keyboard only while it shows.
-        root.field-asked = root.showing-track;
+        root.field-asked = root.showing-track || root.terminal;
         field.focus();
         field.select-all();
     }
@@ -1949,7 +2434,7 @@ export component MainWindow inherits Window {
 
     // Something was picked to play: Up next shows what follows it, or the track is alone again.
     function open-playing() {
-        if root.staged {
+        if root.staged || root.terminal {
             field.text = "";
         }
         root.open(root.rest);
@@ -1957,11 +2442,13 @@ export component MainWindow inherits Window {
 
     function do-submit() {
         root.tab = 0;
+        root.cursor-moved = false;
+        rows-list.content-y = 0px;
         root.submit(field.text);
         if root.is-link(field.text) {
             root.section = root.rest;
             content.focus();
-            if root.staged {
+            if root.staged || root.terminal {
                 field.text = "";
             }
         }
@@ -1991,7 +2478,7 @@ export component MainWindow inherits Window {
             root.open(root.artist-from);
         } else if root.searching {
             root.section = Section.results;
-            results-scope.focus();
+            root.focus-results();
         } else {
             root.open(root.rest);
         }
@@ -2069,10 +2556,130 @@ export component MainWindow inherits Window {
         if root.tab == 0 && root.results.length == 0 {
             root.tab = root.playlists.length > 0 ? 1 : 2;
         }
-        if !results-scope.has-focus {
+        if root.terminal {
+            content.focus();
+        } else if !results-scope.has-focus {
             root.pick(0);
             results-scope.focus();
         }
+    }
+
+    // The keyboard goes to the results' list, which in the terminal is the window's.
+    function focus-results() {
+        if root.terminal {
+            content.focus();
+        } else {
+            results-scope.focus();
+        }
+    }
+
+    // The terminal's cursor goes to the next row up or down, past the headings.
+    function move-cursor(up: bool) {
+        root.cursor = root.next-row(root.cursor, up);
+        root.cursor-moved = true;
+        root.show-cursor();
+    }
+    pure function is-picked(index: int) -> bool {
+        index >= 0 && index < root.rows.length && root.rows[index].kind != TermKind.heading && root.rows[index].kind != TermKind.note
+    }
+    // The row itself at either end.
+    pure function next-row(from: int, up: bool) -> int {
+        !root.is-picked(from) ? from
+            : up ? (root.rows[from].above >= 0 ? root.rows[from].above : from)
+            : (root.rows[from].below >= 0 ? root.rows[from].below : from)
+    }
+    public pure function cursor-in-sight() -> bool {
+        root.cursor >= 0 && root.cursor * 23px + rows-list.content-y > -23px && root.cursor * 23px + rows-list.content-y < rows-list.height
+    }
+    // Scrolls to the cursor, with the headings over it.
+    function show-cursor() {
+        if root.cursor >= 0 {
+            let above = root.next-row(root.cursor, true);
+            rows-list.ensure-row-visible(above == root.cursor ? 0 : above + 1, ScrollBehavior.instant);
+            rows-list.ensure-row-visible(root.cursor, ScrollBehavior.instant);
+        }
+    }
+    // Another page is in the list, which starts at its top.
+    public function rows-opened() {
+        root.cursor-moved = false;
+        rows-settling.running = false;
+        rows-list.content-y = 0px;
+    }
+    // The rows of the page moved, and the one the cursor was on may be gone: a press on its way was not meant for what
+    // took their places. A cursor in sight stays so.
+    public function rows-moved(gone: bool, seen: bool) {
+        if seen {
+            root.show-cursor();
+        }
+        rows-settling.running = true;
+        rows-settling.restart();
+        if gone {
+            picked-settling.running = true;
+            picked-settling.restart();
+        }
+    }
+    rows-settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; }
+    }
+    picked-settling := Timer {
+        interval: 300ms;
+        running: false;
+        triggered => { self.running = false; }
+    }
+
+    // Plays or opens what is on a row of the terminal.
+    function take-row(at: int) {
+        let row = root.rows[at];
+        root.cursor = at;
+        root.cursor-moved = true;
+        if row.kind == TermKind.now {
+            root.toggle-pause();
+            return;
+        }
+        if row.kind == TermKind.like-artist {
+            root.toggle-artist-like();
+            return;
+        }
+        // The second press of a double Enter isn't for the row the cursor goes to.
+        picked-settling.running = true;
+        picked-settling.restart();
+        if row.kind == TermKind.artist || row.kind == TermKind.found-artist {
+            if row.kind == TermKind.artist {
+                root.open-artist(row.id, row.title);
+            } else {
+                root.open-found-artist(row.index);
+            }
+            root.show-artist();
+            return;
+        }
+        if row.kind == TermKind.queued {
+            root.play-queued(row.index);
+            root.cursor = 0;
+            rows-list.content-y = 0px;
+        } else if row.kind == TermKind.liked {
+            root.play-liked(row.id);
+        } else if row.kind == TermKind.all-liked {
+            root.play-likes();
+        } else if row.kind == TermKind.playlist {
+            root.submit(root.playlist-url);
+        } else if row.kind == TermKind.genre {
+            root.play-genre(row.index);
+        } else if row.kind == TermKind.play-artist {
+            root.play-artist();
+        } else if row.kind == TermKind.top-song {
+            root.play-artist-song(row.id);
+        } else if row.kind == TermKind.release {
+            root.play-release(row.id);
+        } else if row.kind == TermKind.found {
+            root.play-similar(row.index);
+        } else if row.kind == TermKind.found-playlist {
+            root.play-playlist(row.index);
+        } else if row.kind == TermKind.found-all {
+            root.play-query(root.query);
+        }
+        root.open-playing();
     }
 
     // The page has just changed, so it takes no presses for a moment: the second of a double
@@ -2082,7 +2689,10 @@ export component MainWindow inherits Window {
         page-settling.running = true;
         page-settling.restart();
     }
-    changed page => { root.hold-content(); }
+    changed page => {
+        root.hold-content();
+        root.list-rows();
+    }
     page-settling := Timer {
         interval: 300ms;
         running: false;
@@ -2152,7 +2762,8 @@ export component MainWindow inherits Window {
     min-width: 600px;
     min-height: 440px;
     background: Theme.background;
-    default-font-size: 15px;
+    default-font-size: root.terminal ? 13px : 15px;
+    default-font-family: root.terminal ? root.monospace : "";
     forward-focus: content;
 
     // The background picture, under the controls, with the background colour over it so they read.
@@ -2218,7 +2829,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.text == Key.DownArrow && field.has-focus && root.searching {
-                results-scope.focus();
+                root.focus-results();
                 return accept;
             }
             reject
@@ -2258,6 +2869,23 @@ export component MainWindow inherits Window {
             if key == "b" { root.report-bug(); return accept; }
             if key == "t" { root.toggle-settings(); return accept; }
             if event.text == "/" { root.focus-search(); return accept; }
+            if root.terminal && !root.settings && !root.help {
+                // The arrows are the volume, but in the search's results, where they pick in every layout.
+                let down = key == "j" || (event.text == Key.DownArrow && root.showing-results);
+                let up = key == "k" || (event.text == Key.UpArrow && root.showing-results);
+                if up && event.text == Key.UpArrow && root.next-row(root.cursor, true) == root.cursor {
+                    root.focus-search();
+                    return accept;
+                }
+                if down || up { root.move-cursor(up); return accept; }
+                if event.text == Key.Return {
+                    // Not on the rows of the page before, nor twice for a key held down.
+                    if !event.repeat && root.rows-section == root.section && !picked-settling.running && root.is-picked(root.cursor) {
+                        root.take-row(root.cursor);
+                    }
+                    return accept;
+                }
+            }
             if event.text == Key.LeftArrow { root.seek(-10); return accept; }
             if event.text == Key.RightArrow { root.seek(10); return accept; }
             if event.text == Key.UpArrow { root.change-volume(5); return accept; }
@@ -2713,13 +3341,104 @@ export component MainWindow inherits Window {
             y: 0;
             width: root.width - self.x;
             height: root.classic ? root.height : root.height - root.player-height;
-            padding-left: root.classic ? 24px : 20px;
+            padding-left: root.classic ? 24px : root.terminal ? 16px : 20px;
             padding-right: self.padding-left;
-            padding-top: root.classic ? 24px : 16px;
-            padding-bottom: root.classic ? 24px : 8px;
-            spacing: root.classic ? 16px : 12px;
+            padding-top: root.classic ? 24px : root.terminal ? 10px : 16px;
+            padding-bottom: root.classic ? 24px : root.terminal ? 10px : 8px;
+            spacing: root.classic ? 16px : root.terminal ? 6px : 12px;
+
+            // The terminal's pages by their keys, and the volume.
+            if root.terminal: term-head := HorizontalLayout {
+                // The names go where they don't all fit, but for the open page's.
+                property <bool> named: names.preferred-width + root.letter * 22 <= root.width - 32px;
+
+                height: 20px;
+                spacing: 16px;
+                TermKey {
+                    key: "g";
+                    text: Tr.tr("Home").to-lowercase();
+                    label: Tr.tr("Home");
+                    active: root.showing-home;
+                    short: !term-head.named && !self.active;
+                    clicked => { root.open(Section.home); }
+                }
+                TermKey {
+                    key: "esc";
+                    text: Tr.tr("Up next").to-lowercase();
+                    label: Tr.tr("Up next");
+                    active: root.showing-up-next;
+                    short: !term-head.named && !self.active;
+                    clicked => { root.open(Section.up-next); }
+                }
+                TermKey {
+                    key: "f";
+                    text: Tr.tr("Liked").to-lowercase();
+                    label: Tr.tr("Liked");
+                    active: root.showing-liked;
+                    short: !term-head.named && !self.active;
+                    clicked => { root.open(Section.liked); }
+                }
+                if root.searching: TermKey {
+                    text: Tr.tr("Search results").to-lowercase();
+                    label: Tr.tr("Search results");
+                    active: root.showing-results;
+                    clicked => { root.open-results(0); }
+                }
+                if root.searching: TermKey {
+                    key: "×";
+                    short: true;
+                    label: Tr.tr("Close search results");
+                    clicked => { root.close-results(); }
+                }
+                if root.card-open: TermKey {
+                    max-width: root.letter * 16;
+                    text: root.card-name;
+                    active: root.showing-artist;
+                    clicked => {
+                        if !root.showing-artist {
+                            root.show-artist();
+                        }
+                    }
+                }
+                if root.card-open: TermKey {
+                    key: "×";
+                    short: true;
+                    label: Tr.tr("Close the artist");
+                    clicked => { root.shut-artist(); }
+                }
+                TermKey {
+                    key: "/";
+                    text: Tr.tr("Search").to-lowercase();
+                    label: Tr.tr("Search");
+                    active: root.field-shown;
+                    short: !term-head.named;
+                    clicked => { root.focus-search(); }
+                }
+                TermKey {
+                    key: "t";
+                    text: Tr.tr("Settings").to-lowercase();
+                    label: Tr.tr("Settings");
+                    active: root.settings;
+                    short: !term-head.named;
+                    clicked => { root.toggle-settings(); }
+                }
+                TermKey {
+                    key: "?";
+                    short: true;
+                    label: Tr.tr("Show shortcuts");
+                    clicked => { root.show-help(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                TermVolume {
+                    letter: root.letter;
+                    volume: root.volume;
+                    set-volume(volume) => { root.set-volume(volume); }
+                    toggle-mute => { root.toggle-mute(); }
+                }
+            }
 
             HorizontalLayout {
+                visible: !root.terminal;
                 // Clear of the menu's button in the corner.
                 padding-right: root.staged ? 48px : 0px;
                 spacing: 12px;
@@ -2727,10 +3446,10 @@ export component MainWindow inherits Window {
                 // The search field's place; it is drawn after the page, as it moves where the track is alone.
                 slot := Rectangle {
                     min-width: 160px;
-                    height: 36px;
+                    height: root.terminal ? 0px : 36px;
                     horizontal-stretch: 1;
                 }
-                if root.classic || (!root.showing-track && !root.is-blank(field.text)): Button {
+                if root.classic || (!root.terminal && !root.showing-track && !root.is-blank(field.text)): Button {
                     primary: true;
                     text: root.is-link(field.text) ? Tr.tr("Start radio") : Tr.tr("Search");
                     enabled: !root.is-blank(field.text);
@@ -3022,7 +3741,7 @@ export component MainWindow inherits Window {
             }
 
             // The page's name, what Drift is busy with, and what plays the whole page.
-            if !root.classic && !root.showing-track: HorizontalLayout {
+            if !root.classic && !root.terminal && !root.showing-track: HorizontalLayout {
                 height: 36px;
                 spacing: 12px;
 
@@ -3095,7 +3814,7 @@ export component MainWindow inherits Window {
                 visible: !root.showing-track;
 
                 VerticalLayout {
-                    visible: root.showing-results;
+                    visible: root.showing-results && !root.terminal;
                     spacing: 8px;
 
                     HorizontalLayout {
@@ -3228,7 +3947,7 @@ export component MainWindow inherits Window {
                 }
 
                 ScrollView {
-                    visible: root.showing-home;
+                    visible: root.showing-home && !root.terminal;
                     content-width: self.visible-width;
                     content-height: home-list.preferred-height;
 
@@ -3376,7 +4095,7 @@ export component MainWindow inherits Window {
                 }
 
                 VerticalLayout {
-                    visible: root.showing-liked;
+                    visible: root.showing-liked && !root.terminal;
                     spacing: 8px;
 
                     HorizontalLayout {
@@ -3484,7 +4203,7 @@ export component MainWindow inherits Window {
                 }
 
                 // An artist's card. The page's header has the name.
-                if root.showing-artist && root.card-open: ScrollView {
+                if root.showing-artist && root.card-open && !root.terminal: ScrollView {
                     content-width: self.visible-width;
                     content-height: card.preferred-height;
                     // Another artist's card is read from the top.
@@ -3697,7 +4416,7 @@ export component MainWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    visible: root.showing-up-next;
+                    visible: root.showing-up-next && !root.terminal;
                     spacing: 24px;
 
                     // The track playing, where there is room for it beside the list.
@@ -3825,6 +4544,272 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // The terminal: the track in a frame, the page in another beside it, or under it in a narrower window,
+                // and a line for what Drift says.
+                term := Rectangle {
+                    property <length> beside: root.wide ? 288px : 0px;
+                    property <length> lines: self.height - 26px;
+
+                    visible: root.terminal;
+
+                    if root.terminal: playing-frame := TermFrame {
+                        // A cover as large as leaves the rest its place.
+                        property <length> side: !root.wide ? 100px : min(240px, self.height - 222px);
+                        property <length> left: root.wide || !root.has-cover ? 14px : 128px;
+                        property <length> top: root.wide && root.has-cover && self.side >= 60px ? self.side + 30px : 20px;
+                        property <length> room: self.width - self.left - 14px;
+
+                        x: 0;
+                        y: 0;
+                        width: root.wide ? 270px : term.width;
+                        height: root.wide ? term.lines : 130px;
+                        name: (root.has-track ? (root.from-playlist ? (root.source != "" ? root.source : Tr.tr("From your playlist")) : Tr.tr("Radio"))
+                            : Tr.tr("The track")).to-lowercase();
+
+                        if root.has-cover && playing-frame.side >= 60px: Image {
+                            x: 14px;
+                            y: 20px;
+                            width: playing-frame.side;
+                            height: playing-frame.side;
+                            source: root.cover;
+                            image-fit: ImageFit.fill;
+                            image-rendering: ImageRendering.pixelated;
+                        }
+                        Label {
+                            x: playing-frame.left;
+                            y: playing-frame.top;
+                            width: playing-frame.room;
+                            height: 20px;
+                            text: root.track-title != "" ? root.track-title : Tr.tr("Nothing is playing");
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            x: playing-frame.left;
+                            y: playing-frame.top + 20px;
+                            width: playing-frame.room;
+                            height: 20px;
+                            ArtistLinks {
+                                x: 0;
+                                width: 100%;
+                                singers: root.singers;
+                                clicked(name) => {
+                                    root.open-artist-of(root.track-id, name);
+                                    root.show-artist();
+                                }
+                            }
+                        }
+                        seek := TermSeek {
+                            x: playing-frame.left;
+                            y: playing-frame.top + 40px;
+                            width: root.wide ? playing-frame.room : playing-frame.room - times.width - root.letter;
+                            letter: root.letter;
+                            value: root.position;
+                            maximum: max(1, root.duration);
+                            enabled: root.duration > 0;
+                            seek(seconds) => { root.seek-to(seconds); }
+                        }
+                        times := Label {
+                            x: root.wide ? playing-frame.left : playing-frame.width - 14px - self.width;
+                            y: root.wide ? playing-frame.top + 60px : playing-frame.top + 40px;
+                            width: self.preferred-width;
+                            height: 20px;
+                            text: root.clock(seek.shown) + " / " + root.clock(root.duration);
+                            color: Theme.text-muted;
+                        }
+                        // The stream's codec and bitrate.
+                        if root.wide: Label {
+                            x: times.x + times.width + root.letter;
+                            y: times.y;
+                            width: playing-frame.width - 14px - self.x;
+                            height: 20px;
+                            text: root.quality;
+                            horizontal-alignment: right;
+                            color: Theme.text-faint;
+                            overflow: elide;
+                        }
+                        // What else there is to do with the track, by the keys it is on.
+                        keys := Rectangle {
+                            property <int> across: root.wide ? 2 : 4;
+                            property <length> column: (self.width + 8px) / self.across;
+
+                            x: playing-frame.left;
+                            y: playing-frame.top + (root.wide ? 86px : 60px);
+                            width: playing-frame.room;
+                            height: root.wide ? 80px : 40px;
+
+                            TermKey {
+                                x: 0;
+                                y: 0;
+                                width: keys.column - 8px;
+                                key: "space";
+                                text: (root.playing ? Tr.tr("Pause") : Tr.tr("Play")).to-lowercase();
+                                label: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                                enabled: root.has-track;
+                                clicked => { root.toggle-pause(); }
+                            }
+                            TermKey {
+                                x: keys.column;
+                                width: keys.column - 8px;
+                                y: 0;
+                                key: "n";
+                                text: Tr.tr("Next").to-lowercase();
+                                label: Tr.tr("Next track");
+                                enabled: root.has-track;
+                                clicked => { root.next(); }
+                            }
+                            TermKey {
+                                x: root.wide ? 0px : 2 * keys.column;
+                                y: root.wide ? 20px : 0px;
+                                width: keys.column - 8px;
+                                key: "p";
+                                text: Tr.tr("back");
+                                label: Tr.tr("Previous track");
+                                enabled: root.has-previous;
+                                clicked => { root.previous(); }
+                            }
+                            TermKey {
+                                x: root.wide ? keys.column : 3 * keys.column;
+                                y: root.wide ? 20px : 0px;
+                                width: keys.column - 8px;
+                                key: "h";
+                                text: root.liked ? Tr.tr("liked") : Tr.tr("like");
+                                label: root.liked ? Tr.tr("Remove this track from Liked") : Tr.tr("Like this track");
+                                active: root.liked;
+                                enabled: root.has-track;
+                                clicked => { root.toggle-like(); }
+                            }
+                            TermKey {
+                                x: 0;
+                                y: root.wide ? 40px : 20px;
+                                width: keys.column - 8px;
+                                key: "r";
+                                text: Tr.tr("repeat");
+                                label: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track");
+                                active: root.repeat;
+                                clicked => { root.set-repeat(!root.repeat); }
+                            }
+                            // Far from Next, as a Next pressed again and again mustn't hit it.
+                            TermKey {
+                                x: root.wide ? keys.column : 3 * keys.column;
+                                y: root.wide ? 60px : 20px;
+                                width: keys.column - 8px;
+                                key: "x";
+                                text: Tr.tr("never");
+                                label: Tr.tr("Never play this track again");
+                                enabled: root.has-track;
+                                clicked => { root.dislike(); }
+                            }
+                            TermKey {
+                                x: root.wide ? 0px : 2 * keys.column;
+                                y: root.wide ? 60px : 20px;
+                                width: keys.column - 8px;
+                                key: "c";
+                                text: Tr.tr("link");
+                                label: Tr.tr("Copy a link to this track");
+                                enabled: root.share-link != "";
+                                clicked => { link.copy(); }
+                            }
+                            TermKey {
+                                x: keys.column;
+                                y: root.wide ? 40px : 20px;
+                                width: keys.column - 8px;
+                                key: "i";
+                                text: Tr.tr("mini");
+                                label: Tr.tr("Mini player");
+                                clicked => { root.shrink(); }
+                            }
+                        }
+                    }
+
+                    TermFrame {
+                        property <string> page: root.showing-home ? Tr.tr("Home").to-lowercase()
+                            : root.showing-liked ? Tr.tr("Liked").to-lowercase()
+                            : root.showing-artist ? root.card-name
+                            : root.showing-results ? Tr.tr("Search results").to-lowercase() + (root.query != "" ? ": " + root.query : "")
+                            : Tr.tr("Up next").to-lowercase();
+
+                        x: term.beside;
+                        y: root.wide ? 0px : 136px;
+                        width: term.width - self.x;
+                        height: term.lines - self.y;
+                        line: Theme.accent;
+                        name-color: Theme.accent;
+                        name: root.is-picked(root.cursor) ? self.page + " " + root.rows[root.cursor].nth + "/" + root.rows-total : self.page;
+
+                        rows-list := ListView {
+                            x: 1px;
+                            y: 20px;
+                            width: parent.width - 2px;
+                            height: max(0px, parent.height - 24px);
+                            for row[index] in root.rows: TermLine {
+                                data: row;
+                                picked: index == root.cursor;
+                                letter: root.letter;
+                                settling: rows-settling.running;
+                                timed: root.showing-up-next;
+                                source: root.source;
+                                clicked => { root.take-row(index); }
+                                first(id) => { root.play-next(id, row.index); }
+                                heart(id) => { root.like-queued(id); }
+                                cross(id) => {
+                                    if row.unlikes {
+                                        root.unlike(id);
+                                    } else {
+                                        root.remove-queued(id, row.index);
+                                    }
+                                }
+                                singer(name) => {
+                                    root.open-artist-of(row.id, name);
+                                    root.show-artist();
+                                }
+                            }
+                        }
+                    }
+
+                    // The last line: the search, or what was just done, or what Drift is busy with, or the keys.
+                    if root.terminal: HorizontalLayout {
+                        y: term.height - 20px;
+                        width: 100%;
+                        height: 20px;
+                        spacing: 16px;
+
+                        if root.field-shown: Label { text: "/"; color: Theme.accent; font-weight: 600; }
+                        if root.field-shown: Rectangle { horizontal-stretch: 1; }
+                        if !root.field-shown && link.copied: Label {
+                            text: Tr.tr("Link copied");
+                        }
+                        if !root.field-shown && root.undoing: Label {
+                            text: root.undo-text;
+                            overflow: elide;
+                        }
+                        if !root.field-shown && root.undoing: TermKey {
+                            key: "z";
+                            text: Tr.tr("Undo").to-lowercase();
+                            label: Tr.tr("Undo");
+                            clicked => {
+                                if !settling.on {
+                                    root.undo();
+                                }
+                            }
+                        }
+                        if root.status != "": Label {
+                            max-width: term.width / 2;
+                            text: root.status;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                        if !root.field-shown && !link.copied && !root.undoing && root.status == "": Label {
+                            horizontal-stretch: 1;
+                            text: "j k " + Tr.tr("pick") + "   enter " + Tr.tr("play") + "   ← → " + Tr.tr("seek") 
+                                + (root.showing-results ? "" : "   ↑ ↓ " + Tr.tr("volume"));
+                            color: Theme.text-faint;
+                            overflow: elide;
+                        }
+                        if !root.field-shown: Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+
                 // Takes the presses while the content settles. The wheel goes on to what is under it.
                 TouchArea { enabled: root.settled-page != root.page; }
             }
@@ -3832,23 +4817,24 @@ export component MainWindow inherits Window {
 
         // The search field: over the page, or where the track is alone, over that.
         field-area := TouchArea {
-            x: root.showing-track ? 40px : slot.absolute-position.x;
+            x: root.showing-track ? 40px : root.terminal ? 16px + 2 * root.letter : slot.absolute-position.x;
             // The one line moves up for what it offers in a low window.
             y: root.asking
                 ? max(root.below, min(root.height * 0.27, root.offering ? root.height - 88px - root.offers * 48px : root.height))
-                : slot.absolute-position.y;
-            width: root.asking ? min(560px, root.width * 0.58) : root.showing-track ? min(400px, root.width * 0.6) : slot.width;
-            height: root.asking ? 68px : 36px;
+                : root.terminal ? root.height - 30px : slot.absolute-position.y;
+            width: root.terminal ? root.width * (root.status != "" ? 0.5 : 1) - self.x - 16px : root.asking ? min(560px, root.width * 0.58) : root.showing-track ? min(400px, root.width * 0.6) : slot.width;
+            height: root.asking ? 68px : root.terminal ? 20px : 36px;
             visible: root.field-shown;
             opacity: root.field-shown ? 1 : 0;
 
             field := SearchField {
                 width: 100%;
                 height: 100%;
-                plain: root.classic || root.asking;
+                plain: root.classic || root.terminal || root.asking;
+                bare: root.terminal;
                 glass: root.showing-track;
                 big: root.asking;
-                font-size: !root.asking ? 15px : root.width < 860px ? 32px : 44px;
+                font-size: root.terminal ? 13px : !root.asking ? 15px : root.width < 860px ? 32px : 44px;
                 placeholder-text: root.asking ? Tr.tr("What to play?")
                     : root.classic ? Tr.tr("Playlist link or song search")
                     : Tr.tr("Search for a song or paste a link");
@@ -3864,7 +4850,7 @@ export component MainWindow inherits Window {
                     if !self.has-focus {
                         return;
                     }
-                    root.field-asked = root.showing-track;
+                    root.field-asked = root.showing-track || root.terminal;
                     if root.asking {
                         root.start-asking();
                     }
@@ -3955,7 +4941,7 @@ export component MainWindow inherits Window {
         }
 
         // The player, the same on every page.
-        if !root.classic && !root.showing-track: Rectangle {
+        if !root.classic && !root.terminal && !root.showing-track: Rectangle {
             x: 0;
             y: root.height - self.height;
             width: root.width;
@@ -4119,7 +5105,7 @@ export component MainWindow inherits Window {
         }
 
         // What can be taken back, for a few seconds, over the lists so that they don't move.
-        if root.undoing: Panel {
+        if root.undoing && !root.terminal: Panel {
             x: root.classic ? 24px : root.menu-width + 20px;
             // Where the track is alone its name is at the bottom.
             y: root.showing-track ? root.below : root.height - (root.classic ? 0px : root.player-height) - self.height - 12px;
@@ -4159,7 +5145,7 @@ export component MainWindow inherits Window {
         }
 
         // Said for a moment, above the undo bar when that is there.
-        if link.copied: Panel {
+        if link.copied && !root.terminal: Panel {
             x: (root.width - self.width) / 2;
             y: root.showing-track ? root.below + (root.undoing ? 56px : 0px)
                 : root.height - (root.classic ? 0px : root.player-height) - self.height - (root.undoing ? 68px : 12px);
@@ -4386,6 +5372,10 @@ export component MainWindow inherits Window {
                             KeyLabel { text: "Enter"; }
                             Label { text: Tr.tr("Search, or play the picked song"); }
                         }
+                        if root.terminal: Row {
+                            KeyLabel { text: "J  K"; }
+                            Label { text: Tr.tr("Next or previous row"); }
+                        }
                         Row {
                             KeyLabel { text: "Esc"; }
                             Label { text: Tr.tr("Close search results, go to Up next"); }
@@ -4510,6 +5500,11 @@ export component MainWindow inherits Window {
                                 text: Tr.tr("One line");
                                 highlighted: root.layout == WindowLayout.one-line;
                                 clicked => { root.set-layout(WindowLayout.one-line); }
+                            }
+                            Button {
+                                text: Tr.tr("Terminal");
+                                highlighted: root.terminal;
+                                clicked => { root.set-layout(WindowLayout.terminal); }
                             }
                         }
 

@@ -295,6 +295,8 @@ pub mod changed {
     pub const PICTURES: u32 = 1 << 22;
     /// The liked artists.
     pub const LIKED_ARTISTS: u32 = 1 << 23;
+    /// How often the songs of [`MOST_PLAYED`] have ([`Snapshot::plays`]).
+    pub const PLAYS: u32 = 1 << 24;
 }
 
 /// What [`Command::Undo`] would take back, for the window to say.
@@ -358,6 +360,8 @@ pub struct Snapshot {
     pub likes: Arc<Vec<Track>>,
     /// Up to [`HOME_SONGS`] of them, those played most first, of equals the newer like.
     pub most_played: Arc<Vec<Track>>,
+    /// How often each of those played.
+    pub plays: Arc<Vec<u32>>,
     /// The current track is a liked one.
     pub liked: bool,
     /// The radio plays from the liked songs.
@@ -652,6 +656,8 @@ pub struct Backend<I: Io> {
     likes: Likes,
     /// Those Home shows, as [`Likes::most_played`] last gave them.
     most_played: Arc<Vec<Track>>,
+    /// How often each of those played.
+    plays: Arc<Vec<u32>>,
     /// The liked songs lead the radio.
     likes_radio: bool,
     results: Vec<Track>,
@@ -833,6 +839,7 @@ impl<I: Io> Backend<I> {
             genre_seeds: Vec::new(),
             likes: Likes::in_memory(),
             most_played: Arc::default(),
+            plays: Arc::default(),
             likes_radio: false,
             results: Vec::new(),
             playlists: Vec::new(),
@@ -952,9 +959,14 @@ impl<I: Io> Backend<I> {
         }
     }
 
-    /// Looks whether Home's songs or their order changed.
+    /// Looks whether Home's songs, their order or their counts changed.
     fn rank_likes(&mut self) {
         let most_played = self.likes.most_played(HOME_SONGS);
+        let plays: Vec<u32> = most_played.iter().map(|track| self.likes.plays(&track.id)).collect();
+        if plays != *self.plays {
+            self.plays = Arc::new(plays);
+            self.emit(changed::PLAYS);
+        }
         if most_played != *self.most_played {
             self.most_played = Arc::new(most_played);
             self.emit(changed::MOST_PLAYED);
@@ -1226,6 +1238,7 @@ impl<I: Io> Backend<I> {
             genre: self.genre.title.clone(),
             likes: Arc::clone(self.likes.tracks()),
             most_played: Arc::clone(&self.most_played),
+            plays: Arc::clone(&self.plays),
             liked: self.likes.get(&self.current.id).is_some(),
             likes_radio: self.likes_radio,
             playlist_url: self.playlist_url.clone(),

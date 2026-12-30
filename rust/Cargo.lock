@@ -1123,6 +1123,7 @@ name = "drift-slint"
 version = "0.9.9"
 dependencies = [
  "block2 0.6.2",
+ "chrono",
  "drift-core",
  "drift-radio",
  "fontique",
