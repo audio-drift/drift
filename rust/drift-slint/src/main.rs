@@ -21,6 +21,7 @@ mod links;
 mod mpris;
 #[cfg(target_os = "macos")]
 mod nowplaying;
+mod palette;
 #[cfg(windows)]
 mod smtc;
 mod terminal;

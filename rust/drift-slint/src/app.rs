@@ -42,7 +42,7 @@ use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
     GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
-    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout, terminal,
+    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout, palette, terminal,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -76,13 +76,14 @@ impl Sides {
 
 /// The window's layout: one of [`LAYOUTS`], or the classic one for anything else.
 const LAYOUT: &str = "layout";
-const LAYOUTS: [(&str, WindowLayout); 6] = [
+const LAYOUTS: [(&str, WindowLayout); 7] = [
     ("classic", WindowLayout::Classic),
     ("spotify-like", WindowLayout::Menu),
     ("quiet", WindowLayout::Quiet),
     ("poster", WindowLayout::Poster),
     ("one-line", WindowLayout::OneLine),
     ("terminal", WindowLayout::Terminal),
+    ("palette", WindowLayout::Palette),
 ];
 
 fn layout(settings: &Settings) -> WindowLayout {
@@ -240,6 +241,9 @@ pub struct App {
     /// leaves a picture finished after another was asked for unshown.
     backdrop: RefCell<Option<(Backdrop, u32)>>,
     backdrop_generation: Cell<u64>,
+    /// The palette's lists, and the theme it shows instead of the one in use while the cursor is on it there.
+    palette: Rc<RefCell<palette::State>>,
+    looked_at: RefCell<Option<String>>,
     offer: RefCell<Offer>,
     followers: RefCell<Vec<Follower>>,
     /// What the last run's panic left, until it is reported or dismissed.
@@ -272,6 +276,8 @@ impl App {
             themes: RefCell::new(themes::list(themes::themes_dir().as_deref())),
             backdrop: RefCell::default(),
             backdrop_generation: Cell::new(0),
+            palette: Rc::default(),
+            looked_at: RefCell::default(),
             offer: RefCell::default(),
             followers: RefCell::default(),
             crash: RefCell::default(),
@@ -305,7 +311,7 @@ impl App {
     /// Hears a snapshot of the engine.
     pub fn apply(&self, view: &Snapshot) {
         if let Some(window) = self.window() {
-            copy(&window, view, false);
+            self.copy(&window, view, false);
             if view.changed(changed::COVER) && self.backdrop().0 == Backdrop::Cover {
                 self.refresh_backdrop(true);
             }
@@ -314,6 +320,12 @@ impl App {
             copy_mini(&mini, view, false);
         }
         self.tell_followers(view);
+    }
+
+    /// Copies what changed in a snapshot into the full window, `all` for everything.
+    fn copy(&self, window: &MainWindow, view: &Snapshot, all: bool) {
+        copy(window, view, all);
+        self.palette.borrow_mut().refresh(window, view, all);
     }
 
     fn tell_followers(&self, view: &Snapshot) {
@@ -359,8 +371,9 @@ impl App {
         window.set_discord(self.discord.enabled());
         window.set_crashed(self.crash.borrow().is_some());
         set_offer(&window, &self.offer.borrow());
+        self.palette.borrow_mut().reset();
         self.paint(&window);
-        copy(&window, &view, true);
+        self.copy(&window, &view, true);
         let last = self.tab.get();
         let (mut section, tab) = tab_to_reopen(last, &view);
         // Its page is gone, and the track alone is where the layout rests.
@@ -554,7 +567,9 @@ impl App {
 
     /// The full window has come up: if that is on Home, Home opens.
     fn ask_for_home(&self) {
-        if self.window().is_some_and(|window| window.get_section() == Section::Home) {
+        // The palette offers the moods and genres from its first list.
+        let palette = self.layout() == WindowLayout::Palette;
+        if self.window().is_some_and(|window| palette || window.get_section() == Section::Home) {
             self.open_home();
         }
     }
@@ -621,6 +636,7 @@ impl App {
             if let Some(window) = self.window() {
                 window.global::<Tr>().set_revision(self.revision.get());
                 terminal::list(&window, &self.engine.snapshot());
+                self.palette.borrow_mut().again(&window, &self.engine.snapshot());
             }
             if let Some(mini) = self.mini() {
                 mini.global::<Tr>().set_revision(self.revision.get());
@@ -639,7 +655,7 @@ impl App {
 
     /// The theme in use.
     fn theme(&self) -> (String, Palette) {
-        let id = self.settings.lock().string(THEME);
+        let id = self.looked_at.borrow().clone().unwrap_or_else(|| self.settings.lock().string(THEME));
         let themes = self.themes.borrow();
         themes::find(&themes, &id)
             .map_or_else(|| (themes::DEFAULT.to_owned(), Palette::default()), |t| (t.id.clone(), t.palette.clone()))
@@ -828,6 +844,8 @@ impl App {
         if layout == self.layout() {
             return;
         }
+        let palette = self.layout() == WindowLayout::Palette;
+        self.palette.borrow_mut().reset();
         let name = LAYOUTS.iter().find(|(_, known)| *known == layout).map_or("classic", |(name, _)| *name);
         self.settings.lock().set(LAYOUT, name);
         if let Some(window) = self.window() {
@@ -839,6 +857,10 @@ impl App {
             }
             let view = self.engine.snapshot();
             let (field, link) = (window.get_field_text(), view.playlist_url.as_str());
+            // The card may have gone while the palette, which has no pages, was there.
+            if window.get_section() == Section::Artist && view.artist.is_none() {
+                window.set_section(Section::UpNext);
+            }
             // The last playlist's link is in the classic layout's field, and behind a button on the others' Home.
             let classic = layout == WindowLayout::Classic;
             if classic && field.is_empty() {
@@ -846,8 +868,15 @@ impl App {
             } else if !classic && field == link {
                 window.set_field_text(SharedString::new());
             }
+            // What was typed was for the palette's list, and the palette starts with nothing.
+            if palette || layout == WindowLayout::Palette {
+                window.set_field_text(if classic { link.into() } else { SharedString::new() });
+            }
             // The covers have other sizes there.
-            copy(&window, &view, true);
+            self.copy(&window, &view, true);
+            if layout == WindowLayout::Palette {
+                self.open_home();
+            }
         }
         self.paint_windows();
     }
@@ -1123,11 +1152,21 @@ impl App {
                 terminal::list(&window, &app.engine.snapshot());
             }
         }));
+        let app = Rc::downgrade(self);
+        let seen = move || app.upgrade().map(|app| app.engine.snapshot()).unwrap_or_default();
+        let weak = Rc::downgrade(self);
+        let show_theme = move |theme| {
+            if let Some(app) = weak.upgrade() {
+                app.looked_at.replace(theme);
+                app.repaint();
+            }
+        };
+        palette::wire(window, &self.palette, Rc::new(seen), Rc::new(show_theme));
         window.on_open_liked(send(|| Command::OpenLiked));
         // On a screen of another scale the pictures are made anew, to its pixels.
         window.on_rescaled(call(|app| {
             if let Some(window) = app.window() {
-                copy(&window, &app.engine.snapshot(), true);
+                app.copy(&window, &app.engine.snapshot(), true);
             }
         }));
         window.on_choose_image(call(App::choose_image));
@@ -1393,19 +1432,19 @@ fn resync<T: Clone + PartialEq + 'static>(list: &ModelRc<T>, rows: impl FnOnce(&
 }
 
 /// The cover as a picture this many pixels a side.
-fn picture(cover: &Cover, side: u32) -> slint::Image {
+pub fn picture(cover: &Cover, side: u32) -> slint::Image {
     let cover = scaled(cover, side);
     image(&cover.rgba, cover.side, cover.side)
 }
 
 /// How many of the screen's pixels a `side` of the window's is.
-fn pixels(window: &slint::Window, side: f32) -> u32 {
+pub fn pixels(window: &slint::Window, side: f32) -> u32 {
     (side * window.scale_factor()).round() as u32
 }
 
 /// The song's small cover, if there is one: the picture `drawn` for it before, as a picture only equals itself,
 /// or a new one of this many pixels a side.
-fn small_cover(
+pub fn small_cover(
     view: &Snapshot,
     id: &str,
     drawn: &HashMap<SharedString, slint::Image>,
@@ -1659,7 +1698,7 @@ fn waits(status: &str) -> bool {
 }
 
 /// The link C copies, or nothing for a file, which has none.
-fn link_to_share(track: &Track) -> String {
+pub fn link_to_share(track: &Track) -> String {
     if is_video_id(&track.id) { share_link(&track.id) } else { String::new() }
 }
 
@@ -5275,5 +5314,509 @@ mod tests {
         drop(uninstall());
         drop(app);
         events.run();
+    }
+
+    /// The Palette layout, and how it hears of another snapshot.
+    struct Palettes {
+        screen: Screen<MainWindow>,
+        state: Rc<RefCell<palette::State>>,
+        seen: Rc<RefCell<Arc<Snapshot>>>,
+    }
+
+    impl Palettes {
+        fn new(view: Snapshot) -> Self {
+            let screen = Screen::laid_out(WindowLayout::Palette);
+            let (window, heard) = (&screen.window, &screen.heard);
+            hear_artists(&screen);
+            window.on_toggle_pause(says(heard, "pause"));
+            window.on_next(says(heard, "next"));
+            window.on_dislike(says(heard, "dislike"));
+            window.on_open_home(says(heard, "home"));
+            window.on_open_liked(says(heard, "open liked"));
+            window.on_play_genre(tells(heard, "genre"));
+            window.on_play_similar(tells(heard, "similar"));
+            window.on_play_playlist(tells(heard, "playlist"));
+            window.on_change_volume(tells(heard, "volume"));
+            window.on_seek(tells(heard, "seek"));
+            window.on_unlike(tells(heard, "unlike"));
+            window.on_submit(tells(heard, "submit"));
+            window.on_set_repeat(tells(heard, "repeat"));
+            window.on_pick_theme(tells(heard, "theme"));
+            window.on_is_blank(|text| text.trim().is_empty());
+            window.on_is_link(|text| is_link(&text));
+            let theme = |id: &str| ThemeCard { id: id.into(), name: id.to_uppercase().into(), ..ThemeCard::default() };
+            window.set_themes(model(vec![theme("one"), theme("two"), theme("three")]));
+            window.set_current_theme("two".into());
+            let state = Rc::new(RefCell::new(palette::State::default()));
+            let seen = Rc::new(RefCell::new(Arc::new(view)));
+            let (now, looks) = (Rc::clone(&seen), tells::<String>(heard, "look"));
+            let show = move |theme: Option<String>| looks(theme.unwrap_or_else(|| "away".into()));
+            palette::wire(window, &state, Rc::new(move || Arc::clone(&now.borrow())), Rc::new(show));
+            let made = Self { screen, state, seen };
+            let view = Arc::clone(&made.seen.borrow());
+            copy(&made.screen.window, &view, true);
+            made.state.borrow_mut().refresh(&made.screen.window, &view, true);
+            made.screen.settle();
+            made.screen.heard.take();
+            made
+        }
+
+        fn tell(&self, view: Snapshot) {
+            let view = Arc::new(view);
+            self.seen.replace(Arc::clone(&view));
+            self.screen.hear(&view);
+            self.state.borrow_mut().refresh(&self.screen.window, &view, false);
+        }
+
+        fn picked(&self) -> String {
+            let window = &self.screen.window;
+            let row = window.get_palette_rows().row_data(index(window.get_palette_cursor()));
+            row.map_or_else(String::new, |row| row.title.into())
+        }
+
+        fn titles(&self) -> Vec<String> {
+            self.screen.window.get_palette_rows().iter().map(|row| row.title.into()).collect()
+        }
+
+        fn write(&self, text: &str) {
+            text.chars().for_each(|c| _ = self.screen.key(c.to_string()));
+            assert_eq!(self.screen.window.get_field_text(), text);
+        }
+
+        /// Goes to the row of this name and presses Enter there, once that counts.
+        fn enter(&self, title: &str) -> String {
+            for _ in 0..self.titles().len() {
+                if self.picked() == title {
+                    self.screen.wait(301);
+                    return self.screen.key(Key::Return);
+                }
+                self.screen.key(Key::DownArrow);
+            }
+            panic!("no {title} in {:?}", self.titles());
+        }
+
+        fn crumb(&self) -> SharedString {
+            self.screen.window.get_palette_crumb()
+        }
+    }
+
+    #[test]
+    fn the_palette_goes_into_its_lists_and_back() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        assert_eq!(palette.picked(), "Song x");
+        // Up goes round to the last row, Down back.
+        screen.key(Key::UpArrow);
+        assert_eq!(palette.picked(), "Mini player");
+        screen.key(Key::DownArrow);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("Song x", "play 0"));
+        // The second press of a double Enter isn't for the next song.
+        assert_eq!(screen.key(Key::Return), "");
+
+        assert_eq!(palette.enter("Moods and genres"), "home");
+        assert_eq!((palette.crumb().as_str(), palette.titles()), ("Moods and genres", vec!["Chill".to_owned()]));
+        // Esc goes back to the row it came from, and so does Backspace.
+        screen.key(Key::Escape);
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Moods and genres"));
+        palette.enter("Moods and genres");
+        screen.key(Key::Backspace);
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Moods and genres"));
+        palette.enter("Moods and genres");
+        // What is played leads back to the first list.
+        assert_eq!(palette.enter("Chill"), "genre 7");
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Song x"));
+        // There Esc clears the field, then opens the mini player, and held down does neither again.
+        palette.write("abc");
+        assert_eq!((screen.hold(Key::Escape).as_str(), screen.window.get_field_text().as_str()), ("", ""));
+        assert_eq!(screen.key(Key::Escape), "shrink");
+    }
+
+    #[test]
+    fn the_palette_answers_what_is_typed() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        // Drift's own songs at once, a liked one as such, then the search.
+        palette.write("song");
+        let songs = ["Songs", "Song c", "Song b", "Song d", "Song x", "Song y", "Search YouTube Music"];
+        assert_eq!(palette.titles(), songs);
+        assert_eq!(screen.key(Key::Return), "liked c");
+        assert_eq!(screen.window.get_field_text(), "");
+        // Letters are text here, whatever they do elsewhere, and a space within it too.
+        palette.write("theme n");
+        assert_eq!(palette.titles(), ["Search YouTube Music"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "submit theme n");
+        assert_eq!((palette.crumb().as_str(), palette.titles()), ("Search results", vec!["Searching…".to_owned()]));
+
+        // The answers come in any order, and the cursor waits on the first until it is moved.
+        let answer = |results: &str| Snapshot {
+            query: "theme n".into(),
+            results: named(results),
+            playlists: Arc::new(vec![drift_core::Playlist { title: "Mix".into(), ..drift_core::Playlist::default() }]),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        palette.tell(answer(""));
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("theme n", "Radio from all of them"));
+        palette.tell(answer("rs"));
+        assert_eq!(palette.picked(), "Song r");
+        // The field narrows the results down.
+        palette.write("mix");
+        assert_eq!(palette.titles(), ["Playlists", "Mix"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "playlist 0");
+        // A link starts at once.
+        palette.write("https://music.youtube.com/playlist?list=PLx");
+        assert_eq!(palette.titles(), ["Start radio"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "submit https://music.youtube.com/playlist?list=PLx");
+        assert_eq!(palette.crumb(), "");
+        // Another search has nothing of the last one's while it is asked.
+        palette.write("other");
+        palette.enter("Search YouTube Music");
+        assert_eq!(palette.titles(), ["Searching…"]);
+        // One of the three searches is in, without a find.
+        palette.tell(Snapshot { changed: changed::RESULTS, ..listened() });
+        assert_eq!(palette.titles(), ["Searching…"]);
+        palette.tell(Snapshot { status: "Nothing found.".into(), changed: changed::STATUS, ..listened() });
+        assert_eq!(palette.titles(), ["Nothing found."]);
+    }
+
+    #[test]
+    fn the_palette_has_more_to_do_with_a_song() {
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let songs = |ids: &[&str]| Arc::new(ids.iter().map(|id| Track::new(*id, *id, "One, Two")).collect::<Vec<_>>());
+        let view = Snapshot { upcoming: songs(&ids), ..listened() };
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        screen.key(Key::DownArrow);
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "bbbbbbbbbbb");
+        let all =
+            ["Play", "Play next", "Like this track", "One", "Two", "Copy a link to this track", "Remove from Up next"];
+        assert_eq!(palette.titles(), all);
+        // The queue goes on meanwhile: the song is known by its id, not its place.
+        palette.tell(Snapshot { upcoming: songs(&ids[1..]), changed: changed::UPCOMING, ..view.clone() });
+        assert!(!palette.titles().contains(&"Play next".to_owned()));
+        assert_eq!(palette.enter("Play"), "play 0");
+        screen.wait(301);
+        screen.key(Key::Tab);
+        assert_eq!(
+            (palette.crumb().as_str(), palette.enter("Remove from Up next").as_str()),
+            ("bbbbbbbbbbb", "cross bbbbbbbbbbb")
+        );
+        assert_eq!(palette.crumb(), "");
+        // Gone from Up next, there is nothing to be done with it.
+        screen.wait(301);
+        screen.key(Key::Tab);
+        palette.tell(Snapshot { upcoming: songs(&ids[2..]), changed: changed::UPCOMING, ..view });
+        assert_eq!(
+            (palette.crumb().as_str(), palette.picked().as_str(), screen.key(Key::Return).as_str()),
+            ("", "ccccccccccc", "")
+        );
+        // The mouse has it too.
+        screen.wait(301);
+        screen.click_on("What else to do with the song");
+        assert_eq!(palette.crumb(), "ccccccccccc");
+        screen.wait(301);
+        screen.click_on("Back");
+        assert_eq!(palette.crumb(), "");
+        // A command has nothing more.
+        palette.write("volume");
+        assert_eq!(palette.picked(), "Volume");
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_opens_one_artist_after_another() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        palette.tell(Snapshot {
+            liked_artists: card("x").artist.map(|a| Arc::new(a.similar.clone())).unwrap_or_default(),
+            changed: changed::LIKED_ARTISTS,
+            ..listened()
+        });
+        palette.enter("Liked");
+        let first = palette.titles()[2].clone();
+        let heard = palette.enter(&first);
+        assert!(heard.starts_with("artist "), "{heard}");
+        // The card of the artist before isn't this one's.
+        palette.tell(Snapshot { changed: changed::POSITION, ..card("Before") });
+        assert_eq!(palette.titles(), ["Loading…"]);
+        palette.tell(Snapshot { changed: changed::ARTIST, ..card("First") });
+        let other = palette.titles().last().cloned().expect("a similar artist");
+        assert!(palette.enter(&other).starts_with("artist "));
+        // Back on the first one, whose card has to be asked for again.
+        assert_eq!(screen.key(Key::Escape), heard);
+        assert_eq!((palette.crumb().as_str(), palette.titles()), (first.as_str(), vec!["Loading…".to_owned()]));
+        // It can't be loaded.
+        palette.tell(Snapshot { changed: changed::ARTIST, ..listened() });
+        assert_eq!(palette.crumb(), "Liked");
+    }
+
+    #[test]
+    fn the_palette_s_cursor_stays_where_a_list_put_it() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        let later = |bits: u32| {
+            palette.tell(Snapshot { playing: false, changed: bits, ..listened() });
+            screen.wait(301);
+        };
+        palette.enter("Settings");
+        palette.enter("Theme");
+        later(changed::PLAYING);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("TWO", "theme two"));
+        later(changed::ROW_COVERS);
+        assert_eq!(palette.picked(), "Theme");
+        palette.enter("Layout");
+        later(changed::PLAYING);
+        assert_eq!(palette.picked(), "Palette");
+        screen.key(Key::Escape);
+        screen.key(Key::Escape);
+        later(changed::ROW_COVERS);
+        assert_eq!(palette.picked(), "Settings");
+        // Of a song that is there twice it is the same one.
+        palette.tell(Snapshot { upcoming: named("xyzy"), changed: changed::UPCOMING, ..listened() });
+        palette.enter("Up next");
+        "123".chars().for_each(|_| _ = screen.key(Key::DownArrow));
+        screen.wait(301);
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "Song y");
+        screen.key(Key::Escape);
+        assert_eq!(screen.window.get_palette_cursor(), 3);
+    }
+
+    #[test]
+    fn the_palette_follows_a_song_under_an_artist_s_card() {
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let songs = |ids: &[&str]| Arc::new(ids.iter().map(|id| Track::new(*id, *id, "One")).collect::<Vec<_>>());
+        let view = Snapshot { upcoming: songs(&ids), ..listened() };
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        let queue = |ids: &[&str]| {
+            palette.tell(Snapshot { upcoming: songs(ids), changed: changed::UPCOMING, ..view.clone() });
+        };
+        screen.key(Key::DownArrow);
+        screen.key(Key::Tab);
+        palette.enter("One");
+        queue(&ids[1..]);
+        screen.key(Key::Escape);
+        assert_eq!((palette.crumb().as_str(), palette.enter("Play").as_str()), ("bbbbbbbbbbb", "play 0"));
+        // Once it has left Up next, the way back goes past it.
+        screen.wait(301);
+        screen.key(Key::Tab);
+        palette.enter("One");
+        queue(&ids[2..]);
+        assert_eq!(palette.crumb(), "One");
+        screen.key(Key::Escape);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_tells_of_what_failed() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        // A similar artist: the card before isn't asked for again, which would take the error away.
+        let artist = |name: &str| Snapshot { changed: changed::ARTIST, ..card(name) };
+        let artists = card("x").artist.map(|artist| Arc::new(artist.similar.clone())).unwrap_or_default();
+        palette.tell(Snapshot { liked_artists: artists, changed: changed::LIKED_ARTISTS, ..listened() });
+        palette.enter("Liked");
+        palette.enter(&palette.titles()[2].clone());
+        palette.tell(artist("First"));
+        palette.enter(palette.titles().last().expect("a similar artist"));
+        let failed = changed::ARTIST | changed::ERROR;
+        palette.tell(Snapshot { error: "No page".into(), changed: failed, ..listened() });
+        assert_eq!((palette.crumb().as_str(), screen.heard.take().len()), ("Liked", 0));
+        screen.key(Key::Escape);
+        // A search can be asked for again, from the same place.
+        palette.write("theme n");
+        palette.enter("Search YouTube Music");
+        let error = Snapshot { query: "theme n".into(), error: "No net".into(), changed: changed::ERROR, ..listened() };
+        palette.tell(error);
+        assert_eq!(palette.enter("Search YouTube Music"), "submit theme n");
+        assert_eq!(palette.titles(), ["Searching…"]);
+        screen.key(Key::Escape);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_s_volume_is_set_with_the_mouse() {
+        let palette = Palettes::new(Snapshot { volume: 70, ..listened() });
+        let screen = &palette.screen;
+        screen.window.on_set_volume(tells(&screen.heard, "set"));
+        palette.write("volume");
+        screen.wait(301);
+        let row = screen.find("Volume").expect("the row");
+        let heard: Vec<String> = (380..560)
+            .step_by(20)
+            .map(|x| screen.click(x as f32, row.center().y))
+            .filter(|h| h.contains("set"))
+            .collect();
+        assert!(heard.len() > 3, "{heard:?} {:?}", screen.read());
+    }
+
+    #[test]
+    fn the_palette_shows_a_theme_before_it_is_picked() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        palette.write("theme");
+        screen.wait(301);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("Theme", ""));
+        // On the one in use, and nothing is shown until the cursor moves.
+        assert_eq!(palette.picked(), "TWO");
+        assert_eq!(screen.key(Key::DownArrow), "look three");
+        assert_eq!(screen.key(Key::UpArrow), "look away");
+        assert_eq!(screen.key(Key::UpArrow), "look one");
+        // Left, the one in use is back.
+        assert_eq!(screen.key(Key::Escape), "look away");
+        palette.enter("Settings");
+        palette.enter("Theme");
+        assert_eq!(screen.key(Key::DownArrow), "look three");
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "theme three, look away");
+        assert_eq!(palette.crumb(), "Settings");
+    }
+
+    #[test]
+    fn the_palette_s_other_keys_wait_for_an_empty_field() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        assert_eq!(screen.key(" "), "pause");
+        assert_eq!(screen.hold(" "), "pause");
+        assert_eq!(
+            (screen.key(Key::RightArrow).as_str(), screen.key(Key::LeftArrow).as_str()),
+            ("seek 10", "seek -10")
+        );
+        palette.write("a b");
+        assert_eq!(screen.key(Key::LeftArrow), "");
+        screen.key(Key::Escape);
+        // On the volume the arrows set it, and Enter leaves it.
+        palette.write("volume");
+        assert_eq!((screen.key(Key::RightArrow).as_str(), screen.key(Key::Return).as_str()), ("volume 5", ""));
+        screen.key(Key::Escape);
+        // Next can be pressed again and again, what bans a track can't.
+        assert_eq!((palette.enter("Next track").as_str(), screen.key(Key::Return).as_str()), ("next", "next"));
+        assert_eq!(
+            (palette.enter("Never play this track again").as_str(), screen.key(Key::Return).as_str()),
+            ("dislike", "")
+        );
+        assert_eq!(palette.enter("Repeat this track"), "repeat true");
+
+        // A panel has its keys, and the field has them again after it.
+        palette.enter("Settings");
+        palette.enter("Keyboard shortcuts");
+        screen.settle();
+        assert!(screen.window.get_help());
+        assert_eq!(screen.key("n"), "next");
+        assert_eq!(screen.key(Key::Return), "");
+        screen.key(Key::Escape);
+        screen.settle();
+        assert!(!screen.window.get_help());
+        palette.write("n");
+        // The mini player's keys open what they do elsewhere.
+        screen.window.invoke_open_from_mini("f".into());
+        screen.settle();
+        assert_eq!((palette.crumb().as_str(), screen.heard.take().join(", ").as_str()), ("Liked", "open liked"));
+        screen.window.invoke_open_from_mini("".into());
+        screen.settle();
+        palette.write("b");
+    }
+
+    #[test]
+    fn the_palette_s_rows_take_no_press_as_they_move() {
+        let view = listened();
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        assert_eq!(screen.click_on("Song y, Artist"), "play 1");
+        palette.tell(Snapshot { upcoming: named("yzw"), changed: changed::UPCOMING, ..view.clone() });
+        assert_eq!(screen.click_on("Song z, Artist"), "");
+        screen.wait(301);
+        assert_eq!(screen.click_on("Song z, Artist"), "play 1");
+        // The cursor stays on its song.
+        screen.wait(301);
+        palette.enter("Up next");
+        screen.key(Key::DownArrow);
+        assert_eq!(palette.picked(), "Song z");
+        palette.tell(Snapshot { upcoming: named("wvz"), changed: changed::UPCOMING, ..view.clone() });
+        assert_eq!(palette.picked(), "Song z");
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "play 2");
+        // A long list follows the cursor.
+        let many: String = ('a'..='z').collect();
+        palette.tell(Snapshot { upcoming: named(&many), changed: changed::UPCOMING, ..view });
+        palette.enter("Up next");
+        screen.key(Key::UpArrow);
+        assert_eq!(palette.picked(), "Song z");
+        assert!(screen.find("Song z, Artist").is_some_and(|row| row.max_y() <= 560.0 - 66.0), "{:?}", screen.read());
+    }
+
+    #[test]
+    fn the_palette_fits_a_small_window() {
+        let palette = Palettes::new(listened());
+        for language in ["en", "ru"] {
+            for width in [600, 1000] {
+                let window = &palette.screen.window;
+                translated(&window.global::<Tr>(), language);
+                window.window().set_size(PhysicalSize::new(width, 440));
+                palette.state.borrow_mut().again(window, &listened());
+                palette.screen.settle();
+                let read = palette.screen.read();
+                assert!(
+                    read.iter().all(|(_, place)| place.min_x() >= 0.0 && place.max_x() <= width as f32),
+                    "{read:?}"
+                );
+                let row = palette.screen.find("Song x, Artist").expect("the first song");
+                assert!(row.width() <= 760.0 && (row.center().x - width as f32 / 2.0).abs() < 1.0, "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_looks_at_a_theme_and_changes_to_the_palette_and_back() {
+        let _platform = OffScreen::start();
+        let app = demo();
+        app.show_full();
+        let window = app.window().expect("the window");
+        window.set_field_text("typed".into());
+        window.invoke_set_layout(WindowLayout::Palette);
+        assert_eq!((app.layout(), window.get_field_text().as_str()), (WindowLayout::Palette, ""));
+        assert!(window.get_palette_rows().row_count() > 5);
+        let used = app.theme().0;
+        let rows = || window.get_palette_rows().iter().map(|row| row.title.to_string()).collect::<Vec<_>>();
+        let take = |title: &str| {
+            let at = rows().iter().position(|row| row == title).unwrap_or_else(|| panic!("{title}: {:?}", rows()));
+            window.invoke_palette_take(at as i32);
+        };
+        take("Settings");
+        take("Theme");
+        window.invoke_palette_move(false);
+        let shown = app.theme().0;
+        assert_ne!(shown, used);
+        assert_eq!(app.settings.lock().string(THEME), "");
+        window.invoke_palette_back();
+        assert_eq!(app.theme().0, used);
+        // Kept, once Enter was pressed on it.
+        take("Theme");
+        window.invoke_palette_move(false);
+        window.invoke_palette_take(window.get_palette_cursor());
+        assert_eq!((app.theme().0, app.settings.lock().string(THEME)), (shown.clone(), shown));
+        // Another layout has none of the palette's lists.
+        take("Layout");
+        take("Classic");
+        assert_eq!(app.layout(), WindowLayout::Classic);
+        // A page whose card has gone meanwhile isn't there afterwards.
+        window.set_section(Section::Artist);
+        window.invoke_set_layout(WindowLayout::Palette);
+        assert_eq!(window.get_palette_crumb(), "");
+        window.invoke_set_layout(WindowLayout::Menu);
+        assert_eq!(window.get_section(), Section::UpNext);
+        uninstall();
+    }
+
+    #[test]
+    fn every_layout_has_its_name_in_the_palette() {
+        let named = palette::NAMES.map(|(_, layout)| layout);
+        assert_eq!(named, LAYOUTS.map(|(_, layout)| layout));
     }
 }
