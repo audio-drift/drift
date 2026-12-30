@@ -37,7 +37,7 @@ fn epoch() -> NaiveDateTime {
 
 /// When the track playing began, had it played without a pause, in seconds since [`epoch`]; [`NEVER`] if it is paused
 /// or repeats, as then nobody knows when the next one starts. Stays what it was `before` as long as that is about right.
-fn started(view: &Snapshot, before: i32, now: NaiveDateTime) -> i32 {
+pub fn started(view: &Snapshot, before: i32, now: NaiveDateTime) -> i32 {
     if !view.playing || view.repeat {
         return NEVER;
     }
@@ -49,7 +49,7 @@ fn started(view: &Snapshot, before: i32, now: NaiveDateTime) -> i32 {
 }
 
 /// "21:47" for each song in Up next, as far as the lengths of those before it are known.
-fn start_times(view: &Snapshot, started: i32) -> Vec<SharedString> {
+pub fn start_times(view: &Snapshot, started: i32) -> Vec<SharedString> {
     let duration = if view.duration > 0 { view.duration as f64 } else { view.current.duration };
     let mut at = (started != NEVER && duration > 0.0).then(|| f64::from(started) + duration);
     let time = |track: &Track| {
@@ -260,7 +260,7 @@ fn lead(rows: &mut [TermRow]) {
     }
 }
 
-fn at(index: usize) -> i32 {
+pub fn at(index: usize) -> i32 {
     i32::try_from(index).unwrap_or(i32::MAX)
 }
 
@@ -303,7 +303,7 @@ pub fn refresh(window: &MainWindow, view: &Snapshot, all: bool) {
     }
 }
 
-fn now() -> NaiveDateTime {
+pub fn now() -> NaiveDateTime {
     Local::now().naive_local()
 }
 
