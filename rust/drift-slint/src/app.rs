@@ -21,7 +21,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
-use drift_radio::backdrop::{self, Picture};
+use drift_radio::backdrop::{self, Frost, Picture};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, PHOTO, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
@@ -41,8 +41,9 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine, Section, Shortcuts,
-    Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout, palette, terminal,
+    GenreButton, GenreSection, Glass, GlassPlace, HomeSong, LikedRow, MainWindow, MiniWindow, Mute, PosterLine,
+    Section, Shortcuts, Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout, glass, palette,
+    terminal,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -76,7 +77,7 @@ impl Sides {
 
 /// The window's layout: one of [`LAYOUTS`], or the classic one for anything else.
 const LAYOUT: &str = "layout";
-const LAYOUTS: [(&str, WindowLayout); 7] = [
+const LAYOUTS: [(&str, WindowLayout); 8] = [
     ("classic", WindowLayout::Classic),
     ("spotify-like", WindowLayout::Menu),
     ("quiet", WindowLayout::Quiet),
@@ -84,6 +85,7 @@ const LAYOUTS: [(&str, WindowLayout); 7] = [
     ("one-line", WindowLayout::OneLine),
     ("terminal", WindowLayout::Terminal),
     ("palette", WindowLayout::Palette),
+    ("glass", WindowLayout::Glass),
 ];
 
 fn layout(settings: &Settings) -> WindowLayout {
@@ -241,6 +243,8 @@ pub struct App {
     /// leaves a picture finished after another was asked for unshown.
     backdrop: RefCell<Option<(Backdrop, u32)>>,
     backdrop_generation: Cell<u64>,
+    /// The background picture as the Glass layout's panels show it.
+    frost: Rc<RefCell<Option<Frost>>>,
     /// The palette's lists, and the theme it shows instead of the one in use while the cursor is on it there.
     palette: Rc<RefCell<palette::State>>,
     looked_at: RefCell<Option<String>>,
@@ -276,6 +280,7 @@ impl App {
             themes: RefCell::new(themes::list(themes::themes_dir().as_deref())),
             backdrop: RefCell::default(),
             backdrop_generation: Cell::new(0),
+            frost: Rc::default(),
             palette: Rc::default(),
             looked_at: RefCell::default(),
             offer: RefCell::default(),
@@ -623,6 +628,7 @@ impl App {
                 app.full_was.take();
                 app.engine.send(Command::RowCovers(false));
                 app.backdrop.take();
+                app.frost.take();
             });
             trim();
         });
@@ -664,6 +670,7 @@ impl App {
     /// The background in use, its blur and its dimming in percent: the theme's unless the user chose.
     fn backdrop(&self) -> (Backdrop, u32, u32) {
         let (_, palette) = self.theme();
+        let glass = self.layout() == WindowLayout::Glass;
         let settings = self.settings.lock();
         let backdrop = match settings.string(BACKGROUND).as_str() {
             "none" => Backdrop::None,
@@ -672,6 +679,8 @@ impl App {
                 path if path.is_empty() => Backdrop::None,
                 path => Backdrop::Image(PathBuf::from(path)),
             },
+            // Glass needs something behind it.
+            _ if palette.backdrop == Backdrop::None && glass => Backdrop::Cover,
             _ => palette.backdrop,
         };
         let percent = |key: &str, max: i64, theirs: u32| {
@@ -708,6 +717,7 @@ impl App {
         theme.set_background(color(palette.background));
         theme.set_card(color(palette.surface));
         theme.set_control(color(palette.control));
+        theme.set_tip(color(palette.control));
         theme.set_control_hover(color(palette.control_hover));
         theme.set_text(color(palette.text));
         theme.set_text_muted(color(palette.text_muted.unwrap_or(themes::fade(palette.text, 0.65))));
@@ -739,6 +749,18 @@ impl App {
     fn paint(&self, window: &MainWindow) {
         let theme = window.global::<Theme>();
         self.fill_theme(&theme);
+        if self.layout() == WindowLayout::Glass {
+            // The picture shows through what lies on the page too.
+            let palette = self.theme().1;
+            let text = palette.text;
+            theme.set_card(color(themes::fade(text, 0.07)));
+            theme.set_control(color(themes::fade(text, 0.12)));
+            theme.set_control_hover(color(themes::fade(text, 0.18)));
+            // Round as its panels are, unless the theme or the system says otherwise.
+            if palette.radius.is_none() && self.look.get().radius > 0 {
+                theme.set_radius(self.look.get().radius.max(12) as f32);
+            }
+        }
 
         let cards: Vec<ThemeCard> = self
             .themes
@@ -788,7 +810,7 @@ impl App {
         window.set_background_error(SharedString::new());
         let work: Box<dyn FnOnce() -> Result<Picture, String> + Send> = match backdrop {
             Backdrop::None => {
-                clear_backdrop(&window);
+                self.clear_backdrop(&window);
                 return;
             }
             Backdrop::Cover => match self.engine.snapshot().cover.clone() {
@@ -796,7 +818,7 @@ impl App {
                     Box::new(move || backdrop::from_cover(&cover, blur).ok_or_else(|| "a broken cover".to_owned()))
                 }
                 None => {
-                    clear_backdrop(&window);
+                    self.clear_backdrop(&window);
                     return;
                 }
             },
@@ -808,27 +830,42 @@ impl App {
             }),
         };
         std::thread::spawn(move || {
-            let picture = work();
+            let picture = work().map(|picture| (backdrop::frost(&picture), picture));
             post(move |app| app.show_backdrop(generation, picture));
         });
     }
 
-    fn show_backdrop(&self, generation: u64, picture: Result<Picture, String>) {
+    fn show_backdrop(&self, generation: u64, picture: Result<(Option<Frost>, Picture), String>) {
         if generation != self.backdrop_generation.get() {
             return;
         }
         let Some(window) = self.window() else { return };
         match picture {
-            Ok(picture) => {
+            Ok((frost, picture)) => {
+                self.set_frost(&window, frost);
                 let theme = window.global::<Theme>();
                 theme.set_backdrop(image(&picture.rgba, picture.width, picture.height));
                 theme.set_has_backdrop(true);
             }
             Err(e) => {
-                clear_backdrop(&window);
+                self.clear_backdrop(&window);
                 window.set_background_error(arg(&self.i18n.tr("Can't open the picture: %1"), &[&e]).into());
             }
         }
+    }
+
+    fn clear_backdrop(&self, window: &MainWindow) {
+        self.set_frost(window, None);
+        let theme = window.global::<Theme>();
+        theme.set_has_backdrop(false);
+        theme.set_backdrop(slint::Image::default());
+    }
+
+    /// What the panels of glass are made of from now on.
+    fn set_frost(&self, window: &MainWindow, frost: Option<Frost>) {
+        *self.frost.borrow_mut() = frost;
+        let glass = window.global::<Glass>();
+        glass.set_revision(glass.get_revision().wrapping_add(1));
     }
 
     fn layout(&self) -> WindowLayout {
@@ -878,7 +915,8 @@ impl App {
                 self.open_home();
             }
         }
-        self.paint_windows();
+        // The theme's background is another one in the Glass layout.
+        self.repaint();
     }
 
     /// The theme picked in Settings.
@@ -1075,6 +1113,7 @@ impl App {
 
     fn wire(self: &Rc<Self>, window: &MainWindow) {
         wire_player!(self, window);
+        wire_glass(window, self.frost.clone());
         // Not from inside the window's own callback.
         window.on_shrink(|| slint::Timer::single_shot(Duration::ZERO, || with_app(App::shrink)));
         window.on_is_link(|text| is_link(&text) || !video_link_id(&text).is_empty());
@@ -1364,10 +1403,38 @@ fn image(rgba: &[u8], width: u32, height: u32) -> slint::Image {
     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(rgba, width, height))
 }
 
-fn clear_backdrop(window: &MainWindow) {
-    let theme = window.global::<Theme>();
-    theme.set_has_backdrop(false);
-    theme.set_backdrop(slint::Image::default());
+/// Draws the panels of the Glass layout, over what `frost` has then.
+fn wire_glass(window: &MainWindow, frost: Rc<RefCell<Option<Frost>>>) {
+    // The last ones, as Slint asks again whenever something a panel's place is made of was set, though to the same.
+    type Drawn = ((GlassPlace, slint::Color, f32, bool, i32), slint::Image);
+    let drawn: RefCell<Vec<Drawn>> = RefCell::default();
+    window.global::<Glass>().on_pane(move |place, background, dim, light, revision| {
+        let asked = (place.clone(), background, dim, light, revision);
+        let mut drawn = drawn.borrow_mut();
+        if let Some((_, picture)) = drawn.iter().find(|(known, _)| *known == asked) {
+            return picture.clone();
+        }
+        let pane = glass::Pane {
+            x: place.x,
+            y: place.y,
+            width: place.width,
+            height: place.height,
+            window: (place.window_width, place.window_height),
+            radius: place.radius,
+            margin: place.margin,
+            scale: place.scale,
+        };
+        let background = [background.red(), background.green(), background.blue()].map(f32::from);
+        let tint = glass::Tint { background, dim, light };
+        let picture = slint::Image::from_rgba8_premultiplied(glass::picture(frost.borrow().as_ref(), pane, tint));
+        // None made of the picture before, and no more than show at once.
+        drawn.retain(|(known, _)| known.4 == revision);
+        if drawn.len() >= 5 {
+            drawn.remove(0);
+        }
+        drawn.push((asked, picture.clone()));
+        picture
+    });
 }
 
 /// A file a background can be made of, by its extension.
@@ -3834,6 +3901,12 @@ mod tests {
             named.unwrap_or_else(|| panic!("no {name} in the menu")).1
         }
 
+        /// The Glass layout's menu at the side, inside its panel.
+        fn in_glass(&self, name: &str) -> LogicalRect {
+            let named = self.read().into_iter().rfind(|(label, place)| label == name && place.min_x() == 24.0);
+            named.unwrap_or_else(|| panic!("no {name} in the glass' menu")).1
+        }
+
         /// The middle of it.
         fn spot(&self, name: &str) -> (f32, f32) {
             let middle = self.find(name).unwrap_or_else(|| panic!("no {name}")).center();
@@ -5818,5 +5891,168 @@ mod tests {
     fn every_layout_has_its_name_in_the_palette() {
         let named = palette::NAMES.map(|(_, layout)| layout);
         assert_eq!(named, LAYOUTS.map(|(_, layout)| layout));
+    }
+
+    /// The Glass layout on Up next, with a track of 200 seconds and nothing but the theme's colour behind its panels.
+    fn glazed(width: u32, height: u32) -> Screen<MainWindow> {
+        let screen = alone(WindowLayout::Glass);
+        for (name, set) in [("next", MainWindow::on_next as fn(&MainWindow, _)), ("like", MainWindow::on_toggle_like)] {
+            set(&screen.window, says(&screen.heard, name));
+        }
+        screen.window.on_dislike(says(&screen.heard, "dislike"));
+        wire_glass(&screen.window, Rc::default());
+        screen.window.window().set_size(PhysicalSize::new(width, height));
+        screen.window.set_volume(50);
+        screen.show(Section::UpNext);
+        screen
+    }
+
+    #[test]
+    fn the_glass_has_its_menu_and_player_at_any_width() {
+        for (width, height) in [(600, 440), (759, 500), (760, 440), (860, 560), (1000, 680), (1600, 900)] {
+            std::thread::spawn(move || {
+                let screen = glazed(width, height);
+                let case = format!("{width}x{height}");
+                let inside = |name: &str| {
+                    let place = screen.find(name).unwrap_or_else(|| panic!("no {name}: {case}"));
+                    let (right, bottom) = (width as f32 - 12.0, height as f32 - 12.0);
+                    assert!(place.min_x() >= 12.0 && place.max_x() <= right, "{name} {place:?}: {case}");
+                    assert!(place.min_y() >= 12.0 && place.max_y() <= bottom, "{name} {place:?}: {case}");
+                    place
+                };
+                // The menu: at the side, or in a narrow window under the player.
+                for (name, section) in
+                    [("Home", Section::Home), ("Liked", Section::Liked), ("Up next", Section::UpNext)]
+                {
+                    // The page has a text of the same name, but only the menu's is a button.
+                    let (x, y) = if width < 760 { screen.spot(name) } else { (60.0, screen.in_glass(name).center().y) };
+                    screen.click(x, y);
+                    assert_eq!(screen.window.get_section(), section, "{name}: {case}");
+                    screen.settle();
+                    screen.heard.take();
+                }
+                let player = inside("Pause");
+                let settings = inside("Settings");
+                assert_eq!(settings.min_y() > player.max_y(), width < 760, "{case}");
+                // The page ends over the player.
+                let row = screen.find("Song x").or_else(|| screen.find("Song x, Artist"));
+                assert!(row.is_none_or(|row| row.max_y() < player.min_y()), "{row:?}: {case}");
+
+                let mut right = 0.0;
+                for (name, says) in [
+                    ("Previous track", None),
+                    ("Pause", Some("pause")),
+                    ("Next track", Some("next")),
+                    ("Like this track", Some("like")),
+                    ("More", Some("")),
+                ] {
+                    let place = inside(name);
+                    assert!(place.min_x() >= right, "{name}: {case}");
+                    right = place.max_x();
+                    if let Some(says) = says {
+                        assert_eq!(screen.click_on(name), says, "{name}: {case}");
+                    }
+                }
+                // Behind the dots there is what the player may have no room for.
+                for name in
+                    ["Repeat this track", "Mute", "Never play this track again", "Mini player", "Keyboard shortcuts"]
+                {
+                    inside(name);
+                }
+                screen.key(Key::Escape);
+                assert_eq!(screen.find("Keyboard shortcuts"), None, "{case}");
+                assert_eq!(screen.window.get_section(), Section::UpNext, "Esc only closes that: {case}");
+                screen.click_on("More");
+                assert_eq!(screen.click_on("Never play this track again"), "dislike", "{case}");
+                assert_eq!(screen.find("Keyboard shortcuts"), None, "{case}");
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("at {width}x{height}"));
+        }
+    }
+
+    #[test]
+    fn the_glass_hints_lie_over_its_player() {
+        let screen = glazed(600, 440);
+        for name in ["Home", "Settings", "Next track"] {
+            let (x, y) = screen.spot(name);
+            screen.window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+            screen.wait(1);
+            let before = screen.window.window().take_snapshot().expect("a picture");
+            screen.wait(501);
+            let after = screen.window.window().take_snapshot().expect("a picture");
+            let rows = before.as_slice().chunks(600).zip(after.as_slice().chunks(600)).filter(|(a, b)| a != b).count();
+            assert!(rows > 20, "{name}: {rows} rows of its hint are in sight");
+        }
+    }
+
+    #[test]
+    fn the_glass_closes_its_menu_for_the_mini_player() {
+        let screen = glazed(1000, 680);
+        screen.click_on("More");
+        assert!(screen.find("Keyboard shortcuts").is_some());
+        assert_eq!(screen.key("i"), "shrink");
+        assert_eq!(screen.find("Keyboard shortcuts"), None);
+    }
+
+    #[test]
+    fn the_glass_has_its_search_beside_the_page_s_name() {
+        for language in ["en", "ru"] {
+            for width in [600, 760, 860, 1000] {
+                std::thread::spawn(move || {
+                    let screen = glazed(width, 440);
+                    let window = &screen.window;
+                    translated(&window.global::<Tr>(), language);
+                    let i18n = I18n::new(language);
+                    window.set_playlist_url(LINK.into());
+                    window.set_status("Something long that Drift is busy with at the moment".into());
+                    screen.show(Section::Home);
+                    let play = screen.find(&i18n.tr("Play my playlist")).expect("the playlist's button");
+                    assert!(play.max_x() <= width as f32 - 20.0 - if width >= 860 { 260.0 } else { 190.0 }, "{play:?}");
+                    assert_eq!(screen.find(&i18n.tr("Search")), None, "nothing to search for");
+                    screen.key("/");
+                    window.set_field_text("a song".into());
+                    screen.settle();
+                    let go = screen.find(&i18n.tr("Search")).expect("the button in the field");
+                    assert!((go.center().y - play.center().y).abs() < 2.0, "{go:?} {play:?}");
+                    assert_eq!(screen.click(go.center().x, go.center().y), "submit a song");
+                })
+                .join()
+                .unwrap_or_else(|_| panic!("{language}, {width} px"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_glass_shows_the_cover_behind_it_unless_told_otherwise() {
+        let _platform = OffScreen::start();
+        let app = demo();
+        app.show_full();
+        let window = app.window().expect("the window");
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        window.set_section(Section::Liked);
+        let card = window.global::<Theme>().get_card();
+        window.invoke_set_layout(WindowLayout::Glass);
+        assert_eq!((app.settings.lock().string(LAYOUT).as_str(), window.get_section()), ("glass", Section::Liked));
+        assert_eq!(app.backdrop().0, Backdrop::Cover);
+        assert!(window.global::<Theme>().get_card().alpha() < 255, "the picture shows through the page's cards");
+        // The picture is made on a thread; here it comes at once.
+        let glass = window.global::<Glass>();
+        let picture = || Picture { width: 2, height: 1, rgba: vec![200, 0, 0, 255, 0, 0, 200, 255] };
+        let revision = glass.get_revision();
+        app.show_backdrop(app.backdrop_generation.get(), Ok((backdrop::frost(&picture()), picture())));
+        assert!(app.frost.borrow().is_some() && window.global::<Theme>().get_has_backdrop());
+        assert_ne!(glass.get_revision(), revision, "the panels are drawn anew");
+        // What the user picked counts more.
+        app.set_background("none");
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        assert!(app.frost.borrow().is_none() && !window.global::<Theme>().get_has_backdrop());
+        app.set_background("theme");
+        assert_eq!(app.backdrop().0, Backdrop::Cover);
+        window.invoke_set_layout(WindowLayout::Menu);
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        assert!(!window.global::<Theme>().get_has_backdrop());
+        assert_eq!(window.global::<Theme>().get_card(), card);
+        uninstall();
     }
 }

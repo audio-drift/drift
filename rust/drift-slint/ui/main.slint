@@ -22,7 +22,7 @@ import { ListView, Palette, ScrollView } from "std-widgets.slint";
 // `track` is the track alone, in the layouts that have it.
 export enum Section { home, up-next, liked, artist, results, track }
 
-export enum WindowLayout { classic, menu, quiet, poster, one-line, terminal, palette }
+export enum WindowLayout { classic, menu, quiet, poster, one-line, terminal, palette, glass }
 
 // A line of the poster, and what part of the track fills it.
 export struct PosterLine {
@@ -202,6 +202,8 @@ export global Theme {
     in property <color> card: #1c1c20;
     in property <color> control: #2c2c31;
     in property <color> control-hover: #38383e;
+    // A hint, over anything.
+    in property <color> tip: #2c2c31;
     in property <color> text: #ffffff;
     // Secondary text (the artist, headings, hints) and the faintest (lengths, the status).
     in property <color> text-muted: #ffffffa6;
@@ -227,6 +229,26 @@ export global Theme {
     out property <color> hover: self.text.with-alpha(0.07);
     out property <color> pressed: self.text.with-alpha(0.14);
     out property <color> disabled: self.text.with-alpha(0.3);
+}
+
+// Where a panel of the Glass layout is, in the window.
+export struct GlassPlace {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    window-width: length,
+    window-height: length,
+    radius: length,
+    // Room round it for its shadow.
+    margin: length,
+    scale: float,
+}
+
+// The Glass layout's panels, drawn by glass.rs. `revision` changes with the picture behind them.
+export global Glass {
+    in property <int> revision;
+    pure callback pane(GlassPlace, color, float, bool, int) -> image;
 }
 
 // The JSON catalogs of drift-radio/i18n, through the Rust side. `revision` changes
@@ -383,6 +405,10 @@ component Label inherits Text {
 // The search field. std-widgets' LineEdit takes its colours from the style alone,
 // so this one is drawn here, in the theme's: its text, background and selection.
 component SearchField inherits Rectangle {
+    // On a panel of glass, round as that is.
+    in property <bool> pill;
+    // Room at the end for something else, over the field.
+    in property <length> spare;
     // Without the magnifier.
     in property <bool> plain;
     // Over the background picture, which mustn't show in the text.
@@ -403,15 +429,15 @@ component SearchField inherits Rectangle {
         input.select-all();
     }
 
-    border-radius: root.big ? 0px : min(Theme.radius, 8px);
-    background: root.big || root.bare ? transparent : root.glass ? Theme.background.with-alpha(0.62) : Theme.input;
-    border-width: root.big || root.bare ? 0px : 1px;
-    border-color: Theme.border;
+    border-radius: root.big ? 0px : root.pill ? (Theme.radius > 0 ? self.height / 2 : 0px) : min(Theme.radius, 8px);
+    background: root.big || root.bare || root.pill ? transparent : root.glass ? Theme.background.with-alpha(0.62) : Theme.input;
+    border-width: root.big || root.bare || (root.pill && !input.has-focus) ? 0px : 1px;
+    border-color: root.pill ? Theme.accent : Theme.border;
     forward-focus: input;
 
     HorizontalLayout {
         padding-left: root.big || root.bare ? 0px : 12px;
-        padding-right: root.big || root.bare ? 0px : 6px;
+        padding-right: root.big || root.bare ? 0px : 6px + root.spare;
         spacing: root.plain ? 4px : 10px;
 
         if !root.plain: Rectangle {
@@ -542,7 +568,7 @@ component SearchField inherits Rectangle {
     }
 
     // The accent under the field while it has focus, as LineEdit's.
-    if !root.bare && (input.has-focus || root.big): Rectangle {
+    if !root.bare && !root.pill && (input.has-focus || root.big): Rectangle {
         x: root.big ? 0px : max(parent.border-radius, 4px);
         y: parent.height - self.height;
         width: parent.width - 2 * self.x;
@@ -677,7 +703,7 @@ component Tip inherits Rectangle {
     height: tip-row.preferred-height;
     visible: root.shown && root.hovering && root.text != "";
     border-radius: min(Theme.radius, 6px);
-    background: Theme.control.with-alpha(0.95);
+    background: Theme.tip.with-alpha(0.95);
 
     changed hovering => {
         if !root.hovering {
@@ -1129,10 +1155,13 @@ component Cover inherits Rectangle {
 // What lies over the page: opaque, as a theme's card may be see-through and the page mustn't show in the text, and
 // clicks on it stay on it.
 component Panel inherits Rectangle {
-    border-radius: Theme.radius;
-    background: Theme.background.with-alpha(1);
+    // Glass lies in it instead.
+    in property <bool> bare;
 
-    Rectangle {
+    border-radius: Theme.radius;
+    background: root.bare ? transparent : Theme.background.with-alpha(1);
+
+    if !root.bare: Rectangle {
         border-radius: root.border-radius;
         background: Theme.card;
         border-width: 1px;
@@ -1719,6 +1748,38 @@ component MenuRow inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+// A panel of glass, as large as its parent: the background picture behind it, far more blurred, with a light on its
+// edge and a shadow. One picture, made by glass.rs, as the renderer can't draw any of that.
+component GlassPane inherits Rectangle {
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <length> radius: 20px;
+    // Without its shadow, where that would be cut off.
+    in property <bool> flat;
+    property <length> margin: root.flat ? 0px : 20px;
+
+    Image {
+        x: -root.margin;
+        y: -root.margin;
+        width: root.width + 2 * root.margin;
+        height: root.height + 2 * root.margin;
+        source: Glass.pane({
+            x: root.absolute-position.x,
+            y: root.absolute-position.y,
+            width: root.width,
+            height: root.height,
+            window-width: root.window-width,
+            window-height: root.window-height,
+            // Sharp where the theme or the system wants every corner so.
+            radius: Theme.radius > 0 ? root.radius : 0px,
+            margin: root.margin,
+            scale: 1px / 1phx,
+        }, Theme.background, Theme.backdrop-dim, Theme.light, Glass.revision);
+        image-fit: ImageFit.fill;
+        accessible-role: none;
     }
 }
 
@@ -2351,9 +2412,13 @@ export component MainWindow inherits Window {
     property <bool> classic: root.layout == WindowLayout.classic;
     property <bool> terminal: root.layout == WindowLayout.terminal;
     property <bool> palette: root.layout == WindowLayout.palette;
+    // The pages of the layout with the menu, whose menu, search field and player are panels of glass over the picture.
+    property <bool> glass: root.layout == WindowLayout.glass;
+    // Too narrow for the menu beside the page: it is under the player.
+    property <bool> tabbed: root.glass && root.width < 760px;
     // The pages and the player are drawn as in the layout with the menu, or the classic one.
     property <bool> paged: !root.terminal && !root.palette;
-    property <bool> staged: !root.classic && root.paged && root.layout != WindowLayout.menu;
+    property <bool> staged: !root.classic && root.paged && root.layout != WindowLayout.menu && !root.glass;
     // The track's title as the poster has it, and what the one line offers.
     in property <[PosterLine]> poster-lines;
     in property <[Suggestion]> suggestions;
@@ -2604,8 +2669,12 @@ export component MainWindow inherits Window {
     out property <bool> undoing: undo-time.on;
     // Room for the names in the menu, and for the track's cover beside Up next.
     property <bool> wide: root.width >= 860px;
-    property <length> menu-width: root.staged || !root.paged ? 0px : root.wide ? 208px : 64px;
-    property <length> player-height: root.terminal ? 0px : root.palette ? 66px : 96px;
+    property <length> menu-width: root.staged || !root.paged || root.tabbed ? 0px : root.glass ? (root.wide ? 212px : 180px) : root.wide ? 208px : 64px;
+    property <length> player-height: root.terminal ? 0px : root.palette ? 66px : root.tabbed ? 148px : 96px;
+    // The names in the menu.
+    property <bool> named: root.wide || root.glass;
+    // The search field of the glass is beside the page's name.
+    property <length> pill-width: root.wide ? 260px : 190px;
     // The palette has the keyboard, with no panel over it.
     property <bool> palette-free: root.palette && !root.settings && !root.help;
     changed palette-free => {
@@ -3241,7 +3310,11 @@ export component MainWindow inherits Window {
             }
             let key = root.latin(event.text);
             if (event.repeat && Shortcuts.once(key)) || Shortcuts.held-over(key) { return accept; }
-            if key == "i" { root.shrink(); return accept; }
+            if key == "i" {
+                root.menu-open = false;
+                root.shrink();
+                return accept;
+            }
             if key == "?" { root.help = !root.help; return accept; }
             if key == "q" { root.quit(); return accept; }
             if key == " " { root.toggle-pause(); return accept; }
@@ -3743,7 +3816,8 @@ export component MainWindow inherits Window {
             height: root.classic ? root.height : root.height - root.player-height;
             padding-left: root.classic ? 24px : root.terminal ? 16px : root.palette ? 8px : 20px;
             padding-right: self.padding-left;
-            padding-top: root.classic ? 24px : root.terminal ? 10px : root.palette ? 0px : 16px;
+            // The glass has no row for the search field, but the space after it.
+            padding-top: root.classic ? 24px : root.terminal ? 10px : root.palette ? 0px : root.glass ? 4px : 16px;
             padding-bottom: root.classic ? 24px : root.terminal ? 10px : root.palette ? 0px : 8px;
             spacing: root.classic ? 16px : root.terminal || root.palette ? 6px : 12px;
 
@@ -3838,7 +3912,7 @@ export component MainWindow inherits Window {
             }
 
             HorizontalLayout {
-                visible: !root.terminal;
+                visible: !root.terminal && !root.glass;
                 // Clear of the menu's button in the corner.
                 padding-right: root.staged ? 48px : 0px;
                 spacing: 12px;
@@ -3846,10 +3920,10 @@ export component MainWindow inherits Window {
                 // The search field's place; it is drawn after the page, as it moves where the track is alone.
                 slot := Rectangle {
                     min-width: 160px;
-                    height: root.terminal ? 0px : root.palette ? 58px : 36px;
+                    height: root.terminal || root.glass ? 0px : root.palette ? 58px : 36px;
                     horizontal-stretch: 1;
                 }
-                if root.classic || (root.paged && !root.showing-track && !root.is-blank(field.text)): Button {
+                if root.classic || (root.paged && !root.glass && !root.showing-track && !root.is-blank(field.text)): Button {
                     primary: true;
                     text: root.is-link(field.text) ? Tr.tr("Start radio") : Tr.tr("Search");
                     enabled: !root.is-blank(field.text);
@@ -4143,6 +4217,8 @@ export component MainWindow inherits Window {
             // The page's name, what Drift is busy with, and what plays the whole page.
             if !root.classic && root.paged && !root.showing-track: HorizontalLayout {
                 height: 36px;
+                // Clear of the search field.
+                padding-right: root.glass ? root.pill-width + 12px : 0px;
                 spacing: 12px;
 
                 Label {
@@ -5284,18 +5360,26 @@ export component MainWindow inherits Window {
         // The search field: over the page, or where the track is alone, over that.
         field-area := TouchArea {
             x: root.showing-track ? 40px : root.terminal ? 16px + 2 * root.letter
-                : root.palette ? slot.absolute-position.x + 12px + (crumb.shown ? crumb.width + 12px : 0px) : slot.absolute-position.x;
+                : root.palette ? slot.absolute-position.x + 12px + (crumb.shown ? crumb.width + 12px : 0px)
+                : root.glass ? root.width - root.pill-width - 20px : slot.absolute-position.x;
             // The one line moves up for what it offers in a low window.
             y: root.asking
                 ? max(root.below, min(root.height * 0.27, root.offering ? root.height - 88px - root.offers * 48px : root.height))
-                : root.terminal ? root.height - 30px : slot.absolute-position.y;
+                : root.terminal ? root.height - 30px : root.glass ? root.below - 48px : slot.absolute-position.y;
             width: root.terminal ? root.width * (root.status != "" ? 0.5 : 1) - self.x - 16px : root.asking ? min(560px, root.width * 0.58) : root.showing-track ? min(400px, root.width * 0.6)
-                : root.palette ? slot.absolute-position.x + slot.width - self.x - 12px : slot.width;
+                : root.palette ? slot.absolute-position.x + slot.width - self.x - 12px : root.glass ? root.pill-width : slot.width;
             height: root.asking ? 68px : root.terminal ? 20px : root.palette ? 58px : 36px;
             visible: root.field-shown;
             opacity: root.field-shown ? 1 : 0;
 
+            if root.glass: GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+                radius: 18px;
+            }
             field := SearchField {
+                pill: root.glass;
+                spare: search-go.visible ? 32px : 0px;
                 width: 100%;
                 height: 100%;
                 plain: root.classic || root.terminal || root.asking || crumb.shown;
@@ -5307,6 +5391,7 @@ export component MainWindow inherits Window {
                     : crumb.shown ? Tr.tr("Find here")
                     : root.palette ? Tr.tr("Song, link or command")
                     : root.classic ? Tr.tr("Playlist link or song search")
+                    : root.glass ? Tr.tr("Song or link")
                     : Tr.tr("Search for a song or paste a link");
                 accepted => {
                     // The palette's Enter is a row's, and never comes here.
@@ -5336,24 +5421,48 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            // What the other layouts have a button beside the field for.
+            search-go := Rectangle {
+                x: parent.width - self.width - 4px;
+                width: 28px;
+                height: 28px;
+                visible: root.glass && !root.is-blank(field.text);
+                IconButton {
+                    width: 28px;
+                    height: 28px;
+                    primary: true;
+                    quiet: true;
+                    enabled: search-go.visible;
+                    outline: "M 2.5 8 L 13.5 8 M 9 3.5 L 13.5 8 L 9 12.5";
+                    tip: root.is-link(field.text) ? Tr.tr("Start radio") : Tr.tr("Search");
+                    clicked => { root.do-submit(); }
+                }
+            }
             // Nor does it here.
             TouchArea { enabled: root.showing-track && root.settled-page != root.page; }
         }
 
         // The menu. After the page, so that its hints lie over it.
-        if root.layout == WindowLayout.menu: Rectangle {
-            x: 0;
-            y: 0;
-            width: root.menu-width;
-            height: root.height - root.player-height;
-            background: Theme.hover-soft;
+        if root.layout == WindowLayout.menu || (root.glass && !root.tabbed): Rectangle {
+            property <length> inset: root.glass ? 12px : 0px;
+
+            x: self.inset;
+            y: self.inset;
+            width: root.menu-width - self.inset;
+            height: root.glass ? root.height - 2 * self.inset : root.height - root.player-height;
+            background: root.glass ? transparent : Theme.hover-soft;
+
+            if root.glass: GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+            }
 
             VerticalLayout {
                 padding: 12px;
                 padding-top: 16px;
                 spacing: 4px;
 
-                if root.wide: Label {
+                if root.named: Label {
                     height: 36px;
                     // In line with the pages' names.
                     text: "  Drift";
@@ -5361,10 +5470,10 @@ export component MainWindow inherits Window {
                     font-weight: 700;
                     accessible-role: none;
                 }
-                if root.wide: Rectangle { height: 8px; }
+                if root.named: Rectangle { height: 8px; }
 
                 NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.home;
                     text: Tr.tr("Home");
                     key: "G";
@@ -5372,7 +5481,7 @@ export component MainWindow inherits Window {
                     clicked => { root.open(Section.home); }
                 }
                 NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.queue;
                     text: Tr.tr("Up next");
                     key: "Esc";
@@ -5380,7 +5489,7 @@ export component MainWindow inherits Window {
                     clicked => { root.open(Section.up-next); }
                 }
                 NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.heart;
                     text: Tr.tr("Liked");
                     key: "F";
@@ -5389,14 +5498,14 @@ export component MainWindow inherits Window {
                 }
                 // Last, so that they move nothing above as they come and go.
                 if root.searching: NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.search;
                     text: Tr.tr("Search results");
                     current: root.showing-results;
                     clicked => { root.open-results(root.tab); }
                 }
                 if root.card-open: NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.artist;
                     text: root.card-name;
                     current: root.showing-artist;
@@ -5410,7 +5519,7 @@ export component MainWindow inherits Window {
                 Rectangle { vertical-stretch: 1; }
 
                 NavItem {
-                    named: root.wide;
+                    named: root.named;
                     outline: Icons.gear;
                     text: Tr.tr("Settings");
                     key: "T";
@@ -5420,8 +5529,225 @@ export component MainWindow inherits Window {
             }
         }
 
+        // The glass' player: the track and what is used most, with the rest behind the dots.
+        if root.glass: dock := Rectangle {
+            // Room for the volume, and for the repeat.
+            property <bool> loud: self.width >= 700px;
+            property <bool> roomy: self.width >= 740px;
+
+            x: root.menu-width + 12px;
+            y: root.height - root.player-height + 8px;
+            width: root.width - self.x - 12px;
+            height: 76px;
+
+            GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+            }
+            // The track, which opens Up next, and over that its artists, each of whom opens their own card.
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: dock-track.x + dock-track.width;
+                height: 54px;
+                enabled: root.has-track;
+                mouse-cursor: pointer;
+                clicked => { root.open(root.rest); }
+            }
+            dock-track := HorizontalLayout {
+                x: 14px;
+                y: 8px;
+                width: dock-buttons.x - self.x - 12px;
+                height: 46px;
+                spacing: 12px;
+                Rectangle {
+                    width: 46px;
+                    border-radius: min(Theme.radius, 10px);
+                    background: Theme.hover;
+                    clip: true;
+                    if root.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.small-cover;
+                        image-fit: ImageFit.cover;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Label {
+                        text: root.track-title != "" ? root.track-title : Tr.tr("Nothing is playing");
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    ArtistLinks {
+                        singers: root.singers;
+                        clicked(name) => {
+                            root.open-artist-of(root.track-id, name);
+                            root.show-artist();
+                        }
+                    }
+                }
+            }
+            dock-buttons := HorizontalLayout {
+                x: dock.width - self.width - 10px;
+                y: 8px;
+                width: self.preferred-width;
+                height: 46px;
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: "M 2 2 L 4 2 L 4 14 L 2 14 Z M 14 2 L 14 14 L 5 8 Z";
+                        enabled: root.has-previous;
+                        tip: Tr.tr("Previous track");
+                        key: "P";
+                        clicked => { root.previous(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        primary: true;
+                        icon: root.playing ? Icons.pause : Icons.play;
+                        enabled: root.has-track;
+                        tip: root.playing ? Tr.tr("Pause") : Tr.tr("Play");
+                        key: "Space";
+                        clicked => { root.toggle-pause(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.next;
+                        enabled: root.has-track;
+                        tip: Tr.tr("Next track");
+                        key: "N";
+                        clicked => { root.next(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HeartButton {
+                        liked: root.liked;
+                        enabled: root.has-track;
+                        clicked => { root.toggle-like(); }
+                    }
+                }
+                Label {
+                    // As wide as an hour's, so that nothing moves with the seconds.
+                    width: root.duration >= 3600 ? 112px : 92px;
+                    text: root.clock(dock-seek.shown) + " / " + root.clock(root.duration);
+                    font-size: 13px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                }
+                if dock.roomy: VerticalLayout {
+                    alignment: center;
+                    RepeatButton {
+                        active: root.repeat;
+                        clicked => { root.set-repeat(!root.repeat); }
+                    }
+                }
+                if dock.loud: VerticalLayout {
+                    alignment: center;
+                    VolumeControl {
+                        width: 128px;
+                        height: 36px;
+                        volume: root.volume;
+                        set-volume(volume) => { root.set-volume(volume); }
+                        toggle-mute => { root.toggle-mute(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: "M 1.5 8 A 1.5 1.5 0 1 1 4.5 8 A 1.5 1.5 0 1 1 1.5 8 Z M 6.5 8 A 1.5 1.5 0 1 1 9.5 8 A 1.5 1.5 0 1 1 6.5 8 Z M 11.5 8 A 1.5 1.5 0 1 1 14.5 8 A 1.5 1.5 0 1 1 11.5 8 Z";
+                        active: root.menu-open;
+                        tip: Tr.tr("More");
+                        tip-align: 1;
+                        clicked => { root.menu-open = !root.menu-open; }
+                    }
+                }
+            }
+            dock-seek := SeekBar {
+                x: 16px;
+                y: 54px;
+                width: dock.width - 32px;
+                value: root.position;
+                maximum: max(1, root.duration);
+                enabled: root.duration > 0;
+                seek(seconds) => { root.seek-to(seconds); }
+            }
+        }
+
+        // The glass' menu where there is no room for it at the side: the pages' icons at the bottom.
+        // After the player, so that its hints lie over that.
+        if root.tabbed: Rectangle {
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - 12px;
+            width: tabs.preferred-width;
+            height: 44px;
+
+            GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+                radius: 22px;
+            }
+            tabs := HorizontalLayout {
+                padding: 4px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                IconButton {
+                    outline: Icons.home;
+                    active: root.showing-home;
+                    tip: Tr.tr("Home");
+                    key: "G";
+                    clicked => { root.open(Section.home); }
+                }
+                IconButton {
+                    outline: Icons.queue;
+                    active: root.showing-up-next;
+                    tip: Tr.tr("Up next");
+                    key: "Esc";
+                    clicked => { root.open(Section.up-next); }
+                }
+                IconButton {
+                    outline: Icons.heart;
+                    active: root.showing-liked;
+                    tip: Tr.tr("Liked");
+                    key: "F";
+                    clicked => { root.open(Section.liked); }
+                }
+                if root.searching: IconButton {
+                    outline: Icons.search;
+                    active: root.showing-results;
+                    tip: Tr.tr("Search results");
+                    clicked => { root.open-results(root.tab); }
+                }
+                if root.card-open: IconButton {
+                    outline: Icons.artist;
+                    active: root.showing-artist;
+                    tip: root.card-name;
+                    clicked => {
+                        if !root.showing-artist {
+                            root.show-artist();
+                        }
+                    }
+                }
+                IconButton {
+                    outline: Icons.gear;
+                    active: root.settings;
+                    tip: Tr.tr("Settings");
+                    key: "T";
+                    clicked => { root.toggle-settings(); }
+                }
+            }
+        }
+
         // The player, the same on every page.
-        if !root.classic && root.paged && !root.showing-track: Rectangle {
+        if !root.classic && root.paged && !root.glass && !root.showing-track: Rectangle {
             x: 0;
             y: root.height - self.height;
             width: root.width;
@@ -5711,6 +6037,13 @@ export component MainWindow inherits Window {
             width: root.width - self.x - (root.classic ? 24px : 20px);
             height: 48px;
             border-radius: min(Theme.radius, 8px);
+            bare: root.glass;
+
+            if root.glass: GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+                radius: 16px;
+            }
 
             HorizontalLayout {
                 padding-left: 16px;
@@ -5751,6 +6084,13 @@ export component MainWindow inherits Window {
             width: copied-text.preferred-width + 32px;
             height: 36px;
             border-radius: min(Theme.radius, 8px);
+            bare: root.glass;
+
+            if root.glass: GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+                radius: 18px;
+            }
             copied-text := Label {
                 text: Tr.tr("Link copied");
             }
@@ -5876,6 +6216,85 @@ export component MainWindow inherits Window {
             }
         }
 
+        // What the glass' player has no room for.
+        if root.menu-open && root.glass: Rectangle {
+            x: root.width - self.width - 12px;
+            y: root.height - root.player-height - self.height;
+            width: 340px;
+            height: more.preferred-height;
+
+            GlassPane {
+                window-width: root.width;
+                window-height: root.height;
+            }
+            // Clicks beside the lines stay on it.
+            TouchArea { }
+
+            more := VerticalLayout {
+                padding: 8px;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 12px;
+                    height: 44px;
+                    VerticalLayout {
+                        alignment: center;
+                        VolumeControl {
+                            height: 36px;
+                            numbered: true;
+                            volume: root.volume;
+                            set-volume(volume) => { root.set-volume(volume); }
+                            toggle-mute => { root.toggle-mute(); }
+                        }
+                    }
+                }
+                MenuRow {
+                    text: root.repeat ? Tr.tr("Stop repeating this track") : Tr.tr("Repeat this track");
+                    key: "R";
+                    current: root.repeat;
+                    clicked => {
+                        root.menu-picked();
+                        root.menu-open = false;
+                        root.set-repeat(!root.repeat);
+                    }
+                }
+                if root.share-link != "": MenuRow {
+                    text: Tr.tr("Copy a link to this track");
+                    key: "C";
+                    clicked => {
+                        root.menu-picked();
+                        root.menu-open = false;
+                        link.copy();
+                    }
+                }
+                if root.has-track: MenuRow {
+                    text: Tr.tr("Never play this track again");
+                    key: "X";
+                    clicked => {
+                        root.menu-picked();
+                        root.menu-open = false;
+                        root.dislike();
+                    }
+                }
+                MenuRow {
+                    text: Tr.tr("Mini player");
+                    key: "I";
+                    clicked => {
+                        root.menu-picked();
+                        root.menu-open = false;
+                        root.shrink();
+                    }
+                }
+                MenuRow {
+                    text: Tr.tr("Keyboard shortcuts");
+                    key: "?";
+                    clicked => {
+                        root.menu-picked();
+                        root.show-help();
+                    }
+                }
+            }
+        }
+
         if root.help: Rectangle {
             background: Theme.background.with-alpha(0.85);
 
@@ -5888,8 +6307,14 @@ export component MainWindow inherits Window {
                 width: help-grid.preferred-width + 48px;
                 height: min(help-grid.preferred-height + 48px, root.height - 32px);
                 border-radius: Theme.radius;
-                background: Theme.card;
+                background: root.glass ? transparent : Theme.card;
                 clip: true;
+
+                if root.glass: GlassPane {
+                    window-width: root.width;
+                    window-height: root.height;
+                    flat: true;
+                }
 
                 ScrollView {
                     width: 100%;
@@ -6045,7 +6470,14 @@ export component MainWindow inherits Window {
             settings-card := Panel {
                 width: min(620px, root.width - 32px);
                 height: min(settings-layout.preferred-height + 48px, root.height - 32px);
+                bare: root.glass;
                 clip: true;
+
+                if root.glass: GlassPane {
+                    window-width: root.width;
+                    window-height: root.height;
+                    flat: true;
+                }
 
                 ScrollView {
                     width: 100%;
@@ -6113,6 +6545,11 @@ export component MainWindow inherits Window {
                                 text: Tr.tr("Palette");
                                 highlighted: root.palette;
                                 clicked => { root.set-layout(WindowLayout.palette); }
+                            }
+                            Button {
+                                text: Tr.tr("Glass");
+                                highlighted: root.glass;
+                                clicked => { root.set-layout(WindowLayout.glass); }
                             }
                         }
 
