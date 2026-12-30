@@ -1085,54 +1085,20 @@ impl App {
         window.on_play_next(send_row(Command::PlayNext));
         window.on_remove_queued(send_row(Command::RemoveQueued));
 
-        let app = Rc::downgrade(self);
-        let weak = window.as_weak();
-        window.on_set_discord(move |on| {
-            if let Some(app) = app.upgrade() {
+        window.on_set_discord(|on| {
+            with_app(|app| {
                 app.discord.set_enabled(on);
-            }
-            if let Some(window) = weak.upgrade() {
-                window.set_discord(on);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_layout(move |layout| {
-            if let Some(app) = app.upgrade() {
-                app.set_layout(layout);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_pick_theme(move |id| {
-            if let Some(app) = app.upgrade() {
-                app.pick_theme(&id);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_background(move |mode| {
-            if let Some(app) = app.upgrade() {
-                app.set_background(&mode);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_blur(move |blur| {
-            if let Some(app) = app.upgrade() {
-                app.set_blur(blur);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_dim(move |dim| {
-            if let Some(app) = app.upgrade() {
-                app.set_dim(dim);
-            }
-        });
-        let call = |work: fn(&App)| {
-            let app = Rc::downgrade(self);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    work(&app);
+                if let Some(window) = app.window() {
+                    window.set_discord(on);
                 }
-            }
-        };
+            });
+        });
+        window.on_set_layout(|layout| with_app(|app| app.set_layout(layout)));
+        window.on_pick_theme(|id| with_app(|app| app.pick_theme(&id)));
+        window.on_set_background(|mode| with_app(|app| app.set_background(&mode)));
+        window.on_set_blur(|blur| with_app(|app| app.set_blur(blur)));
+        window.on_set_dim(|dim| with_app(|app| app.set_dim(dim)));
+        let call = |work: fn(&App)| move || with_app(|app| work(app));
         window.on_open_home(call(App::open_home));
         window.on_suggest(call(|app| {
             if let Some(window) = app.window() {
@@ -1401,6 +1367,13 @@ fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
+/// The same for a list the window has, whose new rows `rows` makes from those drawn.
+fn resync<T: Clone + PartialEq + 'static>(list: &ModelRc<T>, rows: impl FnOnce(&VecModel<T>) -> Vec<T>) {
+    if let Some(shown) = list.as_any().downcast_ref::<VecModel<T>>() {
+        sync(shown, rows(shown));
+    }
+}
+
 /// The cover as a picture this many pixels a side.
 fn picture(cover: &Cover, side: u32) -> slint::Image {
     let cover = scaled(cover, side);
@@ -1537,9 +1510,9 @@ fn suggest(window: &MainWindow, view: &Snapshot) {
     if window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>().is_none() {
         window.set_suggestions(model(Vec::new()));
     }
-    if let Some(shown) = window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>() {
-        sync(shown, suggestions(view, &window.get_field_text(), shown, pixels(window.window(), ROW_COVER)));
-    }
+    resync(&window.get_suggestions(), |shown| {
+        suggestions(view, &window.get_field_text(), shown, pixels(window.window(), ROW_COVER))
+    });
 }
 
 /// The same as something in the snapshot changed: what was picked stays picked, the search for what was typed too.
@@ -1627,20 +1600,18 @@ fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_card_releases(model(Vec::new()));
         window.set_card_similar(model(Vec::new()));
     }
-    if let Some(shown) = window.get_card_songs().as_any().downcast_ref::<VecModel<SongRow>>() {
+    resync(&window.get_card_songs(), |shown| {
         let mut songs = song_rows(&artist.songs, view, shown, pixels(window.window(), ROW_COVER));
         // The artist is only said when others sing along.
         for song in songs.iter_mut().filter(|song| song.details == artist.name.as_str()) {
             song.details = SharedString::new();
         }
-        sync(shown, songs);
-    }
-    if let Some(shown) = window.get_card_releases().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.releases, view, shown, pixels(window.window(), sides.home)));
-    }
-    if let Some(shown) = window.get_card_similar().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.similar, view, shown, pixels(window.window(), sides.artist)));
-    }
+        songs
+    });
+    let side = pixels(window.window(), sides.home);
+    resync(&window.get_card_releases(), |shown| tiles(&artist.releases, view, shown, side));
+    let side = pixels(window.window(), sides.artist);
+    resync(&window.get_card_similar(), |shown| tiles(&artist.similar, view, shown, side));
 }
 
 /// The artists of a song, "9mice, Егор Крид & madk1d". A name with "&" or a comma of its own comes in parts, each of
@@ -1797,15 +1768,12 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_likes(model(Vec::new()));
     }
     // In place, so a photo or a cover that comes takes no press from what is under the mouse.
-    if changed(changed::LIKED_ARTISTS | changed::PICTURES)
-        && let Some(shown) = window.get_liked_artists().as_any().downcast_ref::<VecModel<HomeSong>>()
-    {
-        sync(shown, tiles(&view.liked_artists, view, shown, pixels(window.window(), sides.artist)));
+    if changed(changed::LIKED_ARTISTS | changed::PICTURES) {
+        let side = pixels(window.window(), sides.artist);
+        resync(&window.get_liked_artists(), |shown| tiles(&view.liked_artists, view, shown, side));
     }
-    if changed(changed::LIKES | changed::LIKED_ARTISTS | changed::ROW_COVERS)
-        && let Some(shown) = window.get_likes().as_any().downcast_ref::<VecModel<LikedRow>>()
-    {
-        sync(shown, liked_rows(view, shown, index(window.get_tiles_across()), row_side));
+    if changed(changed::LIKES | changed::LIKED_ARTISTS | changed::ROW_COVERS) {
+        resync(&window.get_likes(), |shown| liked_rows(view, shown, index(window.get_tiles_across()), row_side));
         window.set_has_likes(!view.likes.is_empty());
     }
     if changed(changed::QUALITY) {
@@ -1886,10 +1854,8 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         if !all {
             window.invoke_results_arrived();
         }
-    } else if changed(changed::ROW_COVERS)
-        && let Some(shown) = window.get_results().as_any().downcast_ref::<VecModel<SongRow>>()
-    {
-        sync(shown, song_rows(&view.results, view, shown, row_side));
+    } else if changed(changed::ROW_COVERS) {
+        resync(&window.get_results(), |shown| song_rows(&view.results, view, shown, row_side));
     }
 }
 

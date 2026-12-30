@@ -14,11 +14,16 @@ use std::time::{Duration, Instant};
 /// Homebrew's bin folders, where mpv, yt-dlp and the JavaScript runtime yt-dlp calls live on a Mac.
 const HOMEBREW: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 
+/// The folder this executable is in.
+pub(crate) fn own_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
 /// `name` beside this executable if it is there, else `name` for `PATH` to find. On Windows a
 /// folder `name` there comes first, as yt-dlp is in one ([`own_ytdlp`]).
 pub fn find(name: &str) -> PathBuf {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let dir = own_dir();
     let folder = dir.iter().filter(|_| cfg!(windows)).map(|dir| dir.join(name).join(&file));
     let beside = dir.iter().map(|dir| dir.join(&file));
     let homebrew = HOMEBREW.iter().filter(|_| cfg!(target_os = "macos")).map(|dir| PathBuf::from(dir).join(&file));
@@ -153,17 +158,28 @@ fn browser_dirs(browser: &str) -> Vec<PathBuf> {
     }
 }
 
+/// What yt-dlp's errors say: its lines that start with "ERROR:", without that.
+fn errors(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim)
+}
+
+/// True if one of yt-dlp's errors has one of these in it, which are in lower case.
+fn error_says(stderr: &[u8], signs: &[&str]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_lowercase();
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("error:"))
+        .any(|line| signs.iter().any(|sign| line.contains(sign)))
+}
+
 /// Why yt-dlp couldn't read the browser's cookies, if that is what a failed run printed.
 /// It stops before going online then, with an error of its own; a site's errors name
 /// their extractor ("ERROR: [youtube] …: Sign in to confirm you're not a bot").
 pub fn cookie_error(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
-    let errors: Vec<&str> = text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim).collect();
-    if errors.iter().any(|error| error.starts_with('[')) {
+    if errors(&text).any(|error| error.starts_with('[')) {
         return None;
     }
-    errors
-        .into_iter()
+    errors(&text)
         .find(|error| {
             let error = error.to_lowercase();
             ["cookie", "dpapi", "keyring", "decrypt"].iter().any(|word| error.contains(word))
@@ -353,10 +369,7 @@ pub fn last_lines(output: &[u8], count: usize) -> String {
 /// the video with: "The page needs to be reloaded." The last line if it printed no error.
 pub fn site_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let Some(error) = text.lines().filter_map(|line| line.trim().strip_prefix("ERROR:")).map(str::trim).next_back()
-    else {
-        return last_line(stderr);
-    };
+    let Some(error) = errors(&text).next_back() else { return last_line(stderr) };
     let Some((_, rest)) = error.strip_prefix('[').and_then(|e| e.split_once("] ")) else { return error.to_owned() };
     match rest.split_once(": ") {
         Some((id, message)) if !id.contains(' ') && !message.is_empty() => message.to_owned(),
@@ -370,31 +383,25 @@ pub fn site_error(stderr: &[u8]) -> String {
 /// errors of TLS are transport errors too, as behind a hotel's login page, under names of their own.
 pub fn unreachable(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("ERROR:"))
-        .filter_map(|line| line.rsplit_once("(caused by "))
-        .any(|(_, cause)| {
-            [
-                "TransportError(",
-                "ProxyError(",
-                "SSLError(",
-                "CertificateVerifyError(",
-                "IncompleteRead",
-                "<IncompleteRead",
-                "<HTTPError 5",
-            ]
-            .iter()
-            .any(|known| cause.starts_with(known))
-        })
+    errors(&text).filter_map(|error| error.rsplit_once("(caused by ")).any(|(_, cause)| {
+        [
+            "TransportError(",
+            "ProxyError(",
+            "SSLError(",
+            "CertificateVerifyError(",
+            "IncompleteRead",
+            "<IncompleteRead",
+            "<HTTPError 5",
+        ]
+        .iter()
+        .any(|known| cause.starts_with(known))
+    })
 }
 
 /// True if yt-dlp failed because YouTube plays the video only to signed-in adults, so mpv's try at
 /// its page would fail the same way.
 pub fn age_restricted(stderr: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(stderr).to_lowercase();
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("error:"))
-        .any(|line| line.contains("confirm your age") || line.contains("age-restricted"))
+    error_says(stderr, &["confirm your age", "age-restricted"])
 }
 
 /// True if yt-dlp's error is one it gives once YouTube has changed and it hasn't caught up,
@@ -402,7 +409,7 @@ pub fn age_restricted(stderr: &[u8]) -> bool {
 /// a bot check), it can't get at any of the formats, or asks to be updated itself
 /// ("Confirm you are on the latest version using yt-dlp -U").
 pub fn ytdlp_outdated(stderr: &[u8]) -> bool {
-    const SIGNS: &[&str] = &[
+    let signs = [
         "the page needs to be reloaded",
         "latest version using yt-dlp -u",
         "signature extraction failed",
@@ -411,10 +418,7 @@ pub fn ytdlp_outdated(stderr: &[u8]) -> bool {
         "requested format is not available",
         "only images are available",
     ];
-    let text = String::from_utf8_lossy(stderr).to_lowercase();
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("error:"))
-        .any(|line| SIGNS.iter().any(|s| line.contains(s)))
+    error_says(stderr, &signs)
 }
 
 /// On Windows, the yt-dlp that came with Drift: `yt-dlp.exe` in the folder `yt-dlp` beside
@@ -425,7 +429,7 @@ pub fn own_ytdlp() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let path = std::env::current_exe().ok()?.parent()?.join("yt-dlp").join("yt-dlp.exe");
+    let path = own_dir()?.join("yt-dlp").join("yt-dlp.exe");
     path.is_file().then_some(path)
 }
 
@@ -486,7 +490,7 @@ pub fn ytdlp_update_command() -> String {
     let found = find("yt-dlp");
     let path = if found.is_absolute() { Some(found) } else { on_path(&found) };
     let Some(path) = path else { return update_command(Path::new("yt-dlp"), false, false) };
-    let beside = std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|dir| path.parent() == Some(dir)));
+    let beside = own_dir().is_some_and(|dir| path.parent() == Some(&*dir));
     update_command(&path, beside, Path::new("/usr/bin/pacman").exists())
 }
 
