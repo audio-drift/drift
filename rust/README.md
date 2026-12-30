@@ -17,7 +17,6 @@ port replaced it.
   Windows the tray, SMTC and hotkeys, on macOS Now Playing; what it cost
   against the Qt app is in its README (`measure.ps1` for Windows). The egui
   prototype it was weighed against is in the history (commit 431fe3f).
-- `migration/`: the blueprint, the telemetry ledger and `migration_infographic.html`.
 
 ```sh
 cd rust && cargo test --workspace && cargo clippy --workspace --all-targets

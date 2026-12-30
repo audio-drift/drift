@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use drift_radio::engine::changed;
+use drift_radio::net::cover_url;
 use drift_radio::{Command, CommandSender, Snapshot};
 use windows::Foundation::{TypedEventHandler, Uri};
 use windows::Media::Playback::MediaPlayer;
@@ -64,13 +65,8 @@ pub fn register_scheme() {
     }
 }
 
-/// The controls and the hotkeys; they go when it is dropped.
-pub struct Media {
-    _hotkeys: Option<std::thread::JoinHandle<()>>,
-}
-
 /// Starts the controls on a thread of their own, which hears each snapshot, and the hotkeys on another.
-pub fn start(engine: CommandSender, others: &Others) -> Media {
+pub fn start(engine: CommandSender, others: &Others) {
     let (send, receive) = mpsc::channel::<Arc<Snapshot>>();
     let buttons = engine.clone();
     let _ = std::thread::Builder::new().name("smtc".into()).spawn(move || {
@@ -101,7 +97,7 @@ pub fn start(engine: CommandSender, others: &Others) -> Media {
     others.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arc::new(move |view: &Arc<Snapshot>| {
         let _ = send.send(Arc::clone(view));
     }));
-    Media { _hotkeys: hotkeys(engine) }
+    hotkeys(engine);
 }
 
 fn controls(engine: CommandSender) -> windows::core::Result<(MediaPlayer, SystemMediaTransportControls)> {
@@ -163,7 +159,7 @@ fn update(controls: &SystemMediaTransportControls, view: &Snapshot) -> windows::
         let music = display.MusicProperties()?;
         music.SetTitle(&HSTRING::from(track.title.as_str()))?;
         music.SetArtist(&HSTRING::from(track.artist.as_str()))?;
-        let cover = Uri::CreateUri(&HSTRING::from(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id)))?;
+        let cover = Uri::CreateUri(&HSTRING::from(cover_url(&track.id)))?;
         display.SetThumbnail(&RandomAccessStreamReference::CreateFromUri(&cover)?)?;
     }
     display.Update()
@@ -171,7 +167,7 @@ fn update(controls: &SystemMediaTransportControls, view: &Snapshot) -> windows::
 
 /// RegisterHotKey without a window posts WM_HOTKEY to the registering thread's queue, so the
 /// keys get a thread with a message loop of their own.
-fn hotkeys(engine: CommandSender) -> Option<std::thread::JoinHandle<()>> {
+fn hotkeys(engine: CommandSender) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_NOREPEAT, RegisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     };
@@ -187,31 +183,28 @@ fn hotkeys(engine: CommandSender) -> Option<std::thread::JoinHandle<()>> {
         (MOD_ALT, u32::from(b'V'), Command::ChangeVolume(-5)),
         (MOD_ALT, u32::from(b'B'), Command::ChangeVolume(5)),
     ];
-    std::thread::Builder::new()
-        .name("hotkeys".into())
-        .spawn(move || {
-            #[allow(unsafe_code)]
-            // SAFETY: plain Win32 calls with no pointers but `message`, a MSG owned by this frame
-            // that GetMessageW fills; the hotkeys belong to this thread, which never ends before Drift.
-            unsafe {
-                for (id, (modifiers, code, _)) in keys.iter().enumerate() {
-                    if RegisterHotKey(std::ptr::null_mut(), id as i32, *modifiers, *code) == 0 {
-                        eprintln!("drift: couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it");
-                        drift_radio::log::note(
-                            "smtc",
-                            &format!("couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it"),
-                        );
-                    }
-                }
-                let mut message: MSG = std::mem::zeroed();
-                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                    if message.message == WM_HOTKEY
-                        && let Some((_, _, command)) = keys.get(message.wParam)
-                    {
-                        engine.send(command.clone());
-                    }
+    let _ = std::thread::Builder::new().name("hotkeys".into()).spawn(move || {
+        #[allow(unsafe_code)]
+        // SAFETY: plain Win32 calls with no pointers but `message`, a MSG owned by this frame
+        // that GetMessageW fills; the hotkeys belong to this thread, which never ends before Drift.
+        unsafe {
+            for (id, (modifiers, code, _)) in keys.iter().enumerate() {
+                if RegisterHotKey(std::ptr::null_mut(), id as i32, *modifiers, *code) == 0 {
+                    eprintln!("drift: couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it");
+                    drift_radio::log::note(
+                        "smtc",
+                        &format!("couldn't take hotkey {modifiers:#x}+{code:#x}, another app holds it"),
+                    );
                 }
             }
-        })
-        .ok()
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                if message.message == WM_HOTKEY
+                    && let Some((_, _, command)) = keys.get(message.wParam)
+                {
+                    engine.send(command.clone());
+                }
+            }
+        }
+    });
 }

@@ -19,35 +19,32 @@ fn track() -> impl Strategy<Value = Track> {
     ("[a-zA-Z0-9_-]{11}", title()).prop_map(|(id, title)| Track::new(id, title, "A"))
 }
 
+/// Every parser's two entry points give the same.
+fn backends_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
+    prop_assert_eq!(drift_core::parse_radio(bytes), simd::parse_radio(bytes));
+    prop_assert_eq!(drift_core::parse_search(bytes), simd::parse_search(bytes));
+    prop_assert_eq!(drift_core::parse_entries(bytes), simd::parse_entries(bytes));
+    prop_assert_eq!(drift_core::parse_genres(bytes), simd::parse_genres(bytes));
+    prop_assert_eq!(drift_core::parse_playlists(bytes), simd::parse_playlists(bytes));
+    prop_assert_eq!(drift_core::parse_artist(bytes), simd::parse_artist(bytes));
+    prop_assert_eq!(drift_core::parse_artists(bytes), simd::parse_artists(bytes));
+    prop_assert_eq!(drift_core::parse_track_artists(bytes), simd::parse_track_artists(bytes));
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     /// Malformed bytes yield nothing, never a panic, and both backends agree.
     #[test]
     fn parsers_never_panic_and_agree(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-        prop_assert_eq!(drift_core::parse_radio(&bytes), simd::parse_radio(&bytes));
-        prop_assert_eq!(drift_core::parse_search(&bytes), simd::parse_search(&bytes));
-        prop_assert_eq!(drift_core::parse_entries(&bytes), simd::parse_entries(&bytes));
-        prop_assert_eq!(drift_core::parse_genres(&bytes), simd::parse_genres(&bytes));
-        prop_assert_eq!(drift_core::parse_playlists(&bytes), simd::parse_playlists(&bytes));
-        prop_assert_eq!(drift_core::parse_artist(&bytes), simd::parse_artist(&bytes));
-        prop_assert_eq!(drift_core::parse_artists(&bytes), simd::parse_artists(&bytes));
-        prop_assert_eq!(drift_core::parse_track_artists(&bytes), simd::parse_track_artists(&bytes));
+        backends_agree(&bytes)?;
     }
 
     /// Valid JSON of any shape: the two backends see the same renderers.
     #[test]
     fn backends_agree_on_any_json(json in arb_json()) {
-        let raw = json.to_string();
-        let b = raw.as_bytes();
-        prop_assert_eq!(drift_core::parse_radio(b), simd::parse_radio(b));
-        prop_assert_eq!(drift_core::parse_search(b), simd::parse_search(b));
-        prop_assert_eq!(drift_core::parse_playlists(b), simd::parse_playlists(b));
-        prop_assert_eq!(drift_core::parse_genres(b), simd::parse_genres(b));
-        prop_assert_eq!(drift_core::parse_entries(b), simd::parse_entries(b));
-        prop_assert_eq!(drift_core::parse_artist(b), simd::parse_artist(b));
-        prop_assert_eq!(drift_core::parse_artists(b), simd::parse_artists(b));
-        prop_assert_eq!(drift_core::parse_track_artists(b), simd::parse_track_artists(b));
+        backends_agree(json.to_string().as_bytes())?;
     }
 
     /// A song key is never empty; a key built from a key is the same key.

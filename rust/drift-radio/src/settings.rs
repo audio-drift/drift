@@ -104,11 +104,6 @@ impl Settings {
         Self::default()
     }
 
-    /// The raw value, if set.
-    pub fn value(&self, key: &str) -> Option<&Value> {
-        self.values.get(key)
-    }
-
     /// True if the key is set.
     pub fn contains(&self, key: &str) -> bool {
         self.values.contains_key(key)
@@ -182,20 +177,21 @@ impl Settings {
 
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        if let Err(e) = write(path, &self.values) {
+        let json = serde_json::to_vec_pretty(&self.values).map_err(Into::into);
+        if let Err(e) = json.and_then(|json| write_whole(path, &json)) {
             log::note("settings", &format!("couldn't save settings.json: {e}"));
         }
     }
 }
 
-/// By a temporary file and a rename, so a crash midway leaves the old one whole.
-fn write(path: &Path, values: &BTreeMap<String, Value>) -> std::io::Result<()> {
+/// Writes a file by a temporary one and a rename, so a crash midway leaves the old one whole.
+pub(crate) fn write_whole(path: &Path, json: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let temporary = path.with_extension("json.new");
     let mut file = File::create(&temporary)?;
-    file.write_all(&serde_json::to_vec_pretty(values)?)?;
+    file.write_all(json)?;
     // On the disk before the rename is, or a power cut could leave an empty file under the real name.
     file.sync_all()?;
     drop(file);
@@ -245,6 +241,11 @@ fn import_qt(dir: &Path) -> BTreeMap<String, Value> {
     let raw = read_defaults();
     #[cfg(not(any(windows, target_os = "macos")))]
     let raw = std::fs::read_to_string(dir.join("drift.conf")).map(|text| parse_ini(&text)).unwrap_or_default();
+    typed_all(&raw)
+}
+
+/// The Qt app's values as this app keeps them.
+fn typed_all(raw: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Value> {
     QT_KEYS.iter().filter_map(|&(key, kind)| Some((key.to_owned(), typed(kind, raw.get(key)?.clone())?))).collect()
 }
 
@@ -402,9 +403,7 @@ mod tests {
         let json = br#"{"playlistUrl": "https://music.youtube.com/playlist?list=PLx", "volume": 65,
             "normalize": false, "disliked": ["aaaaaaaaaaa"], "last.track": ["a", "Song, A", "X"],
             "last.position": 42, "NSWindow Frame drift": "0 0 720 560"}"#;
-        let raw = parse_defaults(json);
-        let values: BTreeMap<_, _> =
-            QT_KEYS.iter().filter_map(|&(k, kind)| Some((k, typed(kind, raw.get(k)?.clone())?))).collect();
+        let values = typed_all(&parse_defaults(json));
         assert_eq!(values["volume"], 65);
         assert_eq!(values["normalize"], false);
         assert_eq!(values["disliked"], serde_json::json!(["aaaaaaaaaaa"]));
@@ -421,8 +420,7 @@ mod tests {
         let raw = parse_ini(ini);
         assert_eq!(raw["last/track"], ["a", "Song, A", "X"]);
         assert_eq!(raw["last/genre"], ["Chill", "chill", "", "", ""]);
-        let values: BTreeMap<_, _> =
-            QT_KEYS.iter().filter_map(|&(k, kind)| Some((k, typed(kind, raw.get(k)?.clone())?))).collect();
+        let values = typed_all(&raw);
         assert_eq!(values["volume"], 65);
         assert_eq!(values["normalize"], false);
         assert_eq!(values["playlistUrl"], "https://music.youtube.com/playlist?list=PLx");

@@ -433,6 +433,8 @@ pub enum Message {
     YtdlpDownloaded(String),
     /// The update of Drift's own yt-dlp ended.
     YtdlpUpdated(tools::YtdlpUpdate),
+    /// Drift quits: says so once everything is saved and mpv has ended. `run` takes it.
+    Quit(Sender<()>),
 }
 
 /// A stream link [`Io::find_links`] or [`Io::direct_links`] found.
@@ -961,7 +963,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The effects, for tests.
-    pub fn io(&mut self) -> &mut I {
+    #[cfg(test)]
+    fn io(&mut self) -> &mut I {
         &mut self.io
     }
 
@@ -1010,6 +1013,7 @@ impl<I: Io> Backend<I> {
                 self.position = (self.position + 1) % self.duration.max(1);
                 self.emit(changed::POSITION);
             }
+            Message::Quit(_) => {}
         }
         // Any of these may have ended the last yt-dlp a new one waits for.
         self.install_ytdlp();
@@ -1117,7 +1121,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The track playing.
-    pub fn current(&self) -> &Track {
+    #[cfg(test)]
+    fn current(&self) -> &Track {
         &self.current
     }
 
@@ -1127,7 +1132,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The radio's queue, for tests that set it up as `Backend`'s did.
-    pub fn radio(&mut self) -> &mut RadioQueue<SplitMix64> {
+    #[cfg(test)]
+    fn radio(&mut self) -> &mut RadioQueue<SplitMix64> {
         &mut self.radio
     }
 
@@ -1160,12 +1166,14 @@ impl<I: Io> Backend<I> {
     }
 
     /// The error line.
-    pub fn error(&self) -> &str {
+    #[cfg(test)]
+    fn error(&self) -> &str {
         &self.error
     }
 
     /// The mood or genre playing.
-    pub fn genre(&self) -> &str {
+    #[cfg(test)]
+    fn genre(&self) -> &str {
         &self.genre.title
     }
 
@@ -1367,7 +1375,6 @@ impl<I: Io> Backend<I> {
         while let Some(track) = self.radio.queue().len().checked_sub(1).and_then(|last| self.radio.take_at(last)) {
             kept.radio.push_front(track);
         }
-        kept.radio.set_current(self.current.clone());
         self.radio = kept.radio;
         self.chain = kept.chain;
         self.genre = kept.genre;
@@ -1454,9 +1461,6 @@ impl<I: Io> Backend<I> {
         if query.is_empty() {
             return;
         }
-        self.search_request = None;
-        self.playlist_search_request = None;
-        self.artist_search_request = None;
         self.set_error("", false);
         self.set_status(&self.tr("Searching…"));
         self.query = query.to_owned();
@@ -2412,7 +2416,6 @@ impl<I: Io> Backend<I> {
             }
         }
         self.current = next;
-        self.radio.set_current(self.current.clone());
         self.play = Play::default();
         self.resume_at = 0;
         self.looked_at = None;
@@ -3221,7 +3224,6 @@ impl<I: Io> Backend<I> {
                 self.set_error(&self.tr("Couldn't play several tracks in a row. Press N to try again."), false);
             }
             self.current = Track::default();
-            self.radio.set_current(Track::default());
             self.cover = None;
             self.emit(changed::CURRENT | changed::PLAYING | changed::COVER);
             return;
@@ -4015,11 +4017,6 @@ pub struct Options {
     pub demo: Option<Option<Arc<Cover>>>,
 }
 
-enum Inbox {
-    Message(Message),
-    Quit(Sender<()>),
-}
-
 /// The engine's thread. Dropping the handle stops it and mpv.
 pub struct Handle {
     sender: CommandSender,
@@ -4029,18 +4026,9 @@ pub struct Handle {
 impl Handle {
     /// Starts the engine, which calls `observer` after each change.
     pub fn start(i18n: I18n, settings: settings::Shared, observer: Observer, options: Options) -> Self {
-        let (send, receive) = mpsc::channel::<Message>();
-        let (inbox, mailbox) = mpsc::channel::<Inbox>();
-        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         // Messages from the workers and commands from the window go through one queue.
-        let forward = inbox.clone();
-        thread::spawn(move || {
-            for message in receive {
-                if forward.send(Inbox::Message(message)).is_err() {
-                    return;
-                }
-            }
-        });
+        let (send, mailbox) = mpsc::channel::<Message>();
+        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let io = RealIo {
             send: send.clone(),
             mpv: None,
@@ -4067,7 +4055,7 @@ impl Handle {
             .name("engine".into())
             .spawn(move || run(backend, &mailbox, &shared, &observer, demo))
             .expect("the engine thread starts");
-        Self { sender: CommandSender { inbox, snapshot }, thread: Some(thread) }
+        Self { sender: CommandSender { send, snapshot }, thread: Some(thread) }
     }
 
     /// Asks the engine for something.
@@ -4098,14 +4086,14 @@ impl Drop for Handle {
 /// Sends commands from any thread, and reads the latest state.
 #[derive(Clone)]
 pub struct CommandSender {
-    inbox: Sender<Inbox>,
+    send: Sender<Message>,
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
 }
 
 impl CommandSender {
     /// Asks the engine for something.
     pub fn send(&self, command: Command) {
-        let _ = self.inbox.send(Inbox::Message(Message::Command(command)));
+        let _ = self.send.send(Message::Command(command));
     }
 
     /// The latest state.
@@ -4116,7 +4104,7 @@ impl CommandSender {
     /// Stops the engine and mpv, saving where the track is, and waits until they are.
     pub fn stop(&self) {
         let (done, wait) = mpsc::channel();
-        if self.inbox.send(Inbox::Quit(done)).is_ok() {
+        if self.send.send(Message::Quit(done)).is_ok() {
             let _ = wait.recv_timeout(Duration::from_secs(2));
         }
     }
@@ -4124,7 +4112,7 @@ impl CommandSender {
 
 fn run(
     mut backend: Backend<RealIo>,
-    mailbox: &Receiver<Inbox>,
+    mailbox: &Receiver<Message>,
     shared: &Mutex<Arc<Snapshot>>,
     observer: &Observer,
     demo: bool,
@@ -4144,7 +4132,7 @@ fn run(
         let message = if demo {
             match mailbox.recv_timeout(Duration::from_secs(1)) {
                 Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) => Inbox::Message(Message::Tick),
+                Err(RecvTimeoutError::Timeout) => Message::Tick,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
@@ -4157,14 +4145,14 @@ fn run(
         let (mut next, mut handled) = (Some(message), 0);
         while let Some(message) = next {
             match message {
-                Inbox::Message(message) => backend.handle(message),
-                Inbox::Quit(done) => {
+                Message::Quit(done) => {
                     backend.shutdown();
                     // Ends mpv.
                     drop(backend);
                     let _ = done.send(());
                     return;
                 }
+                message => backend.handle(message),
             }
             // A window that never empties still sees changes.
             handled += 1;

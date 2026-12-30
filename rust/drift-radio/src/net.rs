@@ -86,21 +86,25 @@ pub fn refuses_stream(url: &str) -> bool {
     matches!(answer, Err(ureq::Error::StatusCode(403)))
 }
 
-/// One of the pictures YouTube has of a video, a JPEG.
-fn thumbnail(id: &str, name: &str) -> Option<Vec<u8>> {
-    let url = format!("https://i.ytimg.com/vi/{id}/{name}.jpg");
-    agent().get(&url).call().ok()?.body_mut().read_to_vec().ok()
+/// A picture's bytes.
+fn download(url: &str) -> Option<Vec<u8>> {
+    agent().get(url).call().ok()?.body_mut().read_to_vec().ok()
 }
 
-/// A video's cover as YouTube serves it, a 320×180 JPEG.
+/// Where YouTube has a video's cover as a 320×180 JPEG; every video has one.
+pub fn cover_url(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")
+}
+
+/// That JPEG.
 pub fn cover_jpeg(id: &str) -> Option<Vec<u8>> {
-    thumbnail(id, "mqdefault")
+    download(&cover_url(id))
 }
 
 /// A video's cover, cropped square as the window shows it: from the 640×480 picture, or for a video without one
-/// from the 320×180 one, which every video has.
+/// from the 320×180 one.
 pub fn cover(id: &str) -> Option<Arc<Cover>> {
-    let large = thumbnail(id, "sddefault").and_then(|jpeg| crop(&jpeg, true));
+    let large = download(&format!("https://i.ytimg.com/vi/{id}/sddefault.jpg")).and_then(|jpeg| crop(&jpeg, true));
     large.or_else(|| decode_cover(&cover_jpeg(id)?))
 }
 
@@ -121,8 +125,7 @@ pub fn picture(url: &str, side: u32) -> Option<Arc<Cover>> {
     if !url.starts_with("https://") {
         return None;
     }
-    let bytes = agent().get(&sized(url, side)).call().ok()?.body_mut().read_to_vec().ok()?;
-    let picture = decode_cover(&bytes)?;
+    let picture = decode_cover(&download(&sized(url, side))?)?;
     Some(if side <= ROW_COVER { Arc::new(shrink(&picture)) } else { picture })
 }
 
@@ -173,6 +176,11 @@ pub fn get(url: &str, user_agent: &str, timeout: Duration) -> Result<ureq::http:
         crate::log::note("net", &format!("{url}: {e}"));
         e.to_string()
     })
+}
+
+/// The whole of what is there, up to ureq's limit of 10 MB.
+pub(crate) fn get_whole(url: &str, user_agent: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    get(url, user_agent, timeout)?.body_mut().read_to_vec().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
