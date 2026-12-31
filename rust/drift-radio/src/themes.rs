@@ -32,6 +32,13 @@
 //!   --background-image: none;   /* none, cover (the track's), or url("~/Pictures/sea.jpg") */
 //!   --background-blur: 24px;
 //!   --background-dim: 60%;      /* how much of the background colour covers the picture */
+//!   --lyrics-current: auto;     /* the line being sung; auto: --text, on the wall the accent */
+//!   --lyrics-past: auto;        /* the lines before it; auto: --text-faint */
+//!   --lyrics-next: auto;        /* the lines after it; auto: --text-muted */
+//!   --lyrics-size: auto;        /* the lines' letters, 10px to 64px; auto: each look's own */
+//!   --lyrics-weight: auto;      /* the line being sung, 100 to 900 */
+//!   --lyrics-gap: auto;         /* between the lines, up to 64px */
+//!   --lyrics-align: auto;       /* left or center; auto: each look's own */
 //! }
 //! ```
 
@@ -90,6 +97,13 @@ const EXAMPLE: &str = r#"/* My theme */
   --background-image: none;   /* none, cover (the track's cover), or url("~/Pictures/sea.jpg") */
   --background-blur: 24px;
   --background-dim: 60%;      /* how much of the background colour lies over the picture */
+  --lyrics-current: auto;     /* the line being sung; auto: --text, on the wall the accent */
+  --lyrics-past: auto;        /* the lines before it; auto: --text-faint */
+  --lyrics-next: auto;        /* the lines after it; auto: --text-muted */
+  --lyrics-size: auto;        /* the lines' letters, like 24px; auto: each look's own */
+  --lyrics-weight: auto;      /* the line being sung, 100 to 900 */
+  --lyrics-gap: auto;         /* between the lines, like 12px */
+  --lyrics-align: auto;       /* left or center; auto: each look's own */
 }
 "#;
 
@@ -103,6 +117,25 @@ pub enum Backdrop {
     /// A picture on disk.
     Image(PathBuf),
 }
+
+/// How the lyrics look, where a theme says so; `None`: as each look has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsStyle {
+    /// The line being sung, those before it and those after it.
+    pub current: Option<Rgba>,
+    pub past: Option<Rgba>,
+    pub next: Option<Rgba>,
+    /// The letters' size in pixels, [`LYRICS_SIZES`].
+    pub size: Option<u32>,
+    /// The weight of the line being sung.
+    pub weight: Option<u32>,
+    /// The pixels between two lines.
+    pub gap: Option<u32>,
+    pub centered: Option<bool>,
+}
+
+/// Smaller letters can't be read, and larger ones don't fit the narrowest window.
+const LYRICS_SIZES: (u32, u32) = (10, 64);
 
 /// A theme's colours and background.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +177,7 @@ pub struct Palette {
     pub blur: u32,
     /// How much of the background colour lies over the picture, in percent.
     pub dim: u32,
+    pub lyrics: LyricsStyle,
 }
 
 impl Palette {
@@ -172,6 +206,7 @@ impl Palette {
             backdrop: Backdrop::None,
             blur: 24,
             dim: 60,
+            lyrics: LyricsStyle::default(),
         }
     }
 
@@ -356,6 +391,16 @@ pub fn parse(css: &str, dir: Option<&Path>) -> Palette {
             "background-image" => set(&mut palette.backdrop, parse_backdrop(value, dir)),
             "background-blur" => set(&mut palette.blur, parse_length(value).map(|b| b.min(100))),
             "background-dim" => set(&mut palette.dim, parse_fraction(value)),
+            "lyrics-current" => set_or_auto(&mut palette.lyrics.current, auto, color()),
+            "lyrics-past" => set_or_auto(&mut palette.lyrics.past, auto, color()),
+            "lyrics-next" => set_or_auto(&mut palette.lyrics.next, auto, color()),
+            "lyrics-size" => {
+                let size = parse_length(value).map(|size| size.clamp(LYRICS_SIZES.0, LYRICS_SIZES.1));
+                set_or_auto(&mut palette.lyrics.size, auto, size);
+            }
+            "lyrics-weight" => set_or_auto(&mut palette.lyrics.weight, auto, parse_weight(value)),
+            "lyrics-gap" => set_or_auto(&mut palette.lyrics.gap, auto, parse_length(value).map(|gap| gap.min(64))),
+            "lyrics-align" => set_or_auto(&mut palette.lyrics.centered, auto, parse_centered(value)),
             _ => {}
         }
     }
@@ -430,6 +475,24 @@ pub fn parse_color(value: &str) -> Option<Rgba> {
 fn parse_length(value: &str) -> Option<u32> {
     let number = value.trim().strip_suffix("px").unwrap_or(value).trim().parse::<f64>().ok()?;
     (number.is_finite() && number >= 0.0).then(|| number.round().min(f64::from(u32::MAX)) as u32)
+}
+
+/// `100` to `900`, `normal` or `bold`.
+fn parse_weight(value: &str) -> Option<u32> {
+    match value.to_ascii_lowercase().as_str() {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        number => number.parse().ok().map(|weight: u32| weight.clamp(100, 900)),
+    }
+}
+
+/// `center`, or `left` for not.
+fn parse_centered(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "center" => Some(true),
+        "left" | "start" => Some(false),
+        _ => None,
+    }
 }
 
 /// `60%` or `0.6`, as a whole percent, at most 100.
@@ -563,6 +626,32 @@ mod tests {
         let palette = parse(":root { --text-muted: #fff; --text-muted: auto }", None);
         assert_eq!(palette.text_muted, None);
         assert_eq!(fade([255, 255, 255, 255], 0.5), [255, 255, 255, 128]);
+    }
+
+    #[test]
+    fn reads_the_lyrics_look() {
+        let lyrics = |css: &str| parse(css, None).lyrics;
+        let all = ":root { --lyrics-current: #fff; --lyrics-past: #010203; --lyrics-next: rgba(0,0,0,0.5); \
+                   --lyrics-size: 28px; --lyrics-weight: 800; --lyrics-gap: 14px; --lyrics-align: Center }";
+        let read = LyricsStyle {
+            current: Some([255; 4]),
+            past: Some([1, 2, 3, 255]),
+            next: Some([0, 0, 0, 128]),
+            size: Some(28),
+            weight: Some(800),
+            gap: Some(14),
+            centered: Some(true),
+        };
+        assert_eq!(lyrics(all), read);
+        // What is out of bounds goes to the nearest there is, and what can't be read changes nothing.
+        let edges = lyrics("--lyrics-size: 500px; --lyrics-gap: 999; --lyrics-weight: 5; --lyrics-align: justify");
+        assert_eq!((edges.size, edges.gap, edges.weight, edges.centered), (Some(64), Some(64), Some(100), None));
+        assert_eq!(lyrics("--lyrics-size: 1px; --lyrics-weight: bold").size, Some(10));
+        assert_eq!(lyrics("--lyrics-size: big; --lyrics-weight: heavy; --lyrics-gap: -4px"), LyricsStyle::default());
+        assert_eq!(lyrics("--lyrics-align: center; --lyrics-align: auto").centered, None);
+        // The example lists them all, and changes nothing by it.
+        assert_eq!(lyrics(EXAMPLE), LyricsStyle::default());
+        assert_eq!(EXAMPLE.matches("--lyrics-").count(), 7);
     }
 
     #[test]

@@ -1,11 +1,11 @@
-//! The Terminal layout's page: Home, Up next, Liked, an artist's card or the search's results as one flat list of
-//! rows, so that one cursor goes through all of them, and the font it is all written in.
+//! The Terminal layout's page: Home, Up next, Liked, an artist's card, the lyrics or the search's results as one flat
+//! list of rows, so that one cursor goes through all of them, and the font it is all written in.
 
 use std::collections::HashMap;
 
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeDelta};
-use drift_core::Track;
-use drift_radio::engine::{Snapshot, changed};
+use drift_core::{Lyrics, Track};
+use drift_radio::engine::{LyricsState, Snapshot, changed};
 use slint::fontique_012::fontique::GenericFamily;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -244,6 +244,46 @@ impl Page<'_> {
             self.named(TermKind::FoundPlaylist, &playlist.id, &playlist.title, &playlist.details, index);
         }
     }
+
+    fn lyrics(&mut self) {
+        let (view, tr) = (self.view, self.tr);
+        let lyrics = match lyrics_or_note(view) {
+            Ok(lyrics) => lyrics,
+            Err(note) => {
+                self.add(TermKind::Note, tr(note));
+                return;
+            }
+        };
+        if lyrics.starts.is_empty() {
+            self.add(TermKind::Note, tr(UNTIMED));
+        }
+        for (index, line) in lyrics.lines.iter().enumerate() {
+            // The cursor passes over the blank lines between the verses.
+            let kind = if line.trim().is_empty() { TermKind::Note } else { TermKind::Lyric };
+            let row = self.add(kind, line.as_str());
+            row.index = at(index);
+            row.current = view.lyrics_line == Some(index);
+        }
+        if !lyrics.source.is_empty() {
+            self.add(TermKind::Note, lyrics.source.as_str());
+        }
+    }
+}
+
+/// Said over lyrics that can't follow the song.
+pub const UNTIMED: &str = "These lyrics come without times, so they don't follow the song";
+
+/// The lyrics, or what to say in their place.
+pub fn lyrics_or_note(view: &Snapshot) -> Result<&Lyrics, &'static str> {
+    if view.current.id.is_empty() {
+        return Err("Nothing is playing");
+    }
+    match &view.lyrics {
+        LyricsState::Unasked | LyricsState::Loading => Err("Loading…"),
+        LyricsState::Missing => Err("YouTube Music has no lyrics for this track"),
+        LyricsState::Failed => Err("Couldn't load the lyrics. Press W twice to try again."),
+        LyricsState::Found(lyrics) => Ok(lyrics),
+    }
 }
 
 /// Notes on each row which one the cursor goes to from it, up and down: past the headings, or nowhere at the ends.
@@ -289,7 +329,9 @@ const LISTED: u32 = changed::CURRENT
     | changed::LIKED_ARTISTS
     | changed::MOST_PLAYED
     | changed::PLAYS
-    | changed::ARTIST;
+    | changed::ARTIST
+    | changed::LYRICS
+    | changed::LYRICS_LINE;
 
 /// Brings the rows up to date after a change of the snapshot.
 pub fn refresh(window: &MainWindow, view: &Snapshot, all: bool) {
@@ -332,6 +374,7 @@ pub fn list(window: &MainWindow, view: &Snapshot) {
             page_rows.liked(&named.map(|row| (row.id, (row.details, row.singers))).collect());
         }
         Section::Artist => page_rows.artist(),
+        Section::Lyrics => page_rows.lyrics(),
         Section::Results => page_rows.results(),
         Section::UpNext | Section::Track => page_rows.up_next(started),
     }
@@ -362,7 +405,12 @@ pub fn list(window: &MainWindow, view: &Snapshot) {
         let after = rows.iter().enumerate().skip(from).find(|(_, row)| picks(row));
         after.or_else(|| rows.iter().enumerate().rfind(|(_, row)| picks(row))).map(|(at, _)| at)
     };
-    let cursor = found.or_else(|| near(if waits || picked.is_none() { 0 } else { place }));
+    // In the lyrics it goes with the song until it is moved, past the blank lines, and waits on the first one.
+    let follows = section == Section::Lyrics && !window.get_cursor_moved();
+    let line = view.lyrics_line.map_or(NEVER, at);
+    let sung = rows.iter().rposition(|row| row.kind == TermKind::Lyric && row.index <= line);
+    let sung = sung.or_else(|| rows.iter().position(picks)).filter(|_| follows);
+    let cursor = sung.or(found).or_else(|| near(if waits || picked.is_none() { 0 } else { place }));
     let gone = picked.as_ref().is_some_and(|picked| cursor.is_none_or(|at| key(&rows[at]) != key(picked)));
     let seen = window.invoke_cursor_in_sight();
 
@@ -374,6 +422,10 @@ pub fn list(window: &MainWindow, view: &Snapshot) {
         window.invoke_rows_opened();
     } else if moved {
         window.invoke_rows_moved(gone, seen);
+    }
+    // Who scrolled away from the cursor is left there. Lyrics that have just come had no cursor.
+    if sung.is_some() && (!same_page || picked.is_none() || (seen && cursor.map(at) != Some(before))) {
+        window.invoke_center_cursor();
     }
 }
 

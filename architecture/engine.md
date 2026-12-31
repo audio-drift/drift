@@ -4,7 +4,7 @@
 
 ## drift-core
 
-**drift-core**: the I/O-free radio core in safe Rust (`#![forbid(unsafe_code)]`): the yt-dlp (`parse_entries`) and YouTube Music (`parse_radio`, `parse_search`, `parse_genres`, `parse_playlists`, `parse_artist`, `parse_artists`, `parse_track_artists`) parsers, each a generic body over `JsonNode` with a serde_json and a simd-json (`simd::`, what the app uses) entry point; `song_key`, `is_link`, `link_id`; `merge_genres`; and `RadioQueue`, the seed/queue state machine (`set_seeds`, `next_seed`, `add_radio`, and `add_seed` / `remove_seed` for a like that comes or goes while the likes play). It reproduces Qt's JSON and QString quirks (BOM, 1024-level nesting, case rules), so the Qt app's settings and behaviour carry over. Tests drive it with JSON fixtures and no network.
+**drift-core**: the I/O-free radio core in safe Rust (`#![forbid(unsafe_code)]`): the yt-dlp (`parse_entries`) and YouTube Music (`parse_radio`, `parse_search`, `parse_genres`, `parse_playlists`, `parse_artist`, `parse_artists`, `parse_track_artists`, `parse_lyrics_page`, `parse_lyrics`) parsers, each a generic body over `JsonNode` with a serde_json and a simd-json (`simd::`, what the app uses) entry point; `song_key`, `is_link`, `link_id`; `merge_genres`; and `RadioQueue`, the seed/queue state machine (`set_seeds`, `next_seed`, `add_radio`, and `add_seed` / `remove_seed` for a like that comes or goes while the likes play). It reproduces Qt's JSON and QString quirks (BOM, 1024-level nesting, case rules), so the Qt app's settings and behaviour carry over. Tests drive it with JSON fixtures and no network.
 
 ## The engine's thread
 

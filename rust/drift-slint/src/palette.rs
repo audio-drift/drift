@@ -8,12 +8,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use drift_core::{Tile, Track};
-use drift_radio::engine::{Snapshot, changed};
+use drift_radio::engine::{LyricsState, Snapshot, changed};
 use drift_radio::net;
 use slint::{ComponentHandle, Image, Model, SharedString, VecModel};
 
 use crate::app::{length, link_to_share, model, picture, pixels, singers, small_cover, sync};
-use crate::terminal::{at, now, start_times, started};
+use crate::terminal::{UNTIMED, at, lyrics_or_note, now, start_times, started};
 use crate::{MainWindow, PaletteIcon, PaletteKind, PaletteRow, Section, Tr, WindowLayout};
 
 /// The side of the covers' places in `main.slint`.
@@ -52,6 +52,7 @@ enum Level {
     Liked,
     MostPlayed,
     Genres,
+    Lyrics,
     Settings,
     Themes,
     Layouts,
@@ -75,24 +76,44 @@ enum Level {
 enum Act {
     Open(Level),
     // These start something, and the first list is there again.
-    Queued { id: String, at: usize },
+    Queued {
+        id: String,
+        at: usize,
+    },
     Liked(String),
-    Found { id: String, at: usize },
+    Found {
+        id: String,
+        at: usize,
+    },
     TopSong(String),
     Release(String),
     AllLiked,
     Playlist,
     Genre(i32),
-    FoundPlaylist { id: String, at: usize },
+    FoundPlaylist {
+        id: String,
+        at: usize,
+    },
     FoundAll,
     PlayArtist,
     Submit(String),
     // These are done to a song, and its list is there again.
-    First { id: String, at: usize },
-    Remove { id: String, at: usize },
+    First {
+        id: String,
+        at: usize,
+    },
+    Remove {
+        id: String,
+        at: usize,
+    },
     Unlike(String),
     CopyLink(String),
     // These leave the list as it is.
+    /// A line of the lyrics of the track with this id.
+    Line {
+        id: String,
+        at: usize,
+    },
     LikeQueued(String),
     LikeArtist,
     Pause,
@@ -199,6 +220,7 @@ impl Act {
             Self::First { id, at: row } => window.invoke_play_next(id.into(), at(*row)),
             Self::Remove { id, at: row } => window.invoke_remove_queued(id.into(), at(*row)),
             Self::Unlike(id) => window.invoke_unlike(id.into()),
+            Self::Line { id, at: row } => window.invoke_play_line(id.into(), at(*row)),
             Self::CopyLink(link) => window.invoke_copy_link(link.into()),
             Self::LikeQueued(id) => window.invoke_like_queued(id.into()),
             Self::LikeArtist => window.invoke_toggle_artist_like(),
@@ -378,6 +400,7 @@ impl Page<'_> {
             self.place(PaletteIcon::Heart, "Liked", count(view.likes.len()), Level::Liked),
             self.place(PaletteIcon::Home, "Your most played", "", Level::MostPlayed),
             self.place(PaletteIcon::Note, "Moods and genres", "", Level::Genres),
+            self.place(PaletteIcon::Lyrics, "Lyrics", "", Level::Lyrics),
             self.place(PaletteIcon::Gear, "Settings", "", Level::Settings),
         ];
         if found(view) {
@@ -536,6 +559,31 @@ impl Page<'_> {
         self.narrowed("Playlists", playlists);
     }
 
+    fn lyrics(&mut self) {
+        let (view, tr) = (self.view, self.tr);
+        let lyrics = match lyrics_or_note(view) {
+            Ok(lyrics) => lyrics,
+            // W is a letter for the field here.
+            Err(_) if view.lyrics == LyricsState::Failed => {
+                return self.note(tr("Couldn't load the lyrics. Go back and open them again."));
+            }
+            Err(note) => return self.note(tr(note)),
+        };
+        let all = self.typed.is_empty();
+        if all && lyrics.starts.is_empty() {
+            self.note(tr(UNTIMED));
+        }
+        let lines = lyrics.lines.iter().enumerate().filter(|(_, line)| !line.trim().is_empty());
+        let lines = lines.map(|(at, line)| {
+            let (row, act) = self.named(PaletteIcon::Note, line, "", Act::Line { id: view.current.id.clone(), at });
+            (PaletteRow { current: view.lyrics_line == Some(at), ..row }, act)
+        });
+        self.narrowed("", lines.collect());
+        if all && !lyrics.source.is_empty() {
+            self.note(lyrics.source.as_str());
+        }
+    }
+
     fn artist(&mut self) {
         let view = self.view;
         let Some(artist) = &view.artist else { return };
@@ -659,6 +707,8 @@ const LISTED: u32 = changed::CURRENT
     | changed::LIKED_ARTISTS
     | changed::MOST_PLAYED
     | changed::ARTIST
+    | changed::LYRICS
+    | changed::LYRICS_LINE
     | changed::ROW_COVERS
     | changed::PICTURES;
 
@@ -748,6 +798,7 @@ impl State {
             Some(Level::Liked) => tr("Liked"),
             Some(Level::MostPlayed) => tr("Your most played"),
             Some(Level::Genres) => tr("Moods and genres"),
+            Some(Level::Lyrics) => tr("Lyrics"),
             Some(Level::Settings) => tr("Settings"),
             Some(Level::Themes) => tr("Theme"),
             Some(Level::Layouts) => tr("Layout"),
@@ -765,6 +816,9 @@ impl State {
             self.show(None);
         }
         window.set_started(started(view, window.get_started(), now()));
+        // They are only asked for while they show.
+        let reading = self.top() == Some(&Level::Lyrics);
+        window.set_palette_lyrics(reading);
         if window.get_palette_rows().as_any().downcast_ref::<VecModel<PaletteRow>>().is_none() {
             window.set_palette_rows(model(Vec::new()));
         }
@@ -803,6 +857,7 @@ impl State {
                     page.note(tr("Loading moods and genres…"));
                 }
             }
+            Some(Level::Lyrics) => page.lyrics(),
             Some(Level::Settings) => page.narrowed("", page.settings()),
             Some(Level::Themes) => page.narrowed("", page.themes()),
             Some(Level::Layouts) => page.narrowed("", page.layouts()),
@@ -827,7 +882,14 @@ impl State {
             let alike = rows.iter().enumerate().filter(|(_, row)| !row.key.is_empty() && row.key == *wanted);
             alike.map(|(at, _)| at).min_by_key(|at| at.abs_diff(place))
         };
-        let first = || rows.iter().position(|row| !row.key.is_empty());
+        let top = || rows.iter().position(|row| !row.key.is_empty());
+        // In the lyrics the cursor goes with the song until it is moved, past the blank lines, and waits on the first one.
+        let sung = (reading && field.trim().is_empty()).then(|| {
+            let sung = |line| acts.iter().rposition(|act| matches!(act, Some(Act::Line { at, .. }) if *at <= line));
+            view.lyrics_line.and_then(sung).or_else(top)
+        });
+        let sung = sung.flatten();
+        let first = || sung.or_else(top);
         let led_back = match &cursor {
             Cursor::On(Some((key, place))) => nearest(key, *place),
             _ => None,
@@ -854,6 +916,10 @@ impl State {
         window.set_palette_crumb(crumb);
         self.put(window, now_on);
         window.invoke_palette_listed(opened, moved, gone, seen);
+        // Who scrolled away from the cursor is left there. Lyrics that have just come had no cursor.
+        if sung.is_some() && !self.moved && (opened || before < 0 || (seen && now_on.map(at) != Some(before))) {
+            window.invoke_center_palette_cursor();
+        }
     }
 
     /// The cursor goes to this row, and a theme there is looked at.
@@ -984,6 +1050,10 @@ impl State {
                 return;
             }
         }
+        // With other lyrics the cursor goes with the song again.
+        if view.changed(changed::LYRICS) && self.top() == Some(&Level::Lyrics) {
+            self.moved = false;
+        }
         if view.changed(changed::UPCOMING) && !self.follow(view) {
             self.leave(window, view);
             window.invoke_hold_palette();
@@ -1045,6 +1115,10 @@ fn take(state: &RefCell<State>, window: &MainWindow, view: &Snapshot, row: i32) 
             if !state.leave(window, view) {
                 state.again(window, view);
             }
+        }
+        // The cursor goes on with the song from that line, once it plays.
+        After::Stay if matches!(act, Act::Line { .. }) => {
+            state.moved = !matches!(&view.lyrics, LyricsState::Found(lyrics) if !lyrics.starts.is_empty());
         }
         After::Stay => state.again(window, view),
         After::First => {}
@@ -1115,6 +1189,7 @@ pub fn wire(
                 Section::Home => Level::MostPlayed,
                 Section::Liked => Level::Liked,
                 Section::Results => Level::Results,
+                Section::Lyrics => Level::Lyrics,
                 Section::UpNext | Section::Artist | Section::Track => return state.first(&window, &view()),
             };
             state.enter(&window, &view(), level, None);

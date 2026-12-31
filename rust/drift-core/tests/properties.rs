@@ -29,6 +29,8 @@ fn backends_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
     prop_assert_eq!(drift_core::parse_artist(bytes), simd::parse_artist(bytes));
     prop_assert_eq!(drift_core::parse_artists(bytes), simd::parse_artists(bytes));
     prop_assert_eq!(drift_core::parse_track_artists(bytes), simd::parse_track_artists(bytes));
+    prop_assert_eq!(drift_core::parse_lyrics_page(bytes), simd::parse_lyrics_page(bytes));
+    prop_assert_eq!(drift_core::parse_lyrics(bytes), simd::parse_lyrics(bytes));
     Ok(())
 }
 
