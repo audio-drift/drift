@@ -26,6 +26,41 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+/// The longest side of what the glass is made of: it is as smooth as frosted glass, so little is enough.
+const FROST_SIDE: u32 = 64;
+/// How far that is blurred, in its own pixels: about a tenth of the window.
+const FROST_BLUR: f32 = 5.0;
+/// How much stronger its colours are than the picture's.
+const FROST_COLOUR: f32 = 1.5;
+
+/// The background picture as it shows through frosted glass: small, blurred far more and with stronger colours.
+/// RGBA (not premultiplied), 0 to 255.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frost {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<[f32; 4]>,
+}
+
+/// What of a picture shows through frosted glass; `None` for an empty one.
+pub fn frost(picture: &Picture) -> Option<Frost> {
+    let longest = picture.width.max(picture.height);
+    let side = |v: u32| (v * FROST_SIDE / longest.max(FROST_SIDE)).max(1);
+    let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(picture.width, picture.height, &picture.rgba[..])?;
+    if longest == 0 {
+        return None;
+    }
+    let small = image::imageops::thumbnail(&image, side(picture.width), side(picture.height));
+    let small = image::imageops::fast_blur(&small, FROST_BLUR);
+    let rgba = small.pixels().map(|p| {
+        let [r, g, b, a] = p.0.map(f32::from);
+        let grey = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let stronger = |v: f32| (grey + (v - grey) * FROST_COLOUR).clamp(0.0, 255.0);
+        [stronger(r), stronger(g), stronger(b), a]
+    });
+    Some(Frost { width: small.width() as usize, height: small.height() as usize, rgba: rgba.collect() })
+}
+
 /// The extensions a background picture can have.
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
@@ -89,5 +124,22 @@ mod tests {
         let picture = from_cover(&cover, 0).unwrap();
         assert_eq!((picture.width, picture.height, picture.rgba.len()), (4, 4, 64));
         assert!(from_cover(&Cover { side: 4, rgba: vec![0; 3] }, 0).is_none());
+    }
+
+    #[test]
+    fn frost_is_small_and_smooth() {
+        // Red on the left, blue on the right.
+        let rgba = (0..200 * 100).flat_map(|i| if i % 200 < 100 { [200, 40, 40, 255] } else { [40, 40, 200, 255] });
+        let picture = Picture { width: 200, height: 100, rgba: rgba.collect() };
+        let frost = frost(&picture).unwrap();
+        assert_eq!((frost.width, frost.height, frost.rgba.len()), (64, 32, 64 * 32));
+        let row = &frost.rgba[..64];
+        assert!(row[0][0] > row[63][0] + 100.0 && row[63][2] > row[0][2] + 100.0, "{:?} {:?}", row[0], row[63]);
+        assert!(row.windows(2).all(|two| (two[0][0] - two[1][0]).abs() < 30.0), "a hard edge");
+
+        // Smaller than that, it stays as it is; with no pixels there is none.
+        let tiny = Picture { width: 4, height: 2, rgba: vec![200; 32] };
+        assert_eq!(super::frost(&tiny).map(|f| (f.width, f.height)), Some((4, 2)));
+        assert_eq!(super::frost(&Picture { width: 0, height: 0, rgba: vec![] }), None);
     }
 }

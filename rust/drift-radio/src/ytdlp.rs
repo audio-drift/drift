@@ -101,8 +101,7 @@ pub fn install_downloaded(version: &str) -> YtdlpUpdate {
 fn download_beside(folder: &Path) -> Result<Option<String>, String> {
     // One that doesn't run at all has no version, and any release is newer than that.
     let current = version(&folder.join(EXE)).unwrap_or_default();
-    let json = crate::net::get(LATEST, USER_AGENT, Duration::from_secs(30))
-        .and_then(|mut response| response.body_mut().read_to_vec().map_err(|e| e.to_string()))?;
+    let json = crate::net::get_whole(LATEST, USER_AGENT, Duration::from_secs(30))?;
     let latest = latest(&json).ok_or("GitHub's answer names no release with yt-dlp_win.zip")?;
     if !updater::is_newer(&latest.version, &current) {
         return Ok(None);
@@ -160,7 +159,7 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Puts back the yt-dlp of an update cut short between moving the old one away and the new one
 /// in, and removes what else an update left. At launch, before any yt-dlp runs.
 pub fn mend() {
-    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+    if let Some(dir) = tools::own_dir() {
         mend_folder(&dir.join("yt-dlp"));
     }
 }

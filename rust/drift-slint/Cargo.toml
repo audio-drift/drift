@@ -1,7 +1,7 @@
 [package]
 name = "drift-slint"
 # Drift's version: the updater compares releases with it. Keep it with pkgver and the tag.
-version = "0.9.8"
+version = "0.9.10"
 edition = "2024"
 rust-version = "1.95"
 # Slint itself is GPL-3.0, royalty-free (with attribution) or commercial: see the README.
@@ -22,8 +22,10 @@ drift-radio = { path = "../drift-radio" }
 interprocess = "2"
 # winit for the window, Slint's own software renderer for the pixels (softbuffer puts them on
 # screen): no OpenGL, no femtovg, no Skia, no accessibility bridge. winit's own window is reached
-# for bringing it to the front.
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
+# for bringing it to the front, and its fonts for the name of the system's monospace one.
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030", "unstable-fontique-012"] }
+# The time of day, for when each song in Up next starts. Slint brings it too.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The system's file dialog, for a background picture: Windows' own, macOS' NSOpenPanel, and on
 # Linux the XDG desktop portal (libdbus, opened at run time) or zenity; no GTK.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

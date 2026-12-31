@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use drift_radio::engine::changed;
+use drift_radio::net::cover_url;
 use drift_radio::{Command, CommandSender, Snapshot};
 use zbus::blocking::Connection;
 use zbus::blocking::object_server::InterfaceRef;
@@ -167,8 +168,7 @@ impl Player {
         let track = &view.current;
         map.insert("xesam:title".to_owned(), owned(Value::from(track.title.as_str())));
         map.insert("xesam:artist".to_owned(), owned(Value::from(vec![track.artist.as_str()])));
-        let art = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id);
-        map.insert("mpris:artUrl".to_owned(), owned(Value::from(art)));
+        map.insert("mpris:artUrl".to_owned(), owned(Value::from(cover_url(&track.id))));
         if view.duration > 0 {
             map.insert("mpris:length".to_owned(), owned(Value::from(view.duration * SECOND)));
         }

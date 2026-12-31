@@ -21,7 +21,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
-use drift_radio::backdrop::{self, Picture};
+use drift_radio::backdrop::{self, Frost, Picture};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, LyricsState, PHOTO, Undo, changed};
 use drift_radio::i18n::{self, I18n, arg};
@@ -41,8 +41,9 @@ use winit::dpi::{PhysicalPosition as PixelPosition, PhysicalSize as PixelSize};
 use winit::event::WindowEvent as SystemEvent;
 
 use crate::{
-    GenreButton, GenreSection, HomeSong, LikedRow, LyricsAlign, LyricsLook, LyricsNote, MainWindow, MiniWindow, Mute,
-    PosterLine, Section, Shortcuts, Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow, WindowLayout,
+    GenreButton, GenreSection, Glass, GlassPlace, HomeSong, LikedRow, LyricsAlign, LyricsLook, LyricsNote, MainWindow,
+    MiniWindow, Mute, PosterLine, Section, Shortcuts, Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow,
+    WindowLayout, glass, palette, terminal,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -65,27 +66,39 @@ struct Sides {
 
 impl Sides {
     fn of(window: &MainWindow) -> Self {
-        if window.get_layout() == WindowLayout::Classic {
-            Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 }
-        } else {
-            Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 }
+        match window.get_layout() {
+            WindowLayout::Classic => Self { track: 144.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 },
+            // So few pixels that each is seen.
+            WindowLayout::Terminal => Self { track: 30.0, home: ROW_COVER, artist: ROW_COVER, photo: 88.0 },
+            _ => Self { track: 220.0, home: 48.0, artist: 40.0, photo: 96.0 },
         }
     }
 }
 
 /// The window's layout: one of [`LAYOUTS`], or the classic one for anything else.
 const LAYOUT: &str = "layout";
-const LAYOUTS: [(&str, WindowLayout); 5] = [
+const LAYOUTS: [(&str, WindowLayout); 8] = [
     ("classic", WindowLayout::Classic),
     ("spotify-like", WindowLayout::Menu),
     ("quiet", WindowLayout::Quiet),
     ("poster", WindowLayout::Poster),
     ("one-line", WindowLayout::OneLine),
+    ("terminal", WindowLayout::Terminal),
+    ("palette", WindowLayout::Palette),
+    ("glass", WindowLayout::Glass),
 ];
 
 fn layout(settings: &Settings) -> WindowLayout {
     let name = settings.string(LAYOUT);
     LAYOUTS.iter().find(|(known, _)| *known == name).map_or(WindowLayout::Classic, |(_, layout)| *layout)
+}
+
+/// Gives the window its layout, with the font the terminal is written in.
+fn put_layout(window: &MainWindow, layout: WindowLayout) {
+    if layout == WindowLayout::Terminal && window.get_monospace().is_empty() {
+        window.set_monospace(terminal::font());
+    }
+    window.set_layout(layout);
 }
 
 /// The layout shows the track alone, its pages a step away.
@@ -250,6 +263,11 @@ pub struct App {
     /// leaves a picture finished after another was asked for unshown.
     backdrop: RefCell<Option<(Backdrop, u32)>>,
     backdrop_generation: Cell<u64>,
+    /// The background picture as the Glass layout's panels show it.
+    frost: Rc<RefCell<Option<Frost>>>,
+    /// The palette's lists, and the theme it shows instead of the one in use while the cursor is on it there.
+    palette: Rc<RefCell<palette::State>>,
+    looked_at: RefCell<Option<String>>,
     offer: RefCell<Offer>,
     followers: RefCell<Vec<Follower>>,
     /// What the last run's panic left, until it is reported or dismissed.
@@ -282,6 +300,9 @@ impl App {
             themes: RefCell::new(themes::list(themes::themes_dir().as_deref())),
             backdrop: RefCell::default(),
             backdrop_generation: Cell::new(0),
+            frost: Rc::default(),
+            palette: Rc::default(),
+            looked_at: RefCell::default(),
             offer: RefCell::default(),
             followers: RefCell::default(),
             crash: RefCell::default(),
@@ -315,7 +336,7 @@ impl App {
     /// Hears a snapshot of the engine.
     pub fn apply(&self, view: &Snapshot) {
         if let Some(window) = self.window() {
-            copy(&window, view, false);
+            self.copy(&window, view, false);
             if view.changed(changed::COVER) && self.backdrop().0 == Backdrop::Cover {
                 self.refresh_backdrop(true);
             }
@@ -324,6 +345,12 @@ impl App {
             copy_mini(&mini, view, false);
         }
         self.tell_followers(view);
+    }
+
+    /// Copies what changed in a snapshot into the full window, `all` for everything.
+    fn copy(&self, window: &MainWindow, view: &Snapshot, all: bool) {
+        copy(window, view, all);
+        self.palette.borrow_mut().refresh(window, view, all);
     }
 
     fn tell_followers(&self, view: &Snapshot) {
@@ -357,8 +384,10 @@ impl App {
         };
         self.wire(&window);
         self.engine.send(Command::RowCovers(true));
+        // The window before may have closed with the lyrics open. This one says so if it opens on them.
+        self.engine.send(Command::ShowLyrics(false));
         let view = self.engine.snapshot();
-        window.set_layout(self.layout());
+        put_layout(&window, self.layout());
         window.set_lyrics_look(lyrics_look(&self.settings.lock()));
         // The classic layout has no button for the playlist played last, but its link.
         if self.classic() {
@@ -370,8 +399,9 @@ impl App {
         window.set_discord(self.discord.enabled());
         window.set_crashed(self.crash.borrow().is_some());
         set_offer(&window, &self.offer.borrow());
+        self.palette.borrow_mut().reset();
         self.paint(&window);
-        copy(&window, &view, true);
+        self.copy(&window, &view, true);
         let last = self.tab.get();
         let (mut section, tab) = tab_to_reopen(last, &view);
         // Its page is gone, and the track alone is where the layout rests.
@@ -380,6 +410,7 @@ impl App {
         }
         window.set_section(section);
         window.set_tab(tab);
+        terminal::list(&window, &view);
         let _ = window.show();
         window.invoke_focus_content();
         *self.window.borrow_mut() = Some(window);
@@ -564,7 +595,9 @@ impl App {
 
     /// The full window has come up: if that is on Home, Home opens.
     fn ask_for_home(&self) {
-        if self.window().is_some_and(|window| window.get_section() == Section::Home) {
+        // The palette offers the moods and genres from its first list.
+        let palette = self.layout() == WindowLayout::Palette;
+        if self.window().is_some_and(|window| palette || window.get_section() == Section::Home) {
             self.open_home();
         }
     }
@@ -618,6 +651,7 @@ impl App {
                 app.full_was.take();
                 app.engine.send(Command::RowCovers(false));
                 app.backdrop.take();
+                app.frost.take();
             });
             trim();
         });
@@ -630,6 +664,8 @@ impl App {
             self.revision.set(self.revision.get() + 1);
             if let Some(window) = self.window() {
                 window.global::<Tr>().set_revision(self.revision.get());
+                terminal::list(&window, &self.engine.snapshot());
+                self.palette.borrow_mut().again(&window, &self.engine.snapshot());
             }
             if let Some(mini) = self.mini() {
                 mini.global::<Tr>().set_revision(self.revision.get());
@@ -648,7 +684,7 @@ impl App {
 
     /// The theme in use.
     fn theme(&self) -> (String, Palette) {
-        let id = self.settings.lock().string(THEME);
+        let id = self.looked_at.borrow().clone().unwrap_or_else(|| self.settings.lock().string(THEME));
         let themes = self.themes.borrow();
         themes::find(&themes, &id)
             .map_or_else(|| (themes::DEFAULT.to_owned(), Palette::default()), |t| (t.id.clone(), t.palette.clone()))
@@ -657,6 +693,7 @@ impl App {
     /// The background in use, its blur and its dimming in percent: the theme's unless the user chose.
     fn backdrop(&self) -> (Backdrop, u32, u32) {
         let (_, palette) = self.theme();
+        let glass = self.layout() == WindowLayout::Glass;
         let settings = self.settings.lock();
         let backdrop = match settings.string(BACKGROUND).as_str() {
             "none" => Backdrop::None,
@@ -665,6 +702,8 @@ impl App {
                 path if path.is_empty() => Backdrop::None,
                 path => Backdrop::Image(PathBuf::from(path)),
             },
+            // Glass needs something behind it.
+            _ if palette.backdrop == Backdrop::None && glass => Backdrop::Cover,
             _ => palette.backdrop,
         };
         let percent = |key: &str, max: i64, theirs: u32| {
@@ -701,6 +740,7 @@ impl App {
         theme.set_background(color(palette.background));
         theme.set_card(color(palette.surface));
         theme.set_control(color(palette.control));
+        theme.set_tip(color(palette.control));
         theme.set_control_hover(color(palette.control_hover));
         theme.set_text(color(palette.text));
         theme.set_text_muted(color(palette.text_muted.unwrap_or(themes::fade(palette.text, 0.65))));
@@ -734,8 +774,9 @@ impl App {
             Some(false) => LyricsAlign::Left,
             Some(true) => LyricsAlign::Center,
         });
-        // The classic layout's corners are only rounded where the system says so.
-        let radius = if self.classic() && !theme::has_rounding() { 0 } else { look.radius };
+        // The corners of the classic layout and the terminal are only rounded where the system says so.
+        let square = matches!(self.layout(), WindowLayout::Classic | WindowLayout::Terminal);
+        let radius = if square && !theme::has_rounding() { 0 } else { look.radius };
         theme.set_radius(palette.radius.unwrap_or(radius) as f32);
         theme.set_light(palette.light);
     }
@@ -744,6 +785,18 @@ impl App {
     fn paint(&self, window: &MainWindow) {
         let theme = window.global::<Theme>();
         self.fill_theme(&theme);
+        if self.layout() == WindowLayout::Glass {
+            // The picture shows through what lies on the page too.
+            let palette = self.theme().1;
+            let text = palette.text;
+            theme.set_card(color(themes::fade(text, 0.07)));
+            theme.set_control(color(themes::fade(text, 0.12)));
+            theme.set_control_hover(color(themes::fade(text, 0.18)));
+            // Round as its panels are, unless the theme or the system says otherwise.
+            if palette.radius.is_none() && self.look.get().radius > 0 {
+                theme.set_radius(self.look.get().radius.max(12) as f32);
+            }
+        }
 
         let cards: Vec<ThemeCard> = self
             .themes
@@ -793,7 +846,7 @@ impl App {
         window.set_background_error(SharedString::new());
         let work: Box<dyn FnOnce() -> Result<Picture, String> + Send> = match backdrop {
             Backdrop::None => {
-                clear_backdrop(&window);
+                self.clear_backdrop(&window);
                 return;
             }
             Backdrop::Cover => match self.engine.snapshot().cover.clone() {
@@ -801,7 +854,7 @@ impl App {
                     Box::new(move || backdrop::from_cover(&cover, blur).ok_or_else(|| "a broken cover".to_owned()))
                 }
                 None => {
-                    clear_backdrop(&window);
+                    self.clear_backdrop(&window);
                     return;
                 }
             },
@@ -813,27 +866,42 @@ impl App {
             }),
         };
         std::thread::spawn(move || {
-            let picture = work();
+            let picture = work().map(|picture| (backdrop::frost(&picture), picture));
             post(move |app| app.show_backdrop(generation, picture));
         });
     }
 
-    fn show_backdrop(&self, generation: u64, picture: Result<Picture, String>) {
+    fn show_backdrop(&self, generation: u64, picture: Result<(Option<Frost>, Picture), String>) {
         if generation != self.backdrop_generation.get() {
             return;
         }
         let Some(window) = self.window() else { return };
         match picture {
-            Ok(picture) => {
+            Ok((frost, picture)) => {
+                self.set_frost(&window, frost);
                 let theme = window.global::<Theme>();
                 theme.set_backdrop(image(&picture.rgba, picture.width, picture.height));
                 theme.set_has_backdrop(true);
             }
             Err(e) => {
-                clear_backdrop(&window);
+                self.clear_backdrop(&window);
                 window.set_background_error(arg(&self.i18n.tr("Can't open the picture: %1"), &[&e]).into());
             }
         }
+    }
+
+    fn clear_backdrop(&self, window: &MainWindow) {
+        self.set_frost(window, None);
+        let theme = window.global::<Theme>();
+        theme.set_has_backdrop(false);
+        theme.set_backdrop(slint::Image::default());
+    }
+
+    /// What the panels of glass are made of from now on.
+    fn set_frost(&self, window: &MainWindow, frost: Option<Frost>) {
+        *self.frost.borrow_mut() = frost;
+        let glass = window.global::<Glass>();
+        glass.set_revision(glass.get_revision().wrapping_add(1));
     }
 
     fn layout(&self) -> WindowLayout {
@@ -849,10 +917,12 @@ impl App {
         if layout == self.layout() {
             return;
         }
+        let palette = self.layout() == WindowLayout::Palette;
+        self.palette.borrow_mut().reset();
         let name = LAYOUTS.iter().find(|(_, known)| *known == layout).map_or("classic", |(name, _)| *name);
         self.settings.lock().set(LAYOUT, name);
         if let Some(window) = self.window() {
-            window.set_layout(layout);
+            put_layout(&window, layout);
             if staged(layout) {
                 window.set_section(Section::Track);
             } else if window.get_section() == Section::Track {
@@ -860,6 +930,10 @@ impl App {
             }
             let view = self.engine.snapshot();
             let (field, link) = (window.get_field_text(), view.playlist_url.as_str());
+            // The card may have gone while the palette, which has no pages, was there.
+            if window.get_section() == Section::Artist && view.artist.is_none() {
+                window.set_section(Section::UpNext);
+            }
             // The last playlist's link is in the classic layout's field, and behind a button on the others' Home.
             let classic = layout == WindowLayout::Classic;
             if classic && field.is_empty() {
@@ -867,10 +941,18 @@ impl App {
             } else if !classic && field == link {
                 window.set_field_text(SharedString::new());
             }
+            // What was typed was for the palette's list, and the palette starts with nothing.
+            if palette || layout == WindowLayout::Palette {
+                window.set_field_text(if classic { link.into() } else { SharedString::new() });
+            }
             // The covers have other sizes there.
-            copy(&window, &view, true);
+            self.copy(&window, &view, true);
+            if layout == WindowLayout::Palette {
+                self.open_home();
+            }
         }
-        self.paint_windows();
+        // The theme's background is another one in the Glass layout.
+        self.repaint();
     }
 
     /// The lyrics' look picked in Settings.
@@ -1079,6 +1161,7 @@ impl App {
 
     fn wire(self: &Rc<Self>, window: &MainWindow) {
         wire_player!(self, window);
+        wire_glass(window, self.frost.clone());
         // Not from inside the window's own callback.
         window.on_shrink(|| slint::Timer::single_shot(Duration::ZERO, || with_app(App::shrink)));
         window.on_is_link(|text| is_link(&text) || !video_link_id(&text).is_empty());
@@ -1132,66 +1215,42 @@ impl App {
         window.on_remove_queued(send_row(Command::RemoveQueued));
         window.on_play_line(send_row(Command::PlayLine));
 
-        let app = Rc::downgrade(self);
-        let weak = window.as_weak();
-        window.on_set_discord(move |on| {
-            if let Some(app) = app.upgrade() {
+        window.on_set_discord(|on| {
+            with_app(|app| {
                 app.discord.set_enabled(on);
-            }
-            if let Some(window) = weak.upgrade() {
-                window.set_discord(on);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_layout(move |layout| {
-            if let Some(app) = app.upgrade() {
-                app.set_layout(layout);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_lyrics_look(move |look| {
-            if let Some(app) = app.upgrade() {
-                app.set_lyrics_look(look);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_pick_theme(move |id| {
-            if let Some(app) = app.upgrade() {
-                app.pick_theme(&id);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_background(move |mode| {
-            if let Some(app) = app.upgrade() {
-                app.set_background(&mode);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_blur(move |blur| {
-            if let Some(app) = app.upgrade() {
-                app.set_blur(blur);
-            }
-        });
-        let app = Rc::downgrade(self);
-        window.on_set_dim(move |dim| {
-            if let Some(app) = app.upgrade() {
-                app.set_dim(dim);
-            }
-        });
-        let call = |work: fn(&App)| {
-            let app = Rc::downgrade(self);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    work(&app);
+                if let Some(window) = app.window() {
+                    window.set_discord(on);
                 }
-            }
-        };
+            });
+        });
+        window.on_set_layout(|layout| with_app(|app| app.set_layout(layout)));
+        window.on_set_lyrics_look(|look| with_app(|app| app.set_lyrics_look(look)));
+        window.on_pick_theme(|id| with_app(|app| app.pick_theme(&id)));
+        window.on_set_background(|mode| with_app(|app| app.set_background(&mode)));
+        window.on_set_blur(|blur| with_app(|app| app.set_blur(blur)));
+        window.on_set_dim(|dim| with_app(|app| app.set_dim(dim)));
+        let call = |work: fn(&App)| move || with_app(|app| work(app));
         window.on_open_home(call(App::open_home));
         window.on_suggest(call(|app| {
             if let Some(window) = app.window() {
                 suggest(&window, &app.engine.snapshot());
             }
         }));
+        window.on_list_rows(call(|app| {
+            if let Some(window) = app.window() {
+                terminal::list(&window, &app.engine.snapshot());
+            }
+        }));
+        let app = Rc::downgrade(self);
+        let seen = move || app.upgrade().map(|app| app.engine.snapshot()).unwrap_or_default();
+        let weak = Rc::downgrade(self);
+        let show_theme = move |theme| {
+            if let Some(app) = weak.upgrade() {
+                app.looked_at.replace(theme);
+                app.repaint();
+            }
+        };
+        palette::wire(window, &self.palette, Rc::new(seen), Rc::new(show_theme));
         window.on_open_liked(send(|| Command::OpenLiked));
         let engine = self.sender();
         let weak = window.as_weak();
@@ -1204,7 +1263,7 @@ impl App {
         // On a screen of another scale the pictures are made anew, to its pixels.
         window.on_rescaled(call(|app| {
             if let Some(window) = app.window() {
-                copy(&window, &app.engine.snapshot(), true);
+                app.copy(&window, &app.engine.snapshot(), true);
             }
         }));
         window.on_choose_image(call(App::choose_image));
@@ -1402,10 +1461,38 @@ fn image(rgba: &[u8], width: u32, height: u32) -> slint::Image {
     slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(rgba, width, height))
 }
 
-fn clear_backdrop(window: &MainWindow) {
-    let theme = window.global::<Theme>();
-    theme.set_has_backdrop(false);
-    theme.set_backdrop(slint::Image::default());
+/// Draws the panels of the Glass layout, over what `frost` has then.
+fn wire_glass(window: &MainWindow, frost: Rc<RefCell<Option<Frost>>>) {
+    // The last ones, as Slint asks again whenever something a panel's place is made of was set, though to the same.
+    type Drawn = ((GlassPlace, slint::Color, f32, bool, i32), slint::Image);
+    let drawn: RefCell<Vec<Drawn>> = RefCell::default();
+    window.global::<Glass>().on_pane(move |place, background, dim, light, revision| {
+        let asked = (place.clone(), background, dim, light, revision);
+        let mut drawn = drawn.borrow_mut();
+        if let Some((_, picture)) = drawn.iter().find(|(known, _)| *known == asked) {
+            return picture.clone();
+        }
+        let pane = glass::Pane {
+            x: place.x,
+            y: place.y,
+            width: place.width,
+            height: place.height,
+            window: (place.window_width, place.window_height),
+            radius: place.radius,
+            margin: place.margin,
+            scale: place.scale,
+        };
+        let background = [background.red(), background.green(), background.blue()].map(f32::from);
+        let tint = glass::Tint { background, dim, light };
+        let picture = slint::Image::from_rgba8_premultiplied(glass::picture(frost.borrow().as_ref(), pane, tint));
+        // None made of the picture before, and no more than show at once.
+        drawn.retain(|(known, _)| known.4 == revision);
+        if drawn.len() >= 5 {
+            drawn.remove(0);
+        }
+        drawn.push((asked, picture.clone()));
+        picture
+    });
 }
 
 /// A file a background can be made of, by its extension.
@@ -1440,16 +1527,16 @@ fn clock(seconds: f64) -> SharedString {
     format!("{}:{:02}", s / 60, s % 60).into()
 }
 
-fn length(track: &Track) -> SharedString {
+pub fn length(track: &Track) -> SharedString {
     if track.duration > 0.0 { clock(track.duration) } else { SharedString::new() }
 }
 
-fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
 }
 
 /// Makes `model` hold `rows`, touching only those that differ, so the elements drawn for them stay.
-fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+pub fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
@@ -1462,20 +1549,27 @@ fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
+/// The same for a list the window has, whose new rows `rows` makes from those drawn.
+fn resync<T: Clone + PartialEq + 'static>(list: &ModelRc<T>, rows: impl FnOnce(&VecModel<T>) -> Vec<T>) {
+    if let Some(shown) = list.as_any().downcast_ref::<VecModel<T>>() {
+        sync(shown, rows(shown));
+    }
+}
+
 /// The cover as a picture this many pixels a side.
-fn picture(cover: &Cover, side: u32) -> slint::Image {
+pub fn picture(cover: &Cover, side: u32) -> slint::Image {
     let cover = scaled(cover, side);
     image(&cover.rgba, cover.side, cover.side)
 }
 
 /// How many of the screen's pixels a `side` of the window's is.
-fn pixels(window: &slint::Window, side: f32) -> u32 {
+pub fn pixels(window: &slint::Window, side: f32) -> u32 {
     (side * window.scale_factor()).round() as u32
 }
 
 /// The song's small cover, if there is one: the picture `drawn` for it before, as a picture only equals itself,
 /// or a new one of this many pixels a side.
-fn small_cover(
+pub fn small_cover(
     view: &Snapshot,
     id: &str,
     drawn: &HashMap<SharedString, slint::Image>,
@@ -1598,9 +1692,9 @@ fn suggest(window: &MainWindow, view: &Snapshot) {
     if window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>().is_none() {
         window.set_suggestions(model(Vec::new()));
     }
-    if let Some(shown) = window.get_suggestions().as_any().downcast_ref::<VecModel<Suggestion>>() {
-        sync(shown, suggestions(view, &window.get_field_text(), shown, pixels(window.window(), ROW_COVER)));
-    }
+    resync(&window.get_suggestions(), |shown| {
+        suggestions(view, &window.get_field_text(), shown, pixels(window.window(), ROW_COVER))
+    });
 }
 
 /// The same as something in the snapshot changed: what was picked stays picked, the search for what was typed too.
@@ -1691,6 +1785,8 @@ fn copy_lyrics(window: &MainWindow, lyrics: &LyricsState) {
 fn copy_lyrics_cover(window: &MainWindow, view: &Snapshot) {
     let side = match window.get_lyrics_look() {
         _ if window.get_section() != Section::Lyrics => None,
+        // They have the lyrics as rows.
+        _ if matches!(window.get_layout(), WindowLayout::Terminal | WindowLayout::Palette) => None,
         LyricsLook::Cover => Some(pixels(window.window(), LYRICS_COVER)),
         LyricsLook::Poster => Some(LYRICS_POSTER),
         _ => None,
@@ -1728,25 +1824,23 @@ fn copy_artist(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_card_releases(model(Vec::new()));
         window.set_card_similar(model(Vec::new()));
     }
-    if let Some(shown) = window.get_card_songs().as_any().downcast_ref::<VecModel<SongRow>>() {
+    resync(&window.get_card_songs(), |shown| {
         let mut songs = song_rows(&artist.songs, view, shown, pixels(window.window(), ROW_COVER));
         // The artist is only said when others sing along.
         for song in songs.iter_mut().filter(|song| song.details == artist.name.as_str()) {
             song.details = SharedString::new();
         }
-        sync(shown, songs);
-    }
-    if let Some(shown) = window.get_card_releases().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.releases, view, shown, pixels(window.window(), sides.home)));
-    }
-    if let Some(shown) = window.get_card_similar().as_any().downcast_ref::<VecModel<HomeSong>>() {
-        sync(shown, tiles(&artist.similar, view, shown, pixels(window.window(), sides.artist)));
-    }
+        songs
+    });
+    let side = pixels(window.window(), sides.home);
+    resync(&window.get_card_releases(), |shown| tiles(&artist.releases, view, shown, side));
+    let side = pixels(window.window(), sides.artist);
+    resync(&window.get_card_similar(), |shown| tiles(&artist.similar, view, shown, side));
 }
 
 /// The artists of a song, "9mice, Егор Крид & madk1d". A name with "&" or a comma of its own comes in parts, each of
 /// which leads to that artist.
-fn singers(artist: &str) -> ModelRc<Singer> {
+pub fn singers(artist: &str) -> ModelRc<Singer> {
     const SEPARATORS: [&str; 2] = [", ", " & "];
     let (mut singers, mut rest, mut before) = (Vec::new(), artist, "");
     while !rest.is_empty() {
@@ -1771,7 +1865,7 @@ fn waits(status: &str) -> bool {
 }
 
 /// The link C copies, or nothing for a file, which has none.
-fn link_to_share(track: &Track) -> String {
+pub fn link_to_share(track: &Track) -> String {
     if is_video_id(&track.id) { share_link(&track.id) } else { String::new() }
 }
 
@@ -1899,15 +1993,12 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         window.set_likes(model(Vec::new()));
     }
     // In place, so a photo or a cover that comes takes no press from what is under the mouse.
-    if changed(changed::LIKED_ARTISTS | changed::PICTURES)
-        && let Some(shown) = window.get_liked_artists().as_any().downcast_ref::<VecModel<HomeSong>>()
-    {
-        sync(shown, tiles(&view.liked_artists, view, shown, pixels(window.window(), sides.artist)));
+    if changed(changed::LIKED_ARTISTS | changed::PICTURES) {
+        let side = pixels(window.window(), sides.artist);
+        resync(&window.get_liked_artists(), |shown| tiles(&view.liked_artists, view, shown, side));
     }
-    if changed(changed::LIKES | changed::LIKED_ARTISTS | changed::ROW_COVERS)
-        && let Some(shown) = window.get_likes().as_any().downcast_ref::<VecModel<LikedRow>>()
-    {
-        sync(shown, liked_rows(view, shown, index(window.get_tiles_across()), row_side));
+    if changed(changed::LIKES | changed::LIKED_ARTISTS | changed::ROW_COVERS) {
+        resync(&window.get_likes(), |shown| liked_rows(view, shown, index(window.get_tiles_across()), row_side));
         window.set_has_likes(!view.likes.is_empty());
     }
     if changed(changed::QUALITY) {
@@ -1998,11 +2089,10 @@ fn copy(window: &MainWindow, view: &Snapshot, all: bool) {
         if !all {
             window.invoke_results_arrived();
         }
-    } else if changed(changed::ROW_COVERS)
-        && let Some(shown) = window.get_results().as_any().downcast_ref::<VecModel<SongRow>>()
-    {
-        sync(shown, song_rows(&view.results, view, shown, row_side));
+    } else if changed(changed::ROW_COVERS) {
+        resync(&window.get_results(), |shown| song_rows(&view.results, view, shown, row_side));
     }
+    terminal::refresh(window, view, all);
 }
 
 /// The same for the mini player.
@@ -2279,6 +2369,9 @@ mod tests {
         // The track is alone in the others, and Up next stands for that elsewhere.
         window.invoke_set_layout(WindowLayout::Poster);
         assert_eq!((window.get_section(), app.layout()), (Section::Track, WindowLayout::Poster));
+        window.invoke_set_layout(WindowLayout::Terminal);
+        assert_eq!((window.get_section(), app.layout()), (Section::UpNext, WindowLayout::Terminal));
+        assert!(window.get_rows().row_count() > 1);
         window.invoke_set_layout(WindowLayout::Classic);
         assert_eq!((window.get_section(), app.layout()), (Section::UpNext, WindowLayout::Classic));
         uninstall();
@@ -2389,6 +2482,177 @@ mod tests {
     }
 
     #[test]
+    fn the_track_alone_has_every_button_and_the_volume() {
+        in_each_alone(|layout| {
+            let screen = alone(layout);
+            let window = &screen.window;
+            window.on_next(says(&screen.heard, "next"));
+            window.on_previous(says(&screen.heard, "previous"));
+            window.on_dislike(says(&screen.heard, "dislike"));
+            window.on_toggle_like(says(&screen.heard, "like"));
+            window.on_set_repeat(tells(&screen.heard, "repeat"));
+            window.on_set_volume(tells(&screen.heard, "volume"));
+            let playing = |title| Snapshot {
+                playing: true,
+                has_previous: true,
+                volume: 40,
+                duration: 200,
+                ..plays("pRpeEdMmmQ0", title, "Somebody")
+            };
+            let mut next = None;
+            for (width, height) in [(600, 440), (959, 560), (960, 560), (1600, 900)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(300.0, 5.0) });
+                for title in ["Go on to it", "A very long name of a song that goes on and on (feat. Somebody Else)"] {
+                    copy(window, &playing(title), true);
+                    screen.settle();
+                    screen.settle();
+                    let case = format!("{title} at {width}x{height}");
+                    let buttons = [
+                        ("Previous track", "previous"),
+                        ("Pause", "pause"),
+                        ("Next track", "next"),
+                        ("Repeat this track", "repeat true"),
+                        ("Like this track", "like"),
+                        ("Never play this track again", "dislike"),
+                        ("Copy a link to this track", ""),
+                        ("Mute", "volume 0"),
+                        ("Volume", "volume 50"),
+                    ];
+                    let mut right = 0.0;
+                    for (name, says) in buttons {
+                        let place = screen.find(name).unwrap_or_else(|| panic!("{name}: {case}"));
+                        assert!(place.min_x() >= right && place.max_x() <= width as f32 - 16.0, "{name}: {case}");
+                        right = place.max_x();
+                        assert_eq!(screen.click_on(name), says, "{name}: {case}");
+                    }
+                    assert_eq!(COPIED.take(), LINK, "{case}");
+                    // The wheel turns it, on the speaker too.
+                    let (x, y) = screen.spot("Mute");
+                    let position = LogicalPosition::new(x, y);
+                    window.window().dispatch_event(WindowEvent::PointerScrolled {
+                        position,
+                        delta_x: 0.0,
+                        delta_y: 60.0,
+                    });
+                    assert_eq!(screen.heard.take(), ["volume 45"], "{case}");
+                    // The artist is beside them, or over them in a narrow window, and in Quiet at any width.
+                    let artist = screen.find("Open the artist Somebody").expect("the artist");
+                    let first = screen.find("Previous track").expect("the first button");
+                    if width >= 960 && layout != WindowLayout::Quiet {
+                        assert!(artist.max_y() > first.min_y() && artist.max_x() < first.min_x(), "{case}");
+                    } else {
+                        assert!(artist.max_y() < first.min_y(), "{case}");
+                    }
+                    // The poster's letters end well above both. A line's text is taller than the line, by as much as
+                    // the system's font has above and below its letters, so where it ends comes from the lines' step.
+                    if let (Some(above), Some(line)) = (screen.find("TO"), screen.find("IT")) {
+                        let end = line.center().y + (line.center().y - above.center().y) / 2.0;
+                        assert!(end + 40.0 <= artist.min_y(), "{end} {artist:?}: {case}");
+                    }
+                    // Next is in the same place whatever plays.
+                    let place = screen.spot("Next track");
+                    assert_eq!(*next.get_or_insert(place), place, "{case}");
+                }
+                next = None;
+            }
+            // It goes on past the window's edge while the button is held.
+            let bar = screen.spot("Volume");
+            assert_eq!(screen.drag(bar, (bar.0, 2000.0)), "volume 50, volume 50");
+            assert_eq!(screen.drag(bar, (3000.0, 2000.0)), "volume 50, volume 100");
+        });
+    }
+
+    #[test]
+    fn a_double_click_that_leaves_the_field_presses_no_button() {
+        for title in ["Song", "Search YouTube Music", ""] {
+            let run = move || {
+                let screen = alone(WindowLayout::OneLine);
+                let window = &screen.window;
+                // What is in the field is a link.
+                window.on_is_link(|_| true);
+                window.on_dislike(says(&screen.heard, "dislike"));
+                window.on_next(says(&screen.heard, "next"));
+                window.window().set_size(PhysicalSize::new(600, 440));
+                screen.settle();
+                let (next, dislike) = (screen.spot("Next track"), screen.spot("Never play this track again"));
+                screen.key("/");
+                if title.starts_with("Search") {
+                    window.set_field_text("s".into());
+                }
+                screen.settle();
+                assert_eq!(screen.find("Next track"), None);
+                for (x, y) in [next, dislike] {
+                    // A song over where the buttons come back, or what is beside it.
+                    let first = if title.is_empty() { screen.click(590.0, y) } else { screen.click(x, y) };
+                    assert_eq!(first.is_empty(), title.is_empty(), "{first}");
+                    screen.wait(100);
+                    assert_eq!(screen.click(x, y), "", "after {first:?}");
+                    screen.settle();
+                    assert!(!screen.click(x, y).is_empty(), "the button works again");
+                    screen.key("/");
+                    if title.starts_with("Search") {
+                        window.set_field_text("s".into());
+                    }
+                    screen.settle();
+                }
+            };
+            std::thread::spawn(run).join().unwrap_or_else(|_| panic!("on {title:?}"));
+        }
+    }
+
+    #[test]
+    fn the_one_lines_status_stays_clear_of_the_track() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        window.set_crashed(true);
+        window.set_update_version("9".into());
+        for height in [440, 680] {
+            window.window().set_size(PhysicalSize::new(600, height));
+            for lines in 1..=4 {
+                let error = "Something is wrong and it takes a whole line to say what it is, or so. ".repeat(lines);
+                let changed = changed::ERROR | changed::STATUS;
+                screen.hear(&Snapshot { error, status: "Loading…".into(), changed, ..Snapshot::default() });
+                screen.settle();
+                let end = screen.find("Loading…").expect("the status").max_y();
+                let title = screen.find("Northern Lights").map(|place| place.min_y());
+                assert!(title.is_none_or(|top| top >= end), "{title:?} {end}: {lines} at {height}");
+                assert!(title.is_some() || height == 440, "{lines}");
+                assert!(screen.spot("Pause").1 > end, "{lines} at {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_one_line_offers_never_covers_the_track() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        window.on_suggest(|| {});
+        let row = Suggestion { id: "a".into(), title: "A song".into(), ..Suggestion::default() };
+        window.set_suggestions(model(vec![row; SUGGESTIONS]));
+        window.set_update_version("9".into());
+        screen.key("/");
+        screen.key("s");
+        let mut seen = [0, 0];
+        for width in [600, 1000] {
+            for crashed in [false, true] {
+                window.set_crashed(crashed);
+                for height in (440..=900).step_by(20) {
+                    window.window().set_size(PhysicalSize::new(width, height));
+                    screen.settle();
+                    let end = screen.find("Search YouTube Music").expect("the search").max_y();
+                    let tops = ["Northern Lights", "Pause"].map(|name| screen.find(name).map(|place| place.min_y()));
+                    assert!(tops.iter().flatten().all(|top| *top >= end), "{tops:?}, {end}: {width}x{height}");
+                    seen[usize::from(tops[1].is_some())] += 1;
+                }
+            }
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    }
+
+    #[test]
     fn typing_goes_on_after_another_app() {
         in_each_alone(|layout| {
             let screen = alone(layout);
@@ -2475,6 +2739,47 @@ mod tests {
         let place = screen.find("Search YouTube Music").expect("the search");
         assert!(place.max_y() <= 440.0, "{place:?}");
         assert_eq!(screen.click_on("Search YouTube Music"), "submit s");
+    }
+
+    #[test]
+    fn the_one_line_shows_its_status_with_the_keyboard_in_it_too() {
+        let screen = alone(WindowLayout::OneLine);
+        let window = &screen.window;
+        let says = |status: &str| {
+            screen.hear(&Snapshot { status: status.into(), changed: changed::STATUS, ..Snapshot::default() });
+            screen.settle();
+            screen.read()
+        };
+        let sizes = [(600, 440), (600, 500), (1100, 700)];
+        for (width, height, above) in sizes.into_iter().flat_map(|(w, h)| ["", "undo", "lines"].map(|a| (w, h, a))) {
+            let case = format!("{width}x{height} {above}");
+            let lines = above == "lines";
+            window.window().set_size(PhysicalSize::new(width, height));
+            window.set_crashed(lines);
+            window.set_update_version(if lines { "9" } else { "" }.into());
+            let error = if lines { "Something is wrong" } else { "" }.to_owned();
+            let undo = undoable("Song", false).undo.filter(|_| above == "undo");
+            screen.hear(&Snapshot { error, undo, changed: changed::ERROR | changed::UNDO, ..Snapshot::default() });
+            screen.key("/");
+            screen.key("s");
+            let without = says("");
+            for status in ["Searching…", "Nothing found."] {
+                let mut shown = says(status);
+                let at = shown.iter().position(|(name, _)| name == status);
+                let (_, place) = shown.remove(at.unwrap_or_else(|| panic!("no {status} in {case}")));
+                assert!(place.min_y() >= 0.0 && place.max_x() <= width as f32, "{place:?}, {case}");
+                // It moves nothing, and lies over nothing.
+                assert_eq!(shown, without, "{case}");
+                assert_eq!(shown.into_iter().find(|(_, other)| other.intersects(&place)), None, "{place:?}, {case}");
+            }
+            // Under the line, once the keyboard has left it.
+            screen.key(Key::Escape);
+            let shown = says("Searching…");
+            let places: Vec<_> = shown.iter().filter(|(name, _)| name == "Searching…").map(|(_, at)| at).collect();
+            assert_eq!(places.len(), 1, "{case}");
+            let under = height as f32 * 0.27 + 80.0;
+            assert!(lines || (places[0].min_y() - under).abs() < 1.0, "{places:?}, {case}");
+        }
     }
 
     #[test]
@@ -3318,6 +3623,98 @@ mod tests {
         assert_eq!((screen.key("\u{1b}").as_str(), window.get_section()), ("clear", Section::UpNext));
     }
 
+    /// A search that found these songs, and so many playlists and artists.
+    fn found(ids: &str, playlists: usize, artists: usize) -> Snapshot {
+        let playlist = |n| drift_core::Playlist { title: format!("Playlist {n}"), ..drift_core::Playlist::default() };
+        let artist = |n| Tile { title: format!("Singer {n}"), ..Tile::default() };
+        Snapshot {
+            results: songs(ids),
+            playlists: Arc::new((0..playlists).map(playlist).collect()),
+            artists: Arc::new((0..artists).map(artist).collect()),
+            changed: changed::RESULTS,
+            ..Snapshot::default()
+        }
+    }
+
+    /// The callbacks of the search and its results.
+    fn hear_results(screen: &Screen<MainWindow>) {
+        let (window, heard) = (&screen.window, &screen.heard);
+        window.on_submit(tells(heard, "search"));
+        window.on_play_similar(tells(heard, "song"));
+        window.on_play_playlist(tells(heard, "playlist"));
+        window.on_open_found_artist(tells(heard, "artist"));
+    }
+
+    #[test]
+    fn a_results_tab_without_rows_has_nothing_to_pick() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_results(&screen);
+        for (view, there, back, plays) in [
+            (found("ab", 0, 0), Key::RightArrow, Key::LeftArrow, "song 0"),
+            (found("", 2, 0), Key::LeftArrow, Key::RightArrow, "playlist 0"),
+            (found("", 2, 0), Key::RightArrow, Key::LeftArrow, "playlist 0"),
+        ] {
+            window.set_tab(0);
+            window.set_field_text("".into());
+            screen.hear(&view);
+            screen.key(there);
+            let empty = (Section::Results, window.get_tab());
+            screen.key(Key::DownArrow);
+            assert_eq!(screen.key("\n"), "", "{empty:?}");
+            assert_eq!((window.get_section(), window.get_tab()), empty);
+            // Up gives the keyboard to the search field, as from the first row, and Down takes it back.
+            screen.key(Key::UpArrow);
+            screen.key("q");
+            assert_eq!(window.get_field_text(), "q", "{empty:?}");
+            screen.key(Key::DownArrow);
+            assert_eq!(screen.key("\n"), "", "{empty:?}");
+            screen.key(back);
+            assert_eq!((screen.key("\n").as_str(), window.get_section()), (plays, Section::UpNext));
+        }
+    }
+
+    #[test]
+    fn the_picked_result_is_a_row_of_the_open_tab() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        hear_results(&screen);
+        let press = |keys: &[Key]| keys.iter().for_each(|key| drop(screen.key(*key)));
+        let pick_last_song = || {
+            window.set_tab(0);
+            window.invoke_focus_content();
+            screen.hear(&found("abcdefghijklmnopqrst", 0, 10));
+            press(&[Key::DownArrow; 22]);
+            assert_eq!(window.get_picked(), 19);
+        };
+        pick_last_song();
+        assert_eq!(screen.key("\n"), "song 19");
+
+        // Past the empty tab there are fewer rows, and the picked one is in sight.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::DownArrow]);
+        screen.settle();
+        press(&[Key::RightArrow]);
+        screen.settle();
+        assert!(screen.find("Singer 9").is_some());
+        assert_eq!(screen.key("\n"), "artist 9");
+        pick_last_song();
+        press(&[Key::RightArrow, Key::RightArrow, Key::UpArrow]);
+        assert_eq!(screen.key("\n"), "artist 8");
+
+        // The playlists come while their tab has the keyboard.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::DownArrow]);
+        screen.hear(&found("abcdefghijklmnopqrst", 10, 10));
+        assert_eq!(screen.key("\n"), "playlist 9");
+
+        // From the empty tab Up goes to the search field at once.
+        pick_last_song();
+        press(&[Key::RightArrow, Key::UpArrow]);
+        screen.key("q");
+        assert_eq!(window.get_field_text(), "q");
+    }
+
     #[test]
     fn liked_artists_open_their_cards() {
         let screen = Screen::new();
@@ -3507,7 +3904,7 @@ mod tests {
         fn laid_out(layout: WindowLayout) -> Self {
             let clock = OffScreen::start();
             let window = MainWindow::new().expect("a window off screen");
-            window.set_layout(layout);
+            put_layout(&window, layout);
             window.window().set_size(PhysicalSize::new(600, 560));
             window.set_section(Section::UpNext);
             window.show().expect("shown off screen");
@@ -3624,6 +4021,12 @@ mod tests {
             named.unwrap_or_else(|| panic!("no {name} in the menu")).1
         }
 
+        /// The Glass layout's menu at the side, inside its panel.
+        fn in_glass(&self, name: &str) -> LogicalRect {
+            let named = self.read().into_iter().rfind(|(label, place)| label == name && place.min_x() == 24.0);
+            named.unwrap_or_else(|| panic!("no {name} in the glass' menu")).1
+        }
+
         /// The middle of it.
         fn spot(&self, name: &str) -> (f32, f32) {
             let middle = self.find(name).unwrap_or_else(|| panic!("no {name}")).center();
@@ -3720,12 +4123,18 @@ mod tests {
         }
     }
 
+    /// The layouts with the page of the lyrics: the terminal and the palette have them as rows.
+    fn with_pages() -> impl Iterator<Item = WindowLayout> {
+        let rows = |layout: &WindowLayout| matches!(layout, WindowLayout::Terminal | WindowLayout::Palette);
+        LAYOUTS.into_iter().map(|(_, layout)| layout).filter(move |layout| !rows(layout))
+    }
+
     #[test]
-    fn w_opens_the_lyrics_in_every_layout() {
+    fn w_opens_the_lyrics_in_every_layout_with_pages() {
         let screen = Screen::classic();
         let window = &screen.window;
         window.on_show_lyrics(tells(&screen.heard, "lyrics"));
-        for (_, layout) in LAYOUTS {
+        for layout in with_pages() {
             window.set_layout(layout);
             let rest = if staged(layout) { Section::Track } else { Section::UpNext };
             screen.show(rest);
@@ -3760,6 +4169,175 @@ mod tests {
             screen.click_on("Lyrics");
             assert_eq!(screen.window.get_section(), Section::Lyrics, "{layout:?}");
         }
+    }
+
+    #[test]
+    fn the_lyrics_are_in_the_glass_menu_of_any_width() {
+        for (width, height) in [(600, 440), (800, 440), (1000, 680)] {
+            std::thread::spawn(move || {
+                let screen = glazed(width, height);
+                screen.hear(&sung(5, Some(1)));
+                screen.show(Section::UpNext);
+                screen.click_on("Lyrics");
+                screen.settle();
+                assert_eq!(screen.window.get_section(), Section::Lyrics);
+                assert!(screen.find("Line 1").is_some());
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("at {width}"));
+        }
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_follows_the_lyrics() {
+        let (screen, seen) = terminal_with(sung(60, Some(1)));
+        let window = &screen.window;
+        window.on_show_lyrics(tells(&screen.heard, "lyrics"));
+        let line = tells(&screen.heard, "line");
+        window.on_play_line(move |id, row| line(format!("{row} of {id}")));
+        let sing = |line| tell(&screen, &seen, Snapshot { changed: changed::LYRICS_LINE, ..sung(60, line) });
+        assert_eq!((screen.hold("ц").as_str(), window.get_section()), ("lyrics true", Section::Lyrics));
+        screen.settle();
+        assert_eq!(picked(window), "Line 1");
+        // The blank line is passed over, and one far off comes into sight.
+        sing(Some(2));
+        assert_eq!(picked(window), "Line 1");
+        sing(Some(40));
+        assert_eq!(picked(window), "Line 40");
+        assert!(screen.find("Line 40").is_some() && screen.find("Line 41").is_some());
+        // Moved by hand it stays there, until Enter plays from its line.
+        screen.key("j");
+        sing(Some(42));
+        assert_eq!(picked(window), "Line 41");
+        assert_eq!(screen.key(Key::Return), "line 41 of a");
+        assert_eq!(window.get_section(), Section::Lyrics);
+        sing(Some(43));
+        assert_eq!(picked(window), "Line 43");
+        // The song starts over.
+        sing(None);
+        assert_eq!(picked(window), "Line 0");
+        assert!(screen.find("Line 0").is_some());
+        // Without times there is nowhere to seek, and the rows say why there are no lyrics.
+        let mut untimed = sung(5, None);
+        if let LyricsState::Found(lyrics) = &mut untimed.lyrics {
+            Arc::make_mut(lyrics).starts.clear();
+        }
+        tell(&screen, &seen, untimed);
+        screen.settle();
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Line 0", ""));
+        tell(&screen, &seen, Snapshot { lyrics: LyricsState::Missing, ..sung(0, None) });
+        assert!(window.get_rows().iter().any(|row| row.title == "YouTube Music has no lyrics for this track"));
+        assert_eq!((screen.key("w").as_str(), window.get_section()), ("lyrics false", Section::UpNext));
+    }
+
+    fn lyrics_on_the_way() -> Snapshot {
+        Snapshot { lyrics: LyricsState::Loading, ..sung(0, None) }
+    }
+
+    #[test]
+    fn the_terminal_goes_to_the_line_as_the_lyrics_come() {
+        let (screen, seen) = terminal_with(lyrics_on_the_way());
+        let drawn = || (screen.settle(), screen.read(), screen.settle());
+        screen.key("w");
+        drawn();
+        // For the next track too, though the cursor was moved in the one before.
+        for _ in 0..2 {
+            tell(&screen, &seen, lyrics_on_the_way());
+            drawn();
+            tell(&screen, &seen, sung(60, Some(30)));
+            drawn();
+            assert_eq!(picked(&screen.window), "Line 30");
+            assert!(screen.find("Line 30").is_some() && screen.find("Line 33").is_some());
+            tell(&screen, &seen, Snapshot { changed: changed::LYRICS_LINE, ..sung(60, Some(45)) });
+            drawn();
+            assert!(screen.find("Line 45").is_some());
+            screen.key("j");
+        }
+    }
+
+    #[test]
+    fn the_terminal_opens_on_the_line_from_another_layout() {
+        for before in [WindowLayout::Classic, WindowLayout::Menu, WindowLayout::Glass] {
+            std::thread::spawn(move || {
+                let screen = Screen::laid_out(before);
+                let window = &screen.window;
+                screen.hear(&sung(60, Some(40)));
+                screen.show(Section::Lyrics);
+                screen.read();
+                put_layout(window, WindowLayout::Terminal);
+                copy(window, &sung(60, Some(40)), true);
+                screen.settle();
+                screen.read();
+                screen.settle();
+                assert!(screen.find("Line 40").is_some() && screen.find("Line 43").is_some());
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("from {before:?}"));
+        }
+    }
+
+    #[test]
+    fn the_palette_goes_to_the_line_as_the_lyrics_come() {
+        let palette = Palettes::new(lyrics_on_the_way());
+        let screen = &palette.screen;
+        let drawn = || (screen.settle(), screen.read(), screen.settle());
+        palette.enter("Lyrics");
+        drawn();
+        for _ in 0..2 {
+            palette.tell(lyrics_on_the_way());
+            drawn();
+            palette.tell(sung(60, Some(30)));
+            drawn();
+            assert_eq!(palette.picked(), "Line 30");
+            assert!(screen.find("Line 30").is_some() && screen.find("Line 32").is_some());
+            palette.tell(Snapshot { changed: changed::LYRICS_LINE, ..sung(60, Some(45)) });
+            drawn();
+            assert!(screen.find("Line 45").is_some());
+            screen.key(Key::DownArrow);
+        }
+        palette.tell(Snapshot { lyrics: LyricsState::Failed, ..sung(0, None) });
+        assert_eq!(palette.titles(), ["Couldn't load the lyrics. Go back and open them again."]);
+        // Opened with the lyrics there already.
+        palette.tell(sung(60, Some(30)));
+        screen.key(Key::Escape);
+        drawn();
+        palette.enter("Lyrics");
+        drawn();
+        assert!(screen.find("Line 30").is_some() && screen.find("Line 32").is_some());
+    }
+
+    #[test]
+    fn the_palette_lists_the_lyrics_while_they_are_open() {
+        let palette = Palettes::new(sung(60, Some(1)));
+        let (screen, window) = (&palette.screen, &palette.screen.window);
+        window.on_show_lyrics(tells(&screen.heard, "lyrics"));
+        let line = tells(&screen.heard, "line");
+        window.on_play_line(move |id, row| line(format!("{row} of {id}")));
+        let sing = |line| palette.tell(Snapshot { changed: changed::LYRICS_LINE, ..sung(60, line) });
+        assert_eq!(palette.enter("Lyrics"), "lyrics true");
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("Lyrics", "Line 1"));
+        sing(Some(2));
+        assert_eq!(palette.picked(), "Line 1");
+        sing(Some(40));
+        assert_eq!(palette.picked(), "Line 40");
+        assert!(screen.find("Line 40").is_some() && screen.find("Line 41").is_some());
+        // Moved by hand it stays there, until Enter plays from its line.
+        screen.key(Key::DownArrow);
+        sing(Some(42));
+        assert_eq!(palette.picked(), "Line 41");
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "line 41 of a");
+        sing(Some(43));
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("Lyrics", "Line 43"));
+        // The song starts over.
+        sing(None);
+        assert_eq!(palette.picked(), "Line 0");
+        assert!(screen.find("Line 0").is_some());
+        // What is typed finds a line.
+        palette.write("line 5");
+        assert_eq!(palette.titles()[..2], ["Line 5", "Line 50"]);
+        assert_eq!(screen.key(Key::Escape), "lyrics false");
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Lyrics"));
     }
 
     #[test]
@@ -3937,7 +4515,7 @@ mod tests {
         let screen = looking(LyricsLook::Poster, 600, 440);
         // As many lines as the poster has.
         let words = || Lyrics { lines: vec!["one two three four".into()], starts: vec![0.0], source: String::new() };
-        for (_, layout) in LAYOUTS {
+        for layout in with_pages() {
             screen.window.set_layout(layout);
             for (width, height) in [(600, 440), (600, 480), (600, 520), (720, 560), (1000, 680)] {
                 screen.window.window().set_size(PhysicalSize::new(width, height));
@@ -4436,6 +5014,54 @@ mod tests {
         }
     }
 
+    /// Space, M, L, R, D, S and B do this once a press, however long it is held, and the arrows act on each repeat.
+    fn act_once_a_press<W: ComponentHandle>(screen: &Screen<W>, done: [&str; 7]) {
+        // On the Russian layout, and with Shift or Caps Lock too.
+        for keys in [
+            [" ", "m", "l", "r", "d", "s", "b"],
+            [" ", "M", "L", "R", "D", "S", "B"],
+            [" ", "ь", "д", "к", "в", "ы", "и"],
+            [" ", "Ь", "Д", "К", "В", "Ы", "И"],
+        ] {
+            assert_eq!(keys.map(|key| screen.hold(key)), done, "{keys:?} held");
+            assert_eq!(keys.map(|key| [screen.key(key), screen.key(key)]), done.map(|what| [what, what]));
+            // Pressed in the other window, before the swap.
+            assert_eq!(keys.map(|key| screen.repeat(key)), [""; 7]);
+        }
+        let arrows = [Key::LeftArrow, Key::RightArrow, Key::UpArrow, Key::DownArrow].map(|key| screen.hold(key));
+        let twice =
+            ["seek -10", "seek 10", "change-volume 5", "change-volume -5"].map(|what| format!("{what}, {what}"));
+        assert_eq!(arrows, twice);
+    }
+
+    #[test]
+    fn a_held_key_acts_once_in_the_mini_player() {
+        // It has no D, S and B.
+        act_once_a_press(&Screen::mini(), ["pause", "volume 0", "normalize false", "repeat true", "", "", ""]);
+    }
+
+    #[test]
+    fn a_held_key_acts_once_in_the_full_window() {
+        let screen = Screen::new();
+        let window = &screen.window;
+        window.on_toggle_pause(says(&screen.heard, "pause"));
+        window.on_set_volume(tells(&screen.heard, "volume"));
+        window.on_set_normalize(tells(&screen.heard, "normalize"));
+        window.on_set_repeat(tells(&screen.heard, "repeat"));
+        window.on_set_discord(tells(&screen.heard, "discord"));
+        window.on_next_browser(says(&screen.heard, "browser"));
+        window.on_report_bug(says(&screen.heard, "report"));
+        window.on_seek(tells(&screen.heard, "seek"));
+        window.on_change_volume(tells(&screen.heard, "change-volume"));
+        window.set_volume(70);
+        let done = ["pause", "volume 0", "normalize false", "repeat true", "discord false", "browser", "report"];
+        act_once_a_press(&screen, done);
+
+        // In the search field they are typed, as often as they repeat.
+        screen.key("/");
+        assert_eq!((screen.hold("m") + &screen.hold(" "), window.get_field_text().as_str()), (String::new(), "mm  "));
+    }
+
     #[test]
     fn i_opens_the_mini_player() {
         let screen = Screen::new();
@@ -4589,6 +5215,343 @@ mod tests {
         install(Rc::clone(&app));
         engine_has(&app, |view| !view.current.id.is_empty());
         app
+    }
+
+    /// The Terminal layout with a track of 200 seconds playing, on Up next.
+    fn terminal_with(view: Snapshot) -> (Screen<MainWindow>, Rc<RefCell<Snapshot>>) {
+        let screen = Screen::laid_out(WindowLayout::Terminal);
+        let window = &screen.window;
+        window.on_open_home(|| {});
+        window.on_toggle_pause(says(&screen.heard, "pause"));
+        window.on_play_liked(tells(&screen.heard, "liked"));
+        window.on_play_likes(says(&screen.heard, "likes"));
+        window.on_play_genre(tells(&screen.heard, "genre"));
+        window.on_play_similar(tells(&screen.heard, "similar"));
+        window.on_play_playlist(tells(&screen.heard, "playlist"));
+        window.on_play_query(tells(&screen.heard, "query"));
+        window.on_open_found_artist(tells(&screen.heard, "found artist"));
+        window.on_clear_results(says(&screen.heard, "clear"));
+        window.on_change_volume(tells(&screen.heard, "volume"));
+        window.on_unlike(tells(&screen.heard, "unlike"));
+        window.on_submit(tells(&screen.heard, "submit"));
+        window.on_is_blank(|text| text.trim().is_empty());
+        window.on_is_link(|text| is_link(&text));
+        hear_artists(&screen);
+        let seen = Rc::new(RefCell::new(view.clone()));
+        let (weak, now) = (window.as_weak(), Rc::clone(&seen));
+        window.on_list_rows(move || terminal::list(&weak.upgrade().expect("the window"), &now.borrow()));
+        copy(window, &view, true);
+        screen.settle();
+        (screen, seen)
+    }
+
+    /// The snapshot changes, for the window and for what it asks for later.
+    fn tell(screen: &Screen<MainWindow>, seen: &RefCell<Snapshot>, view: Snapshot) {
+        seen.replace(view.clone());
+        screen.hear(&view);
+    }
+
+    /// Songs told apart by a letter each.
+    fn named(ids: &str) -> Arc<Vec<Track>> {
+        let song = |id: char| Track::new(id.to_string(), format!("Song {id}"), "Artist");
+        Arc::new(ids.chars().map(song).collect())
+    }
+
+    fn listened() -> Snapshot {
+        Snapshot {
+            current: Track::new("a", "Northern Lights", "Somebody"),
+            playing: true,
+            duration: 200,
+            likes: named("bcd"),
+            most_played: named("cb"),
+            plays: Arc::new(vec![4, 1]),
+            upcoming: named("xyz"),
+            genres: vec![EngineSection { title: "Moods".into(), genres: vec![("Chill".into(), 7)] }].into(),
+            ..Snapshot::default()
+        }
+    }
+
+    /// The row the terminal's cursor is on.
+    fn picked(window: &MainWindow) -> String {
+        window.get_rows().row_data(index(window.get_cursor())).map_or_else(String::new, |row| row.title.into())
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_goes_through_every_page() {
+        let (screen, _) = terminal_with(listened());
+        let window = &screen.window;
+        // Up next: the track playing, then what follows it. J and K stop at the ends, and the arrows are the volume.
+        assert_eq!((picked(window).as_str(), window.get_rows_total()), ("Northern Lights", 4));
+        assert_eq!(screen.key(Key::Return), "pause");
+        assert_eq!(screen.key("k"), "");
+        assert_eq!(picked(window), "Northern Lights");
+        assert_eq!((screen.key(Key::DownArrow).as_str(), picked(window).as_str()), ("volume -5", "Northern Lights"));
+        let songs: Vec<String> = ["j", "j", "j", "j"].map(|key| (screen.key(key), picked(window)).1).into();
+        assert_eq!(songs, ["Song x", "Song y", "Song z", "Song z"]);
+        // The same on the Russian layout, and held down it goes on.
+        screen.key("л");
+        assert_eq!(picked(window), "Song y");
+        screen.hold("k");
+        assert_eq!(picked(window), "Northern Lights");
+        screen.key("j");
+        assert_eq!(screen.key(Key::Return), "play 0");
+        assert_eq!(picked(window), "Northern Lights", "the list is at its top again");
+
+        // Home: past the headings, down to the genres.
+        screen.key("g");
+        screen.settle();
+        assert_eq!(picked(window), "Play all");
+        screen.key("j");
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song c", "liked c"));
+        assert_eq!(window.get_section(), Section::UpNext);
+        screen.key("g");
+        screen.settle();
+        "jjj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Chill", "genre 7"));
+
+        // The mouse does the same.
+        screen.key("f");
+        screen.settle();
+        assert_eq!((screen.click_on("Play all").as_str(), window.get_section()), ("likes", Section::UpNext));
+        // Nothing is played behind a panel.
+        screen.key("?");
+        assert_eq!(screen.key(Key::Return), "");
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_stays_on_its_song() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        "jj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!(picked(window), "Song y");
+        let queue = |ids: &str| {
+            let view = Snapshot { upcoming: named(ids), changed: changed::UPCOMING, ..listened() };
+            tell(&screen, &seen, view);
+        };
+        queue("yzw");
+        assert_eq!((picked(window).as_str(), window.get_cursor()), ("Song y", 1));
+        assert_eq!(screen.key(Key::Return), "play 0");
+        screen.wait(301);
+        // Gone, so an Enter on its way isn't for the song in its place.
+        screen.key("j");
+        queue("zw");
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song z", ""));
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "play 0");
+        // Nor is a press.
+        queue("wz");
+        assert_eq!(screen.click_on("Song w, Artist"), "");
+        screen.wait(301);
+        assert_eq!(screen.click_on("Song w, Artist"), "play 0");
+        // Songs that come at the end move nothing.
+        queue("wzx");
+        assert_eq!(screen.click_on("Song z, Artist"), "play 1");
+    }
+
+    #[test]
+    fn the_terminal_s_rows_have_the_buttons_of_the_others() {
+        let (screen, seen) = terminal_with(listened());
+        let over = |name: &str| {
+            let (x, y) = screen.spot(name);
+            screen.window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+            update_timers_and_animations();
+        };
+        over("Song y, Artist");
+        assert_eq!(screen.click_on("Play next"), "first y");
+        assert_eq!(screen.click_on("Remove from Up next"), "cross y");
+        over("Song y, Artist");
+        assert!(!screen.window.get_undoing());
+        tell(&screen, &seen, Snapshot { undo: undoable("Song y", false).undo, changed: changed::UNDO, ..listened() });
+        assert!(screen.find("Undo").is_some());
+        assert_eq!(screen.key("z"), "undo");
+
+        screen.key("f");
+        screen.settle();
+        over("Song c, Artist");
+        assert_eq!(screen.click_on("Remove Song c from Liked"), "unlike c");
+        assert_eq!(screen.click_on("Open the artist Artist"), "artist of b Artist");
+        assert_eq!(screen.window.get_section(), Section::Artist);
+    }
+
+    #[test]
+    fn the_terminal_searches_in_its_last_line() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        screen.key("/");
+        screen.key("q");
+        assert_eq!(window.get_field_text(), "q");
+        assert_eq!(screen.key(Key::Return), "submit q");
+        let tile = |title: &str| Tile { title: title.to_owned(), ..Tile::default() };
+        let found = Snapshot {
+            results: named("mn"),
+            artists: Arc::new(vec![tile("Someone")]),
+            playlists: Arc::new(vec![drift_core::Playlist { title: "Mix".to_owned(), ..Default::default() }]),
+            query: "q".to_owned(),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        tell(&screen, &seen, found);
+        screen.settle();
+        // Songs, artists and playlists in one list, where the arrows pick too.
+        assert_eq!((window.get_section(), picked(window).as_str()), (Section::Results, "Song m"));
+        let down = || (screen.key(Key::DownArrow), picked(window));
+        let rows: Vec<String> = (0..4).map(|_| down().1).collect();
+        assert_eq!(rows, ["Song n", "Someone", "Radio from all of them", "Mix"]);
+        assert_eq!(screen.key(Key::Return), "playlist 0");
+        assert_eq!((window.get_section(), window.get_field_text().as_str()), (Section::UpNext, ""));
+
+        window.set_section(Section::Results);
+        screen.settle();
+        "jj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        assert_eq!((screen.key(Key::Return).as_str(), window.get_section()), ("found artist 0", Section::Artist));
+        window.set_section(Section::Results);
+        screen.settle();
+        // Up from the first row leads back to the field, Esc from it to the list, and once more to Up next.
+        screen.key(Key::UpArrow);
+        assert_eq!(screen.key("w"), "");
+        assert_eq!(window.get_field_text(), "w");
+        screen.key(Key::Escape);
+        assert_eq!(window.get_section(), Section::Results);
+        assert_eq!((screen.key(Key::Escape).as_str(), window.get_section()), ("clear", Section::UpNext));
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_starts_anew_with_each_search() {
+        let (screen, seen) = terminal_with(listened());
+        let window = &screen.window;
+        let found = |ids: &str, playlists: Arc<Vec<drift_core::Playlist>>| Snapshot {
+            results: named(ids),
+            playlists,
+            query: "q".into(),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        let some = Arc::new(vec![drift_core::Playlist { title: "Mix".to_owned(), ..Default::default() }]);
+        // The playlists may come before the songs.
+        tell(&screen, &seen, found("", Arc::clone(&some)));
+        screen.settle();
+        assert_eq!(picked(window), "Radio from all of them");
+        tell(&screen, &seen, found("abcdefghijklmnopqrstuvwxyz", some));
+        assert_eq!((picked(window).as_str(), screen.key(Key::Return).as_str()), ("Song a", ""));
+        screen.settle();
+        (0..20).for_each(|_| _ = screen.key("j"));
+        assert_eq!(picked(window), "Song u");
+        assert!(screen.find("Song u, Artist").is_some() && screen.find("Song a, Artist").is_none());
+
+        // One of the songs is found again, but the cursor doesn't go with it.
+        screen.key("/");
+        screen.key("q");
+        assert_eq!(screen.key(Key::Return), "submit q");
+        tell(&screen, &seen, found("ABCDEFGHIJKLMNOPQRSTuVWXYZ", Arc::default()));
+        screen.settle();
+        assert_eq!(picked(window), "Song A");
+        assert!(screen.find("Song A, Artist").is_some());
+        assert_eq!(
+            (screen.click_on("Close search results").as_str(), window.get_section()),
+            ("clear", Section::UpNext)
+        );
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_keeps_its_place_and_sight() {
+        // The same song twice.
+        let (screen, seen) = terminal_with(Snapshot { upcoming: named("xyxz"), ..listened() });
+        let window = &screen.window;
+        "jjj".chars().for_each(|key| _ = screen.key(key.to_string()));
+        tell(&screen, &seen, Snapshot { upcoming: named("xyxz"), changed: changed::LIKES, ..listened() });
+        assert_eq!(window.get_cursor(), 3);
+        // A second Enter isn't for the row that plays now.
+        assert_eq!((screen.key(Key::Return).as_str(), screen.key(Key::Return).as_str()), ("play 2", ""));
+
+        // Many leave at once, and the list goes with the cursor.
+        let queue = |ids: &str| {
+            let view = Snapshot { upcoming: named(ids), changed: changed::UPCOMING, ..listened() };
+            tell(&screen, &seen, view);
+            screen.settle();
+        };
+        queue("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        (0..30).for_each(|_| _ = screen.key("j"));
+        assert_eq!(picked(window), "Song D");
+        queue("yzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(picked(window), "Song D");
+        assert!(screen.find("Song D, Artist").is_some());
+    }
+
+    #[test]
+    fn the_terminal_s_cursor_gets_past_all_that_is_no_row() {
+        let none = Arc::default();
+        let view = Snapshot {
+            most_played: Arc::clone(&none),
+            likes: none,
+            plays: Arc::default(),
+            playlist_url: "https://x?list=1".into(),
+            loading_genres: true,
+            ..listened()
+        };
+        let (screen, _) = terminal_with(view);
+        screen.key("g");
+        screen.settle();
+        assert_eq!(picked(&screen.window), "Play my playlist");
+        screen.key("j");
+        assert_eq!(picked(&screen.window), "Chill");
+        screen.key("k");
+        assert_eq!(picked(&screen.window), "Play my playlist");
+    }
+
+    #[test]
+    fn the_terminal_closes_the_artist_and_rests_without_a_track() {
+        let (screen, seen) = terminal_with(Snapshot { artist: card("Someone").artist, ..listened() });
+        screen.show(Section::Artist);
+        assert_eq!(
+            (screen.click_on("Close the artist").as_str(), screen.window.get_section()),
+            ("close", Section::UpNext)
+        );
+        tell(&screen, &seen, Snapshot { changed: changed::CURRENT | changed::PLAYING, ..Snapshot::default() });
+        assert_eq!(screen.click_on("Play"), "");
+    }
+
+    #[test]
+    fn the_terminal_fits_a_small_window() {
+        let (screen, seen) = terminal_with(Snapshot {
+            has_previous: true,
+            artist: card("Симфонический оркестр Московской филармонии").artist,
+            ..listened()
+        });
+        let window = &screen.window;
+        let found = Snapshot { changed: changed::RESULTS, results: named("m"), ..seen.borrow().clone() };
+        tell(&screen, &seen, found);
+        for language in ["en", "ru"] {
+            translated(&window.global::<Tr>(), language);
+            let i18n = I18n::new(language);
+            for (width, height) in [(600, 440), (859, 440), (860, 440), (1000, 680)] {
+                window.window().set_size(PhysicalSize::new(width, height));
+                for section in [Section::Home, Section::UpNext, Section::Results] {
+                    screen.show(section);
+                    let place =
+                        |name: &str| screen.find(&i18n.tr(name)).unwrap_or_else(|| panic!("{name}, {language}"));
+                    let names = ["Home", "Up next", "Liked", "Search results", "Search", "Settings", "Show shortcuts"];
+                    let head = names.map(place);
+                    // The keys have the room they need, however long the names beside them.
+                    assert!(head[1].width() > 20.0 && head.iter().all(|key| key.width() > 4.0), "{head:?}, {width}");
+                    assert!(head.windows(2).all(|two| two[0].max_x() < two[1].min_x()), "{head:?}, {width}");
+                    assert!(place("Volume").min_x() > head[6].max_x() && place("Volume").max_x() < width as f32);
+                    // Each of the track's keys has a place of its own, inside the window.
+                    let keys = ["Pause", "Next track", "Previous track", "Remove this track from Liked"];
+                    let more = [
+                        "Repeat this track",
+                        "Copy a link to this track",
+                        "Mini player",
+                        "Never play this track again",
+                    ];
+                    let like = if window.get_liked() { keys[3] } else { "Like this track" };
+                    let keys: Vec<_> = keys[..3].iter().chain([&like]).chain(&more).map(|name| place(name)).collect();
+                    for (i, key) in keys.iter().enumerate() {
+                        assert!(key.max_x() <= width as f32 && key.max_y() <= height as f32 - 30.0, "{key:?}, {width}");
+                        assert!(keys[i + 1..].iter().all(|other| !key.intersects(other)), "{keys:?}, {width}");
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the full window and the mini player show, if they exist; and whether the mini player is to.
@@ -5060,5 +6023,672 @@ mod tests {
         drop(uninstall());
         drop(app);
         events.run();
+    }
+
+    /// The Palette layout, and how it hears of another snapshot.
+    struct Palettes {
+        screen: Screen<MainWindow>,
+        state: Rc<RefCell<palette::State>>,
+        seen: Rc<RefCell<Arc<Snapshot>>>,
+    }
+
+    impl Palettes {
+        fn new(view: Snapshot) -> Self {
+            let screen = Screen::laid_out(WindowLayout::Palette);
+            let (window, heard) = (&screen.window, &screen.heard);
+            hear_artists(&screen);
+            window.on_toggle_pause(says(heard, "pause"));
+            window.on_next(says(heard, "next"));
+            window.on_dislike(says(heard, "dislike"));
+            window.on_open_home(says(heard, "home"));
+            window.on_open_liked(says(heard, "open liked"));
+            window.on_play_genre(tells(heard, "genre"));
+            window.on_play_similar(tells(heard, "similar"));
+            window.on_play_playlist(tells(heard, "playlist"));
+            window.on_change_volume(tells(heard, "volume"));
+            window.on_seek(tells(heard, "seek"));
+            window.on_unlike(tells(heard, "unlike"));
+            window.on_submit(tells(heard, "submit"));
+            window.on_set_repeat(tells(heard, "repeat"));
+            window.on_pick_theme(tells(heard, "theme"));
+            window.on_is_blank(|text| text.trim().is_empty());
+            window.on_is_link(|text| is_link(&text));
+            let theme = |id: &str| ThemeCard { id: id.into(), name: id.to_uppercase().into(), ..ThemeCard::default() };
+            window.set_themes(model(vec![theme("one"), theme("two"), theme("three")]));
+            window.set_current_theme("two".into());
+            let state = Rc::new(RefCell::new(palette::State::default()));
+            let seen = Rc::new(RefCell::new(Arc::new(view)));
+            let (now, looks) = (Rc::clone(&seen), tells::<String>(heard, "look"));
+            let show = move |theme: Option<String>| looks(theme.unwrap_or_else(|| "away".into()));
+            palette::wire(window, &state, Rc::new(move || Arc::clone(&now.borrow())), Rc::new(show));
+            let made = Self { screen, state, seen };
+            let view = Arc::clone(&made.seen.borrow());
+            copy(&made.screen.window, &view, true);
+            made.state.borrow_mut().refresh(&made.screen.window, &view, true);
+            made.screen.settle();
+            made.screen.heard.take();
+            made
+        }
+
+        fn tell(&self, view: Snapshot) {
+            let view = Arc::new(view);
+            self.seen.replace(Arc::clone(&view));
+            self.screen.hear(&view);
+            self.state.borrow_mut().refresh(&self.screen.window, &view, false);
+        }
+
+        fn picked(&self) -> String {
+            let window = &self.screen.window;
+            let row = window.get_palette_rows().row_data(index(window.get_palette_cursor()));
+            row.map_or_else(String::new, |row| row.title.into())
+        }
+
+        fn titles(&self) -> Vec<String> {
+            self.screen.window.get_palette_rows().iter().map(|row| row.title.into()).collect()
+        }
+
+        fn write(&self, text: &str) {
+            text.chars().for_each(|c| _ = self.screen.key(c.to_string()));
+            assert_eq!(self.screen.window.get_field_text(), text);
+        }
+
+        /// Goes to the row of this name and presses Enter there, once that counts.
+        fn enter(&self, title: &str) -> String {
+            for _ in 0..self.titles().len() {
+                if self.picked() == title {
+                    self.screen.wait(301);
+                    return self.screen.key(Key::Return);
+                }
+                self.screen.key(Key::DownArrow);
+            }
+            panic!("no {title} in {:?}", self.titles());
+        }
+
+        fn crumb(&self) -> SharedString {
+            self.screen.window.get_palette_crumb()
+        }
+    }
+
+    #[test]
+    fn the_palette_goes_into_its_lists_and_back() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        assert_eq!(palette.picked(), "Song x");
+        // Up goes round to the last row, Down back.
+        screen.key(Key::UpArrow);
+        assert_eq!(palette.picked(), "Mini player");
+        screen.key(Key::DownArrow);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("Song x", "play 0"));
+        // The second press of a double Enter isn't for the next song.
+        assert_eq!(screen.key(Key::Return), "");
+
+        assert_eq!(palette.enter("Moods and genres"), "home");
+        assert_eq!((palette.crumb().as_str(), palette.titles()), ("Moods and genres", vec!["Chill".to_owned()]));
+        // Esc goes back to the row it came from, and so does Backspace.
+        screen.key(Key::Escape);
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Moods and genres"));
+        palette.enter("Moods and genres");
+        screen.key(Key::Backspace);
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Moods and genres"));
+        palette.enter("Moods and genres");
+        // What is played leads back to the first list.
+        assert_eq!(palette.enter("Chill"), "genre 7");
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("", "Song x"));
+        // There Esc clears the field, then opens the mini player, and held down does neither again.
+        palette.write("abc");
+        assert_eq!((screen.hold(Key::Escape).as_str(), screen.window.get_field_text().as_str()), ("", ""));
+        assert_eq!(screen.key(Key::Escape), "shrink");
+    }
+
+    #[test]
+    fn the_palette_answers_what_is_typed() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        // Drift's own songs at once, a liked one as such, then the search.
+        palette.write("song");
+        let songs = ["Songs", "Song c", "Song b", "Song d", "Song x", "Song y", "Search YouTube Music"];
+        assert_eq!(palette.titles(), songs);
+        assert_eq!(screen.key(Key::Return), "liked c");
+        assert_eq!(screen.window.get_field_text(), "");
+        // Letters are text here, whatever they do elsewhere, and a space within it too.
+        palette.write("theme n");
+        assert_eq!(palette.titles(), ["Search YouTube Music"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "submit theme n");
+        assert_eq!((palette.crumb().as_str(), palette.titles()), ("Search results", vec!["Searching…".to_owned()]));
+
+        // The answers come in any order, and the cursor waits on the first until it is moved.
+        let answer = |results: &str| Snapshot {
+            query: "theme n".into(),
+            results: named(results),
+            playlists: Arc::new(vec![drift_core::Playlist { title: "Mix".into(), ..drift_core::Playlist::default() }]),
+            changed: changed::RESULTS,
+            ..listened()
+        };
+        palette.tell(answer(""));
+        assert_eq!((palette.crumb().as_str(), palette.picked().as_str()), ("theme n", "Radio from all of them"));
+        palette.tell(answer("rs"));
+        assert_eq!(palette.picked(), "Song r");
+        // The field narrows the results down.
+        palette.write("mix");
+        assert_eq!(palette.titles(), ["Playlists", "Mix"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "playlist 0");
+        // A link starts at once.
+        palette.write("https://music.youtube.com/playlist?list=PLx");
+        assert_eq!(palette.titles(), ["Start radio"]);
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "submit https://music.youtube.com/playlist?list=PLx");
+        assert_eq!(palette.crumb(), "");
+        // Another search has nothing of the last one's while it is asked.
+        palette.write("other");
+        palette.enter("Search YouTube Music");
+        assert_eq!(palette.titles(), ["Searching…"]);
+        // One of the three searches is in, without a find.
+        palette.tell(Snapshot { changed: changed::RESULTS, ..listened() });
+        assert_eq!(palette.titles(), ["Searching…"]);
+        palette.tell(Snapshot { status: "Nothing found.".into(), changed: changed::STATUS, ..listened() });
+        assert_eq!(palette.titles(), ["Nothing found."]);
+    }
+
+    #[test]
+    fn the_palette_has_more_to_do_with_a_song() {
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let songs = |ids: &[&str]| Arc::new(ids.iter().map(|id| Track::new(*id, *id, "One, Two")).collect::<Vec<_>>());
+        let view = Snapshot { upcoming: songs(&ids), ..listened() };
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        screen.key(Key::DownArrow);
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "bbbbbbbbbbb");
+        let all =
+            ["Play", "Play next", "Like this track", "One", "Two", "Copy a link to this track", "Remove from Up next"];
+        assert_eq!(palette.titles(), all);
+        // The queue goes on meanwhile: the song is known by its id, not its place.
+        palette.tell(Snapshot { upcoming: songs(&ids[1..]), changed: changed::UPCOMING, ..view.clone() });
+        assert!(!palette.titles().contains(&"Play next".to_owned()));
+        assert_eq!(palette.enter("Play"), "play 0");
+        screen.wait(301);
+        screen.key(Key::Tab);
+        assert_eq!(
+            (palette.crumb().as_str(), palette.enter("Remove from Up next").as_str()),
+            ("bbbbbbbbbbb", "cross bbbbbbbbbbb")
+        );
+        assert_eq!(palette.crumb(), "");
+        // Gone from Up next, there is nothing to be done with it.
+        screen.wait(301);
+        screen.key(Key::Tab);
+        palette.tell(Snapshot { upcoming: songs(&ids[2..]), changed: changed::UPCOMING, ..view });
+        assert_eq!(
+            (palette.crumb().as_str(), palette.picked().as_str(), screen.key(Key::Return).as_str()),
+            ("", "ccccccccccc", "")
+        );
+        // The mouse has it too.
+        screen.wait(301);
+        screen.click_on("What else to do with the song");
+        assert_eq!(palette.crumb(), "ccccccccccc");
+        screen.wait(301);
+        screen.click_on("Back");
+        assert_eq!(palette.crumb(), "");
+        // A command has nothing more.
+        palette.write("volume");
+        assert_eq!(palette.picked(), "Volume");
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_opens_one_artist_after_another() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        palette.tell(Snapshot {
+            liked_artists: card("x").artist.map(|a| Arc::new(a.similar.clone())).unwrap_or_default(),
+            changed: changed::LIKED_ARTISTS,
+            ..listened()
+        });
+        palette.enter("Liked");
+        let first = palette.titles()[2].clone();
+        let heard = palette.enter(&first);
+        assert!(heard.starts_with("artist "), "{heard}");
+        // The card of the artist before isn't this one's.
+        palette.tell(Snapshot { changed: changed::POSITION, ..card("Before") });
+        assert_eq!(palette.titles(), ["Loading…"]);
+        palette.tell(Snapshot { changed: changed::ARTIST, ..card("First") });
+        let other = palette.titles().last().cloned().expect("a similar artist");
+        assert!(palette.enter(&other).starts_with("artist "));
+        // Back on the first one, whose card has to be asked for again.
+        assert_eq!(screen.key(Key::Escape), heard);
+        assert_eq!((palette.crumb().as_str(), palette.titles()), (first.as_str(), vec!["Loading…".to_owned()]));
+        // It can't be loaded.
+        palette.tell(Snapshot { changed: changed::ARTIST, ..listened() });
+        assert_eq!(palette.crumb(), "Liked");
+    }
+
+    #[test]
+    fn the_palette_s_cursor_stays_where_a_list_put_it() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        let later = |bits: u32| {
+            palette.tell(Snapshot { playing: false, changed: bits, ..listened() });
+            screen.wait(301);
+        };
+        palette.enter("Settings");
+        palette.enter("Theme");
+        later(changed::PLAYING);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("TWO", "theme two"));
+        later(changed::ROW_COVERS);
+        assert_eq!(palette.picked(), "Theme");
+        palette.enter("Layout");
+        later(changed::PLAYING);
+        assert_eq!(palette.picked(), "Palette");
+        screen.key(Key::Escape);
+        screen.key(Key::Escape);
+        later(changed::ROW_COVERS);
+        assert_eq!(palette.picked(), "Settings");
+        // Of a song that is there twice it is the same one.
+        palette.tell(Snapshot { upcoming: named("xyzy"), changed: changed::UPCOMING, ..listened() });
+        palette.enter("Up next");
+        "123".chars().for_each(|_| _ = screen.key(Key::DownArrow));
+        screen.wait(301);
+        screen.key(Key::Tab);
+        assert_eq!(palette.crumb(), "Song y");
+        screen.key(Key::Escape);
+        assert_eq!(screen.window.get_palette_cursor(), 3);
+    }
+
+    #[test]
+    fn the_palette_follows_a_song_under_an_artist_s_card() {
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let songs = |ids: &[&str]| Arc::new(ids.iter().map(|id| Track::new(*id, *id, "One")).collect::<Vec<_>>());
+        let view = Snapshot { upcoming: songs(&ids), ..listened() };
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        let queue = |ids: &[&str]| {
+            palette.tell(Snapshot { upcoming: songs(ids), changed: changed::UPCOMING, ..view.clone() });
+        };
+        screen.key(Key::DownArrow);
+        screen.key(Key::Tab);
+        palette.enter("One");
+        queue(&ids[1..]);
+        screen.key(Key::Escape);
+        assert_eq!((palette.crumb().as_str(), palette.enter("Play").as_str()), ("bbbbbbbbbbb", "play 0"));
+        // Once it has left Up next, the way back goes past it.
+        screen.wait(301);
+        screen.key(Key::Tab);
+        palette.enter("One");
+        queue(&ids[2..]);
+        assert_eq!(palette.crumb(), "One");
+        screen.key(Key::Escape);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_tells_of_what_failed() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        // A similar artist: the card before isn't asked for again, which would take the error away.
+        let artist = |name: &str| Snapshot { changed: changed::ARTIST, ..card(name) };
+        let artists = card("x").artist.map(|artist| Arc::new(artist.similar.clone())).unwrap_or_default();
+        palette.tell(Snapshot { liked_artists: artists, changed: changed::LIKED_ARTISTS, ..listened() });
+        palette.enter("Liked");
+        palette.enter(&palette.titles()[2].clone());
+        palette.tell(artist("First"));
+        palette.enter(palette.titles().last().expect("a similar artist"));
+        let failed = changed::ARTIST | changed::ERROR;
+        palette.tell(Snapshot { error: "No page".into(), changed: failed, ..listened() });
+        assert_eq!((palette.crumb().as_str(), screen.heard.take().len()), ("Liked", 0));
+        screen.key(Key::Escape);
+        // A search can be asked for again, from the same place.
+        palette.write("theme n");
+        palette.enter("Search YouTube Music");
+        let error = Snapshot { query: "theme n".into(), error: "No net".into(), changed: changed::ERROR, ..listened() };
+        palette.tell(error);
+        assert_eq!(palette.enter("Search YouTube Music"), "submit theme n");
+        assert_eq!(palette.titles(), ["Searching…"]);
+        screen.key(Key::Escape);
+        assert_eq!(palette.crumb(), "");
+    }
+
+    #[test]
+    fn the_palette_s_volume_is_set_with_the_mouse() {
+        let palette = Palettes::new(Snapshot { volume: 70, ..listened() });
+        let screen = &palette.screen;
+        screen.window.on_set_volume(tells(&screen.heard, "set"));
+        palette.write("volume");
+        screen.wait(301);
+        let row = screen.find("Volume").expect("the row");
+        let heard: Vec<String> = (380..560)
+            .step_by(20)
+            .map(|x| screen.click(x as f32, row.center().y))
+            .filter(|h| h.contains("set"))
+            .collect();
+        assert!(heard.len() > 3, "{heard:?} {:?}", screen.read());
+    }
+
+    #[test]
+    fn the_palette_shows_a_theme_before_it_is_picked() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        palette.write("theme");
+        screen.wait(301);
+        assert_eq!((palette.picked().as_str(), screen.key(Key::Return).as_str()), ("Theme", ""));
+        // On the one in use, and nothing is shown until the cursor moves.
+        assert_eq!(palette.picked(), "TWO");
+        assert_eq!(screen.key(Key::DownArrow), "look three");
+        assert_eq!(screen.key(Key::UpArrow), "look away");
+        assert_eq!(screen.key(Key::UpArrow), "look one");
+        // Left, the one in use is back.
+        assert_eq!(screen.key(Key::Escape), "look away");
+        palette.enter("Settings");
+        palette.enter("Theme");
+        assert_eq!(screen.key(Key::DownArrow), "look three");
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "theme three, look away");
+        assert_eq!(palette.crumb(), "Settings");
+    }
+
+    #[test]
+    fn the_palette_s_other_keys_wait_for_an_empty_field() {
+        let palette = Palettes::new(listened());
+        let screen = &palette.screen;
+        assert_eq!(screen.key(" "), "pause");
+        assert_eq!(screen.hold(" "), "pause");
+        assert_eq!(
+            (screen.key(Key::RightArrow).as_str(), screen.key(Key::LeftArrow).as_str()),
+            ("seek 10", "seek -10")
+        );
+        palette.write("a b");
+        assert_eq!(screen.key(Key::LeftArrow), "");
+        screen.key(Key::Escape);
+        // On the volume the arrows set it, and Enter leaves it.
+        palette.write("volume");
+        assert_eq!((screen.key(Key::RightArrow).as_str(), screen.key(Key::Return).as_str()), ("volume 5", ""));
+        screen.key(Key::Escape);
+        // Next can be pressed again and again, what bans a track can't.
+        assert_eq!((palette.enter("Next track").as_str(), screen.key(Key::Return).as_str()), ("next", "next"));
+        assert_eq!(
+            (palette.enter("Never play this track again").as_str(), screen.key(Key::Return).as_str()),
+            ("dislike", "")
+        );
+        assert_eq!(palette.enter("Repeat this track"), "repeat true");
+
+        // A panel has its keys, and the field has them again after it.
+        palette.enter("Settings");
+        palette.enter("Keyboard shortcuts");
+        screen.settle();
+        assert!(screen.window.get_help());
+        assert_eq!(screen.key("n"), "next");
+        assert_eq!(screen.key(Key::Return), "");
+        screen.key(Key::Escape);
+        screen.settle();
+        assert!(!screen.window.get_help());
+        palette.write("n");
+        // The mini player's keys open what they do elsewhere.
+        screen.window.invoke_open_from_mini("f".into());
+        screen.settle();
+        assert_eq!((palette.crumb().as_str(), screen.heard.take().join(", ").as_str()), ("Liked", "open liked"));
+        screen.window.invoke_open_from_mini("".into());
+        screen.settle();
+        palette.write("b");
+    }
+
+    #[test]
+    fn the_palette_s_rows_take_no_press_as_they_move() {
+        let view = listened();
+        let palette = Palettes::new(view.clone());
+        let screen = &palette.screen;
+        assert_eq!(screen.click_on("Song y, Artist"), "play 1");
+        palette.tell(Snapshot { upcoming: named("yzw"), changed: changed::UPCOMING, ..view.clone() });
+        assert_eq!(screen.click_on("Song z, Artist"), "");
+        screen.wait(301);
+        assert_eq!(screen.click_on("Song z, Artist"), "play 1");
+        // The cursor stays on its song.
+        screen.wait(301);
+        palette.enter("Up next");
+        screen.key(Key::DownArrow);
+        assert_eq!(palette.picked(), "Song z");
+        palette.tell(Snapshot { upcoming: named("wvz"), changed: changed::UPCOMING, ..view.clone() });
+        assert_eq!(palette.picked(), "Song z");
+        screen.wait(301);
+        assert_eq!(screen.key(Key::Return), "play 2");
+        // A long list follows the cursor.
+        let many: String = ('a'..='z').collect();
+        palette.tell(Snapshot { upcoming: named(&many), changed: changed::UPCOMING, ..view });
+        palette.enter("Up next");
+        screen.key(Key::UpArrow);
+        assert_eq!(palette.picked(), "Song z");
+        assert!(screen.find("Song z, Artist").is_some_and(|row| row.max_y() <= 560.0 - 66.0), "{:?}", screen.read());
+    }
+
+    #[test]
+    fn the_palette_fits_a_small_window() {
+        let palette = Palettes::new(listened());
+        for language in ["en", "ru"] {
+            for width in [600, 1000] {
+                let window = &palette.screen.window;
+                translated(&window.global::<Tr>(), language);
+                window.window().set_size(PhysicalSize::new(width, 440));
+                palette.state.borrow_mut().again(window, &listened());
+                palette.screen.settle();
+                let read = palette.screen.read();
+                assert!(
+                    read.iter().all(|(_, place)| place.min_x() >= 0.0 && place.max_x() <= width as f32),
+                    "{read:?}"
+                );
+                let row = palette.screen.find("Song x, Artist").expect("the first song");
+                assert!(row.width() <= 760.0 && (row.center().x - width as f32 / 2.0).abs() < 1.0, "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_looks_at_a_theme_and_changes_to_the_palette_and_back() {
+        let _platform = OffScreen::start();
+        let app = demo();
+        app.show_full();
+        let window = app.window().expect("the window");
+        window.set_field_text("typed".into());
+        window.invoke_set_layout(WindowLayout::Palette);
+        assert_eq!((app.layout(), window.get_field_text().as_str()), (WindowLayout::Palette, ""));
+        assert!(window.get_palette_rows().row_count() > 5);
+        let used = app.theme().0;
+        let rows = || window.get_palette_rows().iter().map(|row| row.title.to_string()).collect::<Vec<_>>();
+        let take = |title: &str| {
+            let at = rows().iter().position(|row| row == title).unwrap_or_else(|| panic!("{title}: {:?}", rows()));
+            window.invoke_palette_take(at as i32);
+        };
+        take("Settings");
+        take("Theme");
+        window.invoke_palette_move(false);
+        let shown = app.theme().0;
+        assert_ne!(shown, used);
+        assert_eq!(app.settings.lock().string(THEME), "");
+        window.invoke_palette_back();
+        assert_eq!(app.theme().0, used);
+        // Kept, once Enter was pressed on it.
+        take("Theme");
+        window.invoke_palette_move(false);
+        window.invoke_palette_take(window.get_palette_cursor());
+        assert_eq!((app.theme().0, app.settings.lock().string(THEME)), (shown.clone(), shown));
+        // Another layout has none of the palette's lists.
+        take("Layout");
+        take("Classic");
+        assert_eq!(app.layout(), WindowLayout::Classic);
+        // A page whose card has gone meanwhile isn't there afterwards.
+        window.set_section(Section::Artist);
+        window.invoke_set_layout(WindowLayout::Palette);
+        assert_eq!(window.get_palette_crumb(), "");
+        window.invoke_set_layout(WindowLayout::Menu);
+        assert_eq!(window.get_section(), Section::UpNext);
+        uninstall();
+    }
+
+    #[test]
+    fn every_layout_has_its_name_in_the_palette() {
+        let named = palette::NAMES.map(|(_, layout)| layout);
+        assert_eq!(named, LAYOUTS.map(|(_, layout)| layout));
+    }
+
+    /// The Glass layout on Up next, with a track of 200 seconds and nothing but the theme's colour behind its panels.
+    fn glazed(width: u32, height: u32) -> Screen<MainWindow> {
+        let screen = alone(WindowLayout::Glass);
+        for (name, set) in [("next", MainWindow::on_next as fn(&MainWindow, _)), ("like", MainWindow::on_toggle_like)] {
+            set(&screen.window, says(&screen.heard, name));
+        }
+        screen.window.on_dislike(says(&screen.heard, "dislike"));
+        wire_glass(&screen.window, Rc::default());
+        screen.window.window().set_size(PhysicalSize::new(width, height));
+        screen.window.set_volume(50);
+        screen.show(Section::UpNext);
+        screen
+    }
+
+    #[test]
+    fn the_glass_has_its_menu_and_player_at_any_width() {
+        for (width, height) in [(600, 440), (759, 500), (760, 440), (860, 560), (1000, 680), (1600, 900)] {
+            std::thread::spawn(move || {
+                let screen = glazed(width, height);
+                let case = format!("{width}x{height}");
+                let inside = |name: &str| {
+                    let place = screen.find(name).unwrap_or_else(|| panic!("no {name}: {case}"));
+                    let (right, bottom) = (width as f32 - 12.0, height as f32 - 12.0);
+                    assert!(place.min_x() >= 12.0 && place.max_x() <= right, "{name} {place:?}: {case}");
+                    assert!(place.min_y() >= 12.0 && place.max_y() <= bottom, "{name} {place:?}: {case}");
+                    place
+                };
+                // The menu: at the side, or in a narrow window under the player.
+                for (name, section) in
+                    [("Home", Section::Home), ("Liked", Section::Liked), ("Up next", Section::UpNext)]
+                {
+                    // The page has a text of the same name, but only the menu's is a button.
+                    let (x, y) = if width < 760 { screen.spot(name) } else { (60.0, screen.in_glass(name).center().y) };
+                    screen.click(x, y);
+                    assert_eq!(screen.window.get_section(), section, "{name}: {case}");
+                    screen.settle();
+                    screen.heard.take();
+                }
+                let player = inside("Pause");
+                let settings = inside("Settings");
+                assert_eq!(settings.min_y() > player.max_y(), width < 760, "{case}");
+                // The page ends over the player.
+                let row = screen.find("Song x").or_else(|| screen.find("Song x, Artist"));
+                assert!(row.is_none_or(|row| row.max_y() < player.min_y()), "{row:?}: {case}");
+
+                let mut right = 0.0;
+                for (name, says) in [
+                    ("Previous track", None),
+                    ("Pause", Some("pause")),
+                    ("Next track", Some("next")),
+                    ("Like this track", Some("like")),
+                    ("More", Some("")),
+                ] {
+                    let place = inside(name);
+                    assert!(place.min_x() >= right, "{name}: {case}");
+                    right = place.max_x();
+                    if let Some(says) = says {
+                        assert_eq!(screen.click_on(name), says, "{name}: {case}");
+                    }
+                }
+                // Behind the dots there is what the player may have no room for.
+                for name in
+                    ["Repeat this track", "Mute", "Never play this track again", "Mini player", "Keyboard shortcuts"]
+                {
+                    inside(name);
+                }
+                screen.key(Key::Escape);
+                assert_eq!(screen.find("Keyboard shortcuts"), None, "{case}");
+                assert_eq!(screen.window.get_section(), Section::UpNext, "Esc only closes that: {case}");
+                screen.click_on("More");
+                assert_eq!(screen.click_on("Never play this track again"), "dislike", "{case}");
+                assert_eq!(screen.find("Keyboard shortcuts"), None, "{case}");
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("at {width}x{height}"));
+        }
+    }
+
+    #[test]
+    fn the_glass_hints_lie_over_its_player() {
+        let screen = glazed(600, 440);
+        for name in ["Home", "Settings", "Next track"] {
+            let (x, y) = screen.spot(name);
+            screen.window.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+            screen.wait(1);
+            let before = screen.window.window().take_snapshot().expect("a picture");
+            screen.wait(501);
+            let after = screen.window.window().take_snapshot().expect("a picture");
+            let rows = before.as_slice().chunks(600).zip(after.as_slice().chunks(600)).filter(|(a, b)| a != b).count();
+            assert!(rows > 20, "{name}: {rows} rows of its hint are in sight");
+        }
+    }
+
+    #[test]
+    fn the_glass_closes_its_menu_for_the_mini_player() {
+        let screen = glazed(1000, 680);
+        screen.click_on("More");
+        assert!(screen.find("Keyboard shortcuts").is_some());
+        assert_eq!(screen.key("i"), "shrink");
+        assert_eq!(screen.find("Keyboard shortcuts"), None);
+    }
+
+    #[test]
+    fn the_glass_has_its_search_beside_the_page_s_name() {
+        for language in ["en", "ru"] {
+            for width in [600, 760, 860, 1000] {
+                std::thread::spawn(move || {
+                    let screen = glazed(width, 440);
+                    let window = &screen.window;
+                    translated(&window.global::<Tr>(), language);
+                    let i18n = I18n::new(language);
+                    window.set_playlist_url(LINK.into());
+                    window.set_status("Something long that Drift is busy with at the moment".into());
+                    screen.show(Section::Home);
+                    let play = screen.find(&i18n.tr("Play my playlist")).expect("the playlist's button");
+                    assert!(play.max_x() <= width as f32 - 20.0 - if width >= 860 { 260.0 } else { 190.0 }, "{play:?}");
+                    assert_eq!(screen.find(&i18n.tr("Search")), None, "nothing to search for");
+                    screen.key("/");
+                    window.set_field_text("a song".into());
+                    screen.settle();
+                    let go = screen.find(&i18n.tr("Search")).expect("the button in the field");
+                    assert!((go.center().y - play.center().y).abs() < 2.0, "{go:?} {play:?}");
+                    assert_eq!(screen.click(go.center().x, go.center().y), "submit a song");
+                })
+                .join()
+                .unwrap_or_else(|_| panic!("{language}, {width} px"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_glass_shows_the_cover_behind_it_unless_told_otherwise() {
+        let _platform = OffScreen::start();
+        let app = demo();
+        app.show_full();
+        let window = app.window().expect("the window");
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        window.set_section(Section::Liked);
+        let card = window.global::<Theme>().get_card();
+        window.invoke_set_layout(WindowLayout::Glass);
+        assert_eq!((app.settings.lock().string(LAYOUT).as_str(), window.get_section()), ("glass", Section::Liked));
+        assert_eq!(app.backdrop().0, Backdrop::Cover);
+        assert!(window.global::<Theme>().get_card().alpha() < 255, "the picture shows through the page's cards");
+        // The picture is made on a thread; here it comes at once.
+        let glass = window.global::<Glass>();
+        let picture = || Picture { width: 2, height: 1, rgba: vec![200, 0, 0, 255, 0, 0, 200, 255] };
+        let revision = glass.get_revision();
+        app.show_backdrop(app.backdrop_generation.get(), Ok((backdrop::frost(&picture()), picture())));
+        assert!(app.frost.borrow().is_some() && window.global::<Theme>().get_has_backdrop());
+        assert_ne!(glass.get_revision(), revision, "the panels are drawn anew");
+        // What the user picked counts more.
+        app.set_background("none");
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        assert!(app.frost.borrow().is_none() && !window.global::<Theme>().get_has_backdrop());
+        app.set_background("theme");
+        assert_eq!(app.backdrop().0, Backdrop::Cover);
+        window.invoke_set_layout(WindowLayout::Menu);
+        assert_eq!(app.backdrop().0, Backdrop::None);
+        assert!(!window.global::<Theme>().get_has_backdrop());
+        assert_eq!(window.global::<Theme>().get_card(), card);
+        uninstall();
     }
 }

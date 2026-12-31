@@ -455,7 +455,8 @@ fn undo_works_with_nothing_else_queued() {
     assert!(!backend.status().is_empty());
     backend.command(Command::Undo);
     assert_eq!(backend.current().id, "a");
-    assert!(backend.queue().is_empty() && backend.status().is_empty());
+    assert!(backend.queue().is_empty());
+    assert_eq!(backend.status(), "Loading…"); // it still waits for its link
     assert!(!backend.radio().is_disliked("a"));
 }
 
@@ -645,7 +646,7 @@ fn a_removed_song_put_back_plays_if_the_radio_waits() {
     backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
     assert_eq!((backend.current().id.as_str(), backend.status()), ("a", "Finding the next track…"));
     backend.command(Command::Undo);
-    assert_eq!((backend.current().id.as_str(), backend.status()), ("m0", ""));
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("m0", "Loading…"));
     assert!(backend.queue().is_empty());
 }
 
@@ -712,6 +713,85 @@ fn disliked_track_stays_out_for_good() {
 }
 
 #[test]
+fn a_disliked_song_queued_again_leaves_up_next() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    backend.radio().insert_at(1, track("m0", "Mix 0", "C"));
+    backend.radio().push_back(track("m0", "Mix 0", "C"));
+    assert_eq!(ids(&backend.queue()), ["m1", "m0", "m2", "m3", "m4", "s", "m0"]);
+    let before = backend.view();
+    backend.take_changes();
+    backend.command(Command::Dislike);
+    assert_eq!(backend.current().id, "m1");
+    let changes = backend.take_changes();
+    assert_eq!(ids(&backend.snapshot(&before, changes).upcoming), ["m2", "m3", "m4", "s"]);
+    backend.command(Command::Undo);
+    assert_eq!(backend.current().id, "m0");
+    assert_eq!(ids(&backend.queue()), ["m1", "m2", "m3", "m4", "s"]);
+    assert!(!backend.radio().is_disliked("m0"));
+}
+
+#[test]
+fn a_disliked_song_with_only_itself_up_next_makes_the_radio_look_for_more() {
+    for mix_comes in [false, true] {
+        let mut backend = fresh(&settings());
+        backend.command(Command::PlayId("a".into()));
+        backend.found("a", false);
+        backend.fail_last(); // no mix is on its way
+        backend.radio().push_back(track("a", "A", "X"));
+        let before = backend.view();
+        backend.take_changes();
+        backend.command(Command::Dislike);
+        assert_eq!((backend.io().loads.len(), backend.io().posts.len()), (1, 2));
+        assert_eq!(backend.status(), "Finding the next track…");
+        let changes = backend.take_changes();
+        assert!(backend.snapshot(&before, changes).upcoming.is_empty());
+        if mix_comes {
+            backend.add_radio(&track("a", "", ""), &mix(2));
+            assert_eq!(backend.current().id, "m0");
+        }
+        backend.command(Command::Undo);
+        assert_eq!(backend.current().id, "a");
+        assert_ne!(backend.status(), "Finding the next track…");
+        assert_eq!(ids(&backend.queue()), if mix_comes { vec!["m0", "m1"] } else { vec![] });
+        assert!(!backend.radio().is_disliked("a"));
+    }
+}
+
+#[test]
+fn previous_leaves_a_disliked_song_out_of_up_next() {
+    let mut backend = seeded(&settings(), &mix(2));
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    while backend.radio().take_at(0).is_some() {}
+    backend.command(Command::Dislike); // nothing to go on to
+    assert_eq!(backend.current().id, "m1");
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "m0");
+    assert!(backend.queue().iter().all(|t| t.id != "m1"));
+    backend.command(Command::Undo);
+    assert_eq!((backend.current().id.as_str(), backend.queue()[0].id.as_str()), ("m1", "m0"));
+}
+
+#[test]
+fn undo_leaves_another_disliked_song_out_of_up_next() {
+    let songs = [track("a", "A", "X"), track("b", "B", "X"), track("c", "C", "X"), track("d", "D", "X")];
+    let mut backend = seeded(&settings(), &songs);
+    backend.command(Command::TogglePause);
+    backend.command(Command::Next);
+    backend.radio().push_front(songs[0].clone());
+    backend.command(Command::Next);
+    backend.command(Command::Dislike); // "a", played again
+    backend.command(Command::Dislike); // "c"
+    backend.command(Command::Previous);
+    backend.command(Command::Previous);
+    assert_eq!(backend.current().id, "a"); // as it played first
+    backend.command(Command::Undo);
+    assert_eq!(backend.current().id, "c");
+    assert!(backend.queue().iter().all(|t| t.id != "a"));
+}
+
+#[test]
 fn likes_come_and_go_with_the_track() {
     let mut backend = fresh(&settings());
     backend.command(Command::ToggleLike); // nothing plays yet
@@ -723,7 +803,7 @@ fn likes_come_and_go_with_the_track() {
     backend.handle(Message::Mpv(mpv::Event::Duration(200.0)));
     backend.take_changes();
     backend.command(Command::ToggleLike);
-    assert_eq!(backend.take_changes(), changed::LIKES | changed::MOST_PLAYED);
+    assert_eq!(backend.take_changes(), changed::LIKES | changed::MOST_PLAYED | changed::PLAYS);
     assert!(backend.view().liked);
     assert_eq!(backend.view().likes[0].duration, 200.0);
     backend.command(Command::Next);
@@ -959,7 +1039,8 @@ fn home_gets_the_most_played_songs() {
     assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), changed::MOST_PLAYED);
     let first = backend.view();
     assert_eq!(ids(&first.most_played), ["a", "9", "8", "7", "6", "5", "4", "3"]);
-    // Another play leaves it first, so there is nothing to draw anew.
+    assert_eq!(*first.plays, [1, 0, 0, 0, 0, 0, 0, 0]);
+    // Another play leaves it first, so only its count is drawn anew.
     backend.command(Command::Next);
     backend.command(Command::Previous);
     backend.starts();
@@ -967,7 +1048,8 @@ fn home_gets_the_most_played_songs() {
     backend.take_changes();
     backend.hears(100, 100);
     assert_eq!(backend.likes.plays("a"), 2);
-    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES), 0);
+    assert_eq!(backend.take_changes() & (changed::MOST_PLAYED | changed::LIKES | changed::PLAYS), changed::PLAYS);
+    assert_eq!(backend.view().plays[0], 2);
     assert!(Arc::ptr_eq(&first.most_played, &backend.view().most_played));
     // A like that goes makes room for the next one.
     backend.command(Command::Unlike("9".into()));
@@ -1683,6 +1765,131 @@ fn search_lists_songs_playlists_and_artists() {
     assert_eq!(backend.status(), "Nothing found.");
 }
 
+/// Searches, and gives the tokens of the three answers to come: songs, playlists, artists.
+fn search(backend: &mut Backend<FakeIo>, query: &str) -> [u64; 3] {
+    backend.command(Command::Submit(query.into()));
+    backend.take_changes();
+    let posts = &backend.io().posts;
+    [3, 2, 1].map(|back| posts[posts.len() - back].0)
+}
+
+/// What a search answers with one row, the song or, with an id in "VL", the playlist.
+fn row_of(id: &str) -> Vec<u8> {
+    let title = json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Found"}]}}});
+    let row = json!({
+        "playlistItemData": {"videoId": id},
+        "navigationEndpoint": {"browseEndpoint": {"browseId": id}},
+        "flexColumns": [title],
+    });
+    json!({"contents": [{"musicResponsiveListItemRenderer": row}]}).to_string().into_bytes()
+}
+
+/// The ids of the songs and the playlists the window is told of, if it is told.
+fn told(backend: &mut Backend<FakeIo>) -> Option<(Vec<String>, Vec<String>)> {
+    let view = backend.view();
+    (backend.take_changes() & changed::RESULTS != 0).then(|| {
+        let songs = view.results.iter().map(|song| song.id.clone()).collect();
+        (songs, view.playlists.iter().map(|playlist| playlist.id.clone()).collect())
+    })
+}
+
+fn lists(songs: &[&str], playlists: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    Some((owned(songs), owned(playlists)))
+}
+
+#[test]
+fn playlists_found_first_wait_for_the_songs() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), None);
+    assert_eq!(backend.status(), "Searching…");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+    assert!(backend.status().is_empty());
+}
+
+#[test]
+fn playlists_found_after_the_songs_are_told_at_once() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &[]));
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+}
+
+#[test]
+fn playlists_show_without_any_songs() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    assert_eq!(told(&mut backend), None);
+    backend.handle(Message::Reply(songs, Err("offline".into())));
+    assert_eq!(told(&mut backend), lists(&[], &["p"]));
+    assert_eq!(backend.view().error, "Couldn't search YouTube Music: offline");
+    assert!(backend.status().is_empty());
+
+    let [songs, playlists, artists] = search(&mut backend, "bar");
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLq"))));
+    backend.handle(Message::Reply(artists, Ok(b"{}".to_vec())));
+    assert_eq!(told(&mut backend), None);
+    backend.handle(Message::Reply(songs, Ok(b"{}".to_vec())));
+    assert_eq!(told(&mut backend), lists(&[], &["q"]));
+    assert!(backend.status().is_empty() && backend.view().error.is_empty());
+}
+
+#[test]
+fn a_search_that_finds_nothing_says_so_after_its_last_answer() {
+    for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 1, 0]] {
+        let mut backend = fresh(&settings());
+        let tokens = search(&mut backend, "foo");
+        for answer in order {
+            assert_ne!(backend.status(), "Nothing found.");
+            backend.handle(Message::Reply(tokens[answer], Ok(b"{}".to_vec())));
+        }
+        assert_eq!(backend.status(), "Nothing found.");
+        assert_eq!(told(&mut backend), lists(&[], &[]));
+    }
+}
+
+#[test]
+fn another_search_takes_nothing_from_the_one_before() {
+    // The first one's playlists come before the second search, or after it.
+    for before in [true, false] {
+        let mut backend = fresh(&settings());
+        let [old_songs, old_playlists, _] = search(&mut backend, "foo");
+        if before {
+            backend.handle(Message::Reply(old_playlists, Ok(row_of("VLold"))));
+        }
+        let [songs, playlists, _] = search(&mut backend, "bar");
+        backend.handle(Message::Reply(old_songs, Ok(row_of("old"))));
+        if !before {
+            backend.handle(Message::Reply(old_playlists, Ok(row_of("VLold"))));
+        }
+        assert_eq!(told(&mut backend), None);
+        assert_eq!(backend.status(), "Searching…");
+        backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+        assert_eq!(told(&mut backend), lists(&["s"], &[]));
+        backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+        assert_eq!(told(&mut backend), lists(&["s"], &["p"]));
+    }
+}
+
+#[test]
+fn a_playlist_the_window_does_not_show_yet_is_not_played() {
+    let mut backend = fresh(&settings());
+    let [songs, playlists, _] = search(&mut backend, "foo");
+    // The window still has the rows of the search before.
+    backend.handle(Message::Reply(playlists, Ok(row_of("VLp"))));
+    backend.command(Command::PlayPlaylist(0));
+    assert_eq!(backend.genre(), "");
+    backend.handle(Message::Reply(songs, Ok(row_of("s"))));
+    backend.command(Command::PlayPlaylist(0));
+    assert_eq!(backend.genre(), "Found");
+}
+
 #[test]
 fn volume_and_leveling_are_saved() {
     let settings = settings();
@@ -2133,7 +2340,7 @@ fn the_latest_yt_dlp_failing_is_said_to_be() {
     let stderr = b"ERROR: [youtube] m0: The page needs to be reloaded.\n";
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
     backend.handle(Message::YtdlpUpdated(tools::YtdlpUpdate::UpToDate));
-    assert!(backend.view().status.is_empty());
+    assert_eq!(backend.view().status, "Loading…");
     // Tried once more, and failing the same, no second update: the window says there is no newer one yet.
     assert_eq!(backend.io().resolves, ["m0", "m0"]);
     backend.resolved_output(false, Vec::new(), stderr.to_vec());
@@ -2833,6 +3040,17 @@ fn a_genre_that_fails_to_load_leaves_the_radio_as_it_was() {
 }
 
 #[test]
+fn a_song_disliked_while_a_playlist_loads_leaves_the_radio_put_back() {
+    let mut backend = playing();
+    backend.radio().insert_at(1, track("a", "a", "X"));
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.command(Command::Dislike);
+    backend.fetched(offline());
+    assert_eq!(backend.current().id, "b");
+    assert_eq!(ids(&backend.queue()), ["c", "d", "e", "f", "g"]);
+}
+
+#[test]
 fn undo_after_x_works_while_a_playlist_loads_and_after_it_failed() {
     for fails_first in [false, true] {
         let mut backend = playing();
@@ -2865,7 +3083,7 @@ fn n_while_a_playlist_loads_goes_on_as_soon_as_it_can() {
     backend.command(Command::Next);
     assert_eq!((backend.current().id.as_str(), backend.status()), ("a", "Finding the next track…"));
     backend.fetched(playlist_of_one());
-    assert_eq!((backend.current().id.as_str(), backend.status()), ("p1", ""));
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("p1", "Loading…"));
 
     // One that can't be loaded gives way to the radio before, which goes on to its next song.
     let mut backend = playing();
@@ -3585,6 +3803,114 @@ fn a_card_that_cannot_load_closes_and_says_why() {
     assert_eq!((backend.card(), backend.error()), (None, "YouTube Music has no page for Кино."));
 }
 
+const NO_PAGE: &str = "YouTube Music has no page for Кино.";
+
+impl Backend<FakeIo> {
+    /// The card of "Кино" can't be loaded: it has no page.
+    fn finds_no_page(&mut self) {
+        self.command(Command::OpenArtistOf("v".into(), "Кино".into()));
+        self.answer_last(song_of(""));
+        assert_eq!(self.error(), NO_PAGE);
+    }
+}
+
+#[test]
+fn an_artists_error_stays_until_another_track_plays() {
+    for (offline, error) in [(false, NO_PAGE), (true, "Couldn't load Кино: Connection refused")] {
+        let mut backend = playing();
+        backend.finds_the_rest();
+        backend.command(Command::OpenArtistOf("v".into(), "Кино".into()));
+        if offline {
+            backend.fail_last();
+        } else {
+            backend.answer_last(song_of(""));
+        }
+        backend.hears(6, 20);
+        assert_eq!(backend.error(), error);
+        // On repeat, or paused for a while, it is still the same track.
+        backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+        backend.handle(Message::Mpv(mpv::Event::Paused(false)));
+        backend.hears(0, 5);
+        assert_eq!(backend.error(), error);
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+        assert_eq!(backend.current().id, "b");
+        // Said of the file before.
+        backend.hears(6, 6);
+        backend.plays_at(0.0);
+        assert_eq!(backend.error(), error);
+        backend.hears(1, 1);
+        assert_eq!(backend.error(), "");
+    }
+}
+
+#[test]
+fn an_artists_error_with_nothing_playing_goes_with_the_first_track() {
+    let mut backend = seeded(&settings(), &mix(3));
+    backend.finds_no_page();
+    backend.command(Command::TogglePause);
+    assert_eq!((backend.awaiting_stream, backend.error()), (true, NO_PAGE));
+    backend.finds_the_rest();
+    backend.plays_at(1.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m0", ""));
+}
+
+#[test]
+fn an_artists_error_and_a_tracks_take_each_others_place() {
+    // The track's comes last, and goes with the first sound of the next one.
+    let mut backend = seeded(&settings(), &mix(3));
+    backend.command(Command::TogglePause);
+    backend.finds_no_page();
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("m1", "Couldn't play “Mix 0”, skipped it."));
+    backend.resolved(Some("https://stream/m1"));
+    backend.plays_at(1.0);
+    assert_eq!(backend.error(), "");
+
+    // The artist's comes last, and stays as the track that waited for its link starts.
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("b", UNREACHABLE));
+    backend.finds_no_page();
+    backend.wait_is_over();
+    backend.finds_the_rest();
+    backend.plays_at(1.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("b", NO_PAGE));
+
+    // One who has a page takes it away at once.
+    backend.command(Command::OpenArtist("UCa".into(), "Кино".into()));
+    backend.answer_last(artist_page("Кино"));
+    assert_eq!((backend.card(), backend.error()), (Some(("Кино".into(), false)), ""));
+}
+
+#[test]
+fn a_playlists_error_after_an_artists_outlives_the_next_track() {
+    let mut backend = playing();
+    backend.finds_the_rest();
+    backend.finds_no_page();
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.fetched(failure("ERROR: [youtube:tab] PLy: The playlist does not exist."));
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: false }));
+    backend.plays_at(1.0);
+    assert_eq!(backend.current().id, "b");
+    assert!(backend.error().contains("does not exist"), "{}", backend.error());
+}
+
+#[test]
+fn an_unreachable_youtube_is_forgotten_with_the_first_sound() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+    // The one before still has its link.
+    backend.command(Command::Previous);
+    backend.plays_at(0.0);
+    assert_eq!((backend.current().id.as_str(), backend.error()), ("a", UNREACHABLE));
+    backend.hears(1, 1);
+    assert_eq!(backend.error(), "");
+}
+
 #[test]
 fn the_card_plays_the_artist_a_release_and_a_song() {
     for (command, genre, playlist) in
@@ -3639,7 +3965,7 @@ fn with_album() -> Backend<FakeIo> {
 #[test]
 fn an_album_plays_in_order_before_any_mix() {
     let mut backend = with_album();
-    assert_eq!((backend.current().id.as_str(), backend.status()), ("a1", ""));
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("a1", "Loading…"));
     assert_eq!(ids(&backend.queue()), ["a2", "a3", "a4", "a5", "a6", "a7"]);
     // Songs of mixes come once the album is about to end, after all of it.
     backend.command(Command::Next);
@@ -4114,4 +4440,249 @@ fn a_line_plays_from_its_very_start() {
     backend.command(Command::PlayLine("a".into(), 2));
     backend.command(Command::PlayLine("s".into(), 0));
     assert_eq!(backend.io().commands.len(), sent);
+}
+
+#[test]
+fn a_track_without_a_link_says_loading_until_it_is_heard() {
+    let mut backend = playing();
+    backend.take_changes();
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("b", "Loading…"));
+    assert_eq!(backend.view().status, "Loading…");
+    assert!(backend.take_changes() & changed::STATUS != 0);
+    // The track before's.
+    backend.handle(Message::Mpv(mpv::Event::Position(6.0)));
+    backend.found("b", false);
+    backend.handle(Message::Mpv(mpv::Event::Position(7.0)));
+    backend.plays_at(0.0);
+    assert_eq!((backend.take_changes() & changed::STATUS, backend.status()), (0, "Loading…"));
+    backend.handle(Message::Mpv(mpv::Event::Position(0.4)));
+    assert_eq!((backend.take_changes(), backend.status()), (changed::STATUS, ""));
+    backend.handle(Message::Mpv(mpv::Event::Position(0.6)));
+    assert_eq!(backend.take_changes(), 0);
+}
+
+#[test]
+fn a_track_with_a_link_never_says_loading() {
+    let mut backend = playing();
+    backend.finds_the_rest();
+    for next in ["b", "c"] {
+        backend.take_changes();
+        backend.command(Command::Next);
+        assert_eq!((backend.current().id.as_str(), backend.status()), (next, ""));
+        backend.plays_at(0.0);
+        backend.handle(Message::Mpv(mpv::Event::Position(1.0)));
+        assert_eq!((backend.take_changes() & changed::STATUS, backend.status()), (0, ""));
+    }
+    // Nor does it after one that did.
+    let mut backend = playing();
+    backend.found("c", false);
+    backend.command(Command::Next);
+    assert_eq!(backend.status(), "Loading…");
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("c", ""));
+}
+
+#[test]
+fn a_track_that_will_not_play_leaves_no_loading() {
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    assert_eq!(backend.status(), "Loading…");
+    // The next one waits, too.
+    backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("m1", "Loading…"));
+    // Neither yt-dlp nor mpv, which looks for itself, finds anything, and the one after has its link.
+    let expiry = backend.io.now() + STREAM_LIFE;
+    let stream = Stream { url: "https://stream/m2".into(), quality: String::new(), expiry };
+    backend.streams.insert("m2".into(), stream);
+    backend.resolved(None);
+    assert_eq!((backend.io.loads.last().unwrap(), backend.status()), (&tools::watch_url("m1"), "Loading…"));
+    backend.starts();
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("m2", ""));
+
+    // After several in a row there is no track.
+    let mut backend = seeded(&settings(), &mix(5));
+    backend.command(Command::TogglePause);
+    for _ in 0..MAX_FAILURES {
+        backend.resolved_output(false, Vec::new(), AGE.to_vec());
+    }
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("", ""));
+
+    // With no mpv to play it, or one that went away, nothing loads either.
+    for failure in [Failure::NotInstalled, Failure::Stopped] {
+        let mut backend = playing();
+        backend.command(Command::Next);
+        backend.found("b", false);
+        backend.handle(Message::Mpv(mpv::Event::Failed(failure)));
+        assert_eq!(backend.status(), "");
+    }
+}
+
+#[test]
+fn a_track_mpv_looks_for_itself_says_loading() {
+    let mut backend = playing();
+    backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    assert_eq!((backend.io.loads.last().unwrap(), backend.status()), (&tools::watch_url("a"), "Loading…"));
+    // It has yet to get to where it was.
+    backend.plays_at(0.1);
+    assert_eq!(backend.status(), "Loading…");
+    backend.handle(Message::Mpv(mpv::Event::Position(5.0)));
+    assert_eq!(backend.status(), "");
+}
+
+#[test]
+fn loading_takes_no_other_status_s_place() {
+    // One set for the whole track stays, and isn't shown anew as the track is heard.
+    let mut backend = playing();
+    backend.io().browsers = vec!["firefox".into()];
+    backend.command(Command::Next);
+    backend.command(Command::NextBrowser);
+    let signed_in = backend.status().to_owned();
+    assert!(signed_in.starts_with("Signed in to YouTube through"));
+    backend.resolved(Some("https://stream/b"));
+    backend.take_changes();
+    backend.plays_at(1.0);
+    assert_eq!((backend.take_changes() & changed::STATUS, backend.status()), (0, signed_in.as_str()));
+
+    // One that ends while the track waits gives way to it.
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Submit("waka".into()));
+    assert_eq!(backend.status(), "Searching…");
+    backend.take_changes();
+    backend.command(Command::ClearResults);
+    assert_eq!(backend.status(), "Loading…");
+    assert!(backend.take_changes() & changed::STATUS != 0);
+    backend.command(Command::Submit("waka".into()));
+    let [.., songs, playlists, artists] = &backend.io().posts[..] else { panic!("three searches") };
+    for token in [songs.0, playlists.0, artists.0] {
+        backend.handle(Message::Reply(token, Ok(b"{}".to_vec())));
+    }
+    assert_eq!(backend.status(), "Nothing found.");
+    backend.found("b", false);
+    backend.plays_at(1.0);
+    assert_eq!(backend.status(), "Nothing found.");
+
+    // So does the update the track waits for.
+    let updated = tools::YtdlpUpdate::Updated("2026.12.06".into());
+    for (result, status) in [(tools::YtdlpUpdate::UpToDate, "Loading…"), (updated, "yt-dlp updated to 2026.12.06.")] {
+        let mut backend = playing();
+        backend.io().own_ytdlp = true;
+        backend.command(Command::Next);
+        let error = b"ERROR: [youtube] b: The page needs to be reloaded.\n".to_vec();
+        backend.resolved_output(false, Vec::new(), error);
+        assert_eq!(backend.status(), "Updating yt-dlp…");
+        backend.handle(Message::YtdlpUpdated(result));
+        assert_eq!(backend.status(), status);
+    }
+
+    // The track before's radio is still loading its own.
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Submit(PLAYLIST.into()));
+    backend.found("b", false);
+    backend.plays_at(1.0);
+    assert_eq!(backend.status(), "Loading playlist…");
+}
+
+#[test]
+fn nothing_loads_while_youtube_cannot_be_reached() {
+    let mut backend = playing();
+    backend.links_run_ends();
+    backend.command(Command::Next);
+    for _ in 0..2 {
+        backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+        assert_eq!((backend.error(), backend.status()), (UNREACHABLE, ""));
+        backend.wait_is_over();
+        assert_eq!((backend.error(), backend.status()), (UNREACHABLE, ""));
+    }
+    // Another track is looked for at once.
+    backend.command(Command::Next);
+    assert_eq!((backend.current().id.as_str(), backend.error(), backend.status()), ("c", "", "Loading…"));
+}
+
+#[test]
+fn a_track_that_still_waits_says_loading_once_the_error_is_gone() {
+    let offline = || {
+        let mut backend = playing();
+        backend.links_run_ends();
+        backend.command(Command::Next);
+        backend.resolved_output(false, Vec::new(), NO_NETWORK.into());
+        assert_eq!((backend.error(), backend.status()), (UNREACHABLE, ""));
+        backend
+    };
+    // A search takes the error away, and is given up.
+    let mut backend = offline();
+    backend.command(Command::Submit("foo".into()));
+    assert_eq!((backend.error(), backend.status()), ("", "Searching…"));
+    backend.command(Command::ClearResults);
+    assert_eq!(backend.status(), "Loading…");
+
+    // The network is back: found, and not heard yet.
+    let mut backend = offline();
+    backend.wait_is_over();
+    backend.found("b", false);
+    assert_eq!((backend.error(), backend.status()), ("", "Loading…"));
+    backend.plays_at(1.0);
+    assert_eq!(backend.status(), "");
+
+    // Disliked with nothing to go on to, and taken back.
+    let mut backend = offline();
+    while backend.radio().take_at(0).is_some() {}
+    backend.command(Command::Dislike);
+    backend.command(Command::Undo);
+    assert_eq!((backend.current().id.as_str(), backend.status()), ("b", "Loading…"));
+}
+
+#[test]
+fn a_paused_track_says_loading_until_it_can_play() {
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.command(Command::Pause);
+    assert_eq!((backend.playing(), backend.status()), (false, "Loading…"));
+    backend.found("b", false);
+    backend.plays_at(0.0);
+    assert_eq!(backend.status(), "");
+    backend.command(Command::Play);
+    backend.handle(Message::Mpv(mpv::Event::Paused(false)));
+    assert_eq!((backend.playing(), backend.status()), (true, ""));
+
+    // Paused between its link and its first sound.
+    let mut backend = playing();
+    backend.command(Command::Next);
+    backend.found("b", false);
+    backend.plays_at(0.0);
+    assert_eq!(backend.status(), "Loading…");
+    backend.handle(Message::Mpv(mpv::Event::Paused(true)));
+    assert_eq!(backend.status(), "");
+}
+
+#[test]
+fn the_demo_and_a_file_are_not_left_loading() {
+    let mut backend = fresh(&settings());
+    backend.demo(None);
+    let status = backend.status().to_owned();
+    for command in [Command::Next, Command::TogglePause, Command::TogglePause] {
+        backend.command(command);
+        backend.handle(Message::Tick);
+        assert_eq!(backend.status(), status);
+    }
+
+    // A file played over a track that waits, and one mpv can't play.
+    let mut backend = playing();
+    backend.command(Command::Next);
+    assert_eq!(backend.status(), "Loading…");
+    backend.command(Command::PlayUrl("song.mp3".into()));
+    assert_eq!(backend.status(), "");
+    backend.plays_at(1.0);
+    assert_eq!(backend.status(), "");
+    let mut backend = fresh(&settings());
+    backend.command(Command::PlayUrl("song.mp3".into()));
+    while !backend.ended {
+        backend.starts();
+        backend.handle(Message::Mpv(mpv::Event::Ended { error: true }));
+    }
+    backend.command(Command::ClearResults);
+    assert_ne!(backend.status(), "Loading…");
 }

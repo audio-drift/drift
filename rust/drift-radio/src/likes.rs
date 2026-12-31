@@ -6,8 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,22 +47,10 @@ impl Store {
 
     fn save<T>(&self, list: &[T], item: impl Fn(&T) -> Value) {
         let Some(path) = &self.0 else { return };
-        if let Err(e) = Self::write(path, &list.iter().map(item).collect::<Vec<_>>()) {
+        let json = serde_json::to_vec_pretty(&list.iter().map(item).collect::<Vec<_>>()).map_err(Into::into);
+        if let Err(e) = json.and_then(|json| settings::write_whole(path, &json)) {
             log::note("likes", &format!("couldn't save {}: {e}", path.file_name().unwrap_or_default().display()));
         }
-    }
-
-    /// By a temporary file and a rename, so a crash midway leaves the old one whole.
-    fn write(path: &Path, items: &[Value]) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temporary = path.with_extension("json.new");
-        let mut file = File::create(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(items)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
     }
 }
 

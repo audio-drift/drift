@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::settings;
+use crate::{settings, tools};
 
 const LATEST: &str = "https://api.github.com/repos/audio-drift/drift/releases/latest";
 /// Anything a release points to outside of this is ignored.
@@ -141,7 +141,7 @@ fn bundle() -> Option<PathBuf> {
 /// installer again; on macOS, a Drift.app in a folder Drift may write to.
 fn installed() -> bool {
     if cfg!(windows) {
-        std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|dir| dir.join("unins000.exe").is_file()))
+        tools::own_dir().is_some_and(|dir| dir.join("unins000.exe").is_file())
     } else if cfg!(target_os = "macos") {
         bundle().is_some_and(|app| {
             app.extension().is_some_and(|e| e == "app")
@@ -297,7 +297,8 @@ impl Updater {
     }
 
     /// The offer now.
-    pub fn offer(&self) -> Offer {
+    #[cfg(test)]
+    fn offer(&self) -> Offer {
         self.lock().offer.clone()
     }
 
@@ -356,9 +357,7 @@ impl Updater {
     /// Asks GitHub for the latest release and gets its installer, on the calling thread.
     /// False if that failed on the way and is worth another try soon.
     fn check(&self) -> bool {
-        let answer = crate::net::get(LATEST, &self.user_agent(), Duration::from_secs(30))
-            .and_then(|mut response| response.body_mut().read_to_vec().map_err(|e| e.to_string()));
-        let release = match answer {
+        let release = match crate::net::get_whole(LATEST, &self.user_agent(), Duration::from_secs(30)) {
             Ok(json) => parse_release(&json),
             Err(e) => {
                 crate::log::note("update", &format!("couldn't look for a newer Drift: {e}"));

@@ -34,13 +34,6 @@ impl Default for Look {
     }
 }
 
-impl Look {
-    /// Black on a light accent, white on a dark one (WCAG relative luminance).
-    pub fn dark_foreground(&self) -> bool {
-        is_light(self.accent)
-    }
-}
-
 /// True if black reads better than white on this colour (WCAG relative luminance).
 pub fn is_light([r, g, b]: [u8; 3]) -> bool {
     let linear = |v: u8| {
@@ -180,11 +173,6 @@ pub fn default_radius() -> u32 {
     if has_rounding() { 0 } else { RADIUS }
 }
 
-/// The look now.
-pub fn look() -> Look {
-    Look { accent: accent(), radius: rounding().unwrap_or_else(default_radius) }
-}
-
 /// Calls `reloaded` on a thread of its own each time Hyprland announces a
 /// configuration reload on its event socket. Nothing without Hyprland.
 #[cfg(unix)]
@@ -228,8 +216,8 @@ mod tests {
 
     #[test]
     fn picks_a_readable_foreground() {
-        assert!(Look::default().dark_foreground());
-        assert!(!Look { accent: [0x1e, 0x3a, 0x8a], radius: 0 }.dark_foreground());
+        assert!(is_light(DEFAULT_ACCENT));
+        assert!(!is_light([0x1e, 0x3a, 0x8a]));
     }
 
     #[test]

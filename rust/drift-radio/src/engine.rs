@@ -106,7 +106,7 @@ const PICTURES_AT_ONCE: usize = 24;
 /// Says in the `last/genre` setting that its playlist is an album.
 const ALBUM: &str = "album";
 /// What the window says while the track waits for YouTube to be reached.
-const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
+pub(crate) const UNREACHABLE: &str = "Couldn't reach YouTube. Drift keeps trying.";
 /// The setting with the ids of the album's songs still in Up next, in its order.
 const ALBUM_LEFT: &str = "last/albumLeft";
 /// What [`Command::PlayUrl`] plays goes by this id, as it has no video's.
@@ -299,10 +299,12 @@ pub mod changed {
     pub const PICTURES: u32 = 1 << 22;
     /// The liked artists.
     pub const LIKED_ARTISTS: u32 = 1 << 23;
+    /// How often the songs of [`MOST_PLAYED`] have ([`Snapshot::plays`]).
+    pub const PLAYS: u32 = 1 << 24;
     /// The lyrics, or their loading.
-    pub const LYRICS: u32 = 1 << 24;
+    pub const LYRICS: u32 = 1 << 25;
     /// The line being sung.
-    pub const LYRICS_LINE: u32 = 1 << 25;
+    pub const LYRICS_LINE: u32 = 1 << 26;
 }
 
 /// What [`Command::Undo`] would take back, for the window to say.
@@ -382,6 +384,8 @@ pub struct Snapshot {
     pub likes: Arc<Vec<Track>>,
     /// Up to [`HOME_SONGS`] of them, those played most first, of equals the newer like.
     pub most_played: Arc<Vec<Track>>,
+    /// How often each of those played.
+    pub plays: Arc<Vec<u32>>,
     /// The current track is a liked one.
     pub liked: bool,
     /// The radio plays from the liked songs.
@@ -461,6 +465,8 @@ pub enum Message {
     YtdlpDownloaded(String),
     /// The update of Drift's own yt-dlp ended.
     YtdlpUpdated(tools::YtdlpUpdate),
+    /// Drift quits: says so once everything is saved and mpv has ended. `run` takes it.
+    Quit(Sender<()>),
 }
 
 /// A stream link [`Io::find_links`] or [`Io::direct_links`] found.
@@ -690,6 +696,8 @@ pub struct Backend<I: Io> {
     likes: Likes,
     /// Those Home shows, as [`Likes::most_played`] last gave them.
     most_played: Arc<Vec<Track>>,
+    /// How often each of those played.
+    plays: Arc<Vec<u32>>,
     /// The liked songs lead the radio.
     likes_radio: bool,
     results: Vec<Track>,
@@ -753,8 +761,13 @@ pub struct Backend<I: Io> {
     /// A [`Message::Refill`] that tries the load again is on its way.
     load_retry_due: bool,
     status: String,
+    /// "Loading…" while the current track has to wait for its link, until it is heard. Shown when there is
+    /// no other status.
+    loading: String,
     error: String,
     error_clears_on_play: bool,
+    /// It does once another track is the current one.
+    error_clears_on_next: bool,
     failures: u32,
     play_failures: u32,
     mix_seed: Track,
@@ -877,6 +890,7 @@ impl<I: Io> Backend<I> {
             genre_seeds: Vec::new(),
             likes: Likes::in_memory(),
             most_played: Arc::default(),
+            plays: Arc::default(),
             likes_radio: false,
             results: Vec::new(),
             playlists: Vec::new(),
@@ -911,8 +925,10 @@ impl<I: Io> Backend<I> {
             load_failures: 0,
             load_retry_due: false,
             status: String::new(),
+            loading: String::new(),
             error: String::new(),
             error_clears_on_play: false,
+            error_clears_on_next: false,
             failures: 0,
             play_failures: 0,
             mix_seed: Track::default(),
@@ -999,9 +1015,14 @@ impl<I: Io> Backend<I> {
         }
     }
 
-    /// Looks whether Home's songs or their order changed.
+    /// Looks whether Home's songs, their order or their counts changed.
     fn rank_likes(&mut self) {
         let most_played = self.likes.most_played(HOME_SONGS);
+        let plays: Vec<u32> = most_played.iter().map(|track| self.likes.plays(&track.id)).collect();
+        if plays != *self.plays {
+            self.plays = Arc::new(plays);
+            self.emit(changed::PLAYS);
+        }
         if most_played != *self.most_played {
             self.most_played = Arc::new(most_played);
             self.emit(changed::MOST_PLAYED);
@@ -1010,7 +1031,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The effects, for tests.
-    pub fn io(&mut self) -> &mut I {
+    #[cfg(test)]
+    fn io(&mut self) -> &mut I {
         &mut self.io
     }
 
@@ -1060,6 +1082,7 @@ impl<I: Io> Backend<I> {
                 self.emit(changed::POSITION);
                 self.follow_lyrics(self.position as f64);
             }
+            Message::Quit(_) => {}
         }
         // Any of these may have ended the last yt-dlp a new one waits for.
         self.install_ytdlp();
@@ -1156,6 +1179,7 @@ impl<I: Io> Backend<I> {
             Command::PlayUrl(url) => {
                 self.current = Track::new(FILE, url.clone(), "");
                 self.awaiting_stream = false;
+                self.set_loading(false);
                 self.loaded_stream = true;
                 self.paused = false;
                 self.load(&url);
@@ -1171,7 +1195,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The track playing.
-    pub fn current(&self) -> &Track {
+    #[cfg(test)]
+    fn current(&self) -> &Track {
         &self.current
     }
 
@@ -1181,7 +1206,8 @@ impl<I: Io> Backend<I> {
     }
 
     /// The radio's queue, for tests that set it up as `Backend`'s did.
-    pub fn radio(&mut self) -> &mut RadioQueue<SplitMix64> {
+    #[cfg(test)]
+    fn radio(&mut self) -> &mut RadioQueue<SplitMix64> {
         &mut self.radio
     }
 
@@ -1210,16 +1236,18 @@ impl<I: Io> Backend<I> {
 
     /// The status line.
     pub fn status(&self) -> &str {
-        &self.status
+        if self.status.is_empty() { &self.loading } else { &self.status }
     }
 
     /// The error line.
-    pub fn error(&self) -> &str {
+    #[cfg(test)]
+    fn error(&self) -> &str {
         &self.error
     }
 
     /// The mood or genre playing.
-    pub fn genre(&self) -> &str {
+    #[cfg(test)]
+    fn genre(&self) -> &str {
         &self.genre.title
     }
 
@@ -1239,7 +1267,7 @@ impl<I: Io> Backend<I> {
             volume: self.volume,
             normalize: self.normalize,
             repeat: self.repeat,
-            status: self.status.clone(),
+            status: self.status().to_owned(),
             error: self.error.clone(),
             upcoming: if share(changed::UPCOMING) { Arc::clone(&previous.upcoming) } else { Arc::new(self.queue()) },
             results: if share(changed::RESULTS) {
@@ -1272,6 +1300,7 @@ impl<I: Io> Backend<I> {
             genre: self.genre.title.clone(),
             likes: Arc::clone(self.likes.tracks()),
             most_played: Arc::clone(&self.most_played),
+            plays: Arc::clone(&self.plays),
             liked: self.likes.get(&self.current.id).is_some(),
             likes_radio: self.likes_radio,
             playlist_url: self.playlist_url.clone(),
@@ -1423,7 +1452,6 @@ impl<I: Io> Backend<I> {
         while let Some(track) = self.radio.queue().len().checked_sub(1).and_then(|last| self.radio.take_at(last)) {
             kept.radio.push_front(track);
         }
-        kept.radio.set_current(self.current.clone());
         self.radio = kept.radio;
         self.chain = kept.chain;
         self.genre = kept.genre;
@@ -1510,9 +1538,6 @@ impl<I: Io> Backend<I> {
         if query.is_empty() {
             return;
         }
-        self.search_request = None;
-        self.playlist_search_request = None;
-        self.artist_search_request = None;
         self.set_error("", false);
         self.set_status(&self.tr("Searching…"));
         self.query = query.to_owned();
@@ -1657,7 +1682,10 @@ impl<I: Io> Backend<I> {
     }
 
     fn play_playlist(&mut self, index: usize) {
-        if let Some(playlist) = self.playlists.get(index).cloned() {
+        // Until the songs are in, the window has the rows of the search before.
+        if self.search_request.is_none()
+            && let Some(playlist) = self.playlists.get(index).cloned()
+        {
             self.start_genre(Genre { title: playlist.title, playlist: playlist.id, ..Genre::default() });
         }
     }
@@ -1728,8 +1756,9 @@ impl<I: Io> Backend<I> {
             }
         };
         self.close_artist();
-        // It has nothing to do with the radio, so the next track to play takes it away.
-        self.set_error(&error, true);
+        // It has nothing to do with the radio, so the next track to play takes it away, not the current one.
+        self.set_error(&error, false);
+        self.error_clears_on_next = true;
     }
 
     fn close_artist(&mut self) {
@@ -2343,7 +2372,10 @@ impl<I: Io> Backend<I> {
                 self.playlists = simd::parse_playlists(&json);
             }
             self.nothing_found();
-            self.emit(changed::RESULTS);
+            // The window opens the first list to come, which is to be the songs'.
+            if self.search_request.is_none() {
+                self.emit(changed::RESULTS);
+            }
         } else if self.artist_search_request == Some(token) {
             self.artist_search_request = None;
             // An extra too. The window opens the first list to come, which is to be the songs'.
@@ -2558,6 +2590,7 @@ impl<I: Io> Backend<I> {
             return;
         };
         self.waiting = false;
+        self.set_loading(false);
         self.paused = paused;
         if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
             self.history.push(std::mem::take(&mut self.current));
@@ -2566,11 +2599,11 @@ impl<I: Io> Backend<I> {
             }
         }
         self.current = next;
-        self.radio.set_current(self.current.clone());
         self.play = Play::default();
         self.resume_at = 0;
         self.looked_at = None;
         self.lost = None;
+        self.error_clears_on_play |= self.error_clears_on_next;
         {
             let c = &self.current;
             let mut set = vec![
@@ -2647,6 +2680,7 @@ impl<I: Io> Backend<I> {
         }
         self.set_quality(String::new());
         self.awaiting_stream = true;
+        self.set_loading(true);
         // It is looked for at once, though YouTube couldn't be reached a moment ago.
         self.look_again = None;
         self.loaded_stream = false;
@@ -2667,6 +2701,10 @@ impl<I: Io> Backend<I> {
         self.loads += 1;
         self.starting = true;
         self.opening_page = !self.loaded_stream || self.current.id == FILE;
+        if !self.loaded_stream {
+            // mpv's own yt-dlp looks for the link.
+            self.set_loading(true);
+        }
         self.sought = None;
         self.ended = false;
         self.io.mpv_load(self.loads, url, self.paused);
@@ -2802,6 +2840,8 @@ impl<I: Io> Backend<I> {
         crate::log::note("yt-dlp", &format!("couldn't reach YouTube, looking for links again in {wait} s"));
         if self.awaiting_stream {
             self.set_error(&self.tr(UNREACHABLE), true);
+            // Nothing loads until the next try, and the error says there will be one.
+            self.set_loading(false);
             // That it got no further with the last link was the network's doing.
             self.looked_at = None;
         }
@@ -3318,6 +3358,7 @@ impl<I: Io> Backend<I> {
                 }
             }
             self.ended = true;
+            self.set_loading(false);
             self.play_next();
             return;
         }
@@ -3359,6 +3400,7 @@ impl<I: Io> Backend<I> {
     /// The current track won't play: says so and goes on to the next, unless too many failed in a row.
     fn skip_failed(&mut self) {
         self.ended = true;
+        self.set_loading(false);
         self.play_failures += 1;
         if self.play_failures >= MAX_FAILURES {
             // Every track failing means yt-dlp or YouTube is broken; skipping on would never end.
@@ -3367,7 +3409,6 @@ impl<I: Io> Backend<I> {
                 self.set_error(&self.tr("Couldn't play several tracks in a row. Press N to try again."), false);
             }
             self.current = Track::default();
-            self.radio.set_current(Track::default());
             self.cover = None;
             self.emit(changed::CURRENT | changed::PLAYING | changed::COVER);
             return;
@@ -3397,6 +3438,10 @@ impl<I: Io> Backend<I> {
                     self.seek_to(at);
                 } else {
                     self.hear(value);
+                    // Paused, it is ready to play.
+                    if value > 0.0 || self.paused {
+                        self.set_loading(false);
+                    }
                 }
                 if position > 0 {
                     self.play_failures = 0;
@@ -3428,6 +3473,9 @@ impl<I: Io> Backend<I> {
                 if paused != self.paused {
                     self.paused = paused;
                     self.emit(changed::PLAYING);
+                    if paused && !self.awaiting_stream && !self.opening_page {
+                        self.set_loading(false);
+                    }
                 }
             }
             mpv::Event::Volume(value) => {
@@ -3455,6 +3503,9 @@ impl<I: Io> Backend<I> {
                 self.set_error(&message, false);
                 // A track whose link is looked for has yet to be loaded.
                 self.ended = !self.awaiting_stream;
+                if self.ended {
+                    self.set_loading(false);
+                }
                 // The next track starts another mpv; with none installed there is nothing to set up.
                 if !matches!(failure, Failure::NotInstalled) {
                     self.set_up_mpv();
@@ -3540,8 +3591,8 @@ impl<I: Io> Backend<I> {
 
     fn previous(&mut self) {
         let Some(previous) = self.history.pop() else { return };
-        // The track being left comes back right after the one before it.
-        if !self.current.id.is_empty() {
+        // The track being left comes back right after the one before it, unless it was disliked.
+        if !self.current.id.is_empty() && !self.radio.is_disliked(&self.current.id) {
             let current = std::mem::take(&mut self.current);
             self.radio.push_front(current);
         }
@@ -3566,6 +3617,8 @@ impl<I: Io> Backend<I> {
         self.unlike(&id);
         self.radio.dislike(id);
         self.save_dislikes();
+        // Up next may be empty now, with no next track to announce that.
+        self.emit(changed::UPCOMING);
         self.next();
     }
 
@@ -3597,7 +3650,8 @@ impl<I: Io> Backend<I> {
         self.queue_changed();
     }
 
-    /// Takes back a dislike, and the song plays on from where it was. The one playing comes after it.
+    /// Takes back a dislike, and the song plays on from where it was. The one playing comes after it,
+    /// unless it was disliked too.
     /// With nothing to go on to the song may never have stopped, and is left alone.
     fn forgive(&mut self, track: Track, position: i64, mut play: Play, like: Option<(usize, Track)>) {
         if self.radio.undislike(&track.id) {
@@ -3624,7 +3678,7 @@ impl<I: Io> Backend<I> {
         if current.id == track.id {
             // It played on to its end after the dislike, and may have been counted there.
             play = self.play;
-        } else if !current.id.is_empty() {
+        } else if !current.id.is_empty() && !self.radio.is_disliked(&current.id) {
             self.radio.push_front(current);
         }
         self.radio.push_front(track);
@@ -3782,14 +3836,29 @@ impl<I: Io> Backend<I> {
         }
     }
 
+    fn set_loading(&mut self, on: bool) {
+        let loading = if on { self.tr("Loading…") } else { String::new() };
+        if loading != self.loading {
+            self.loading = loading;
+            if self.status.is_empty() {
+                self.emit(changed::STATUS);
+            }
+        }
+    }
+
     fn set_error(&mut self, error: &str, clears_on_play: bool) {
         self.error_clears_on_play = clears_on_play;
+        self.error_clears_on_next = false;
         if error != self.error {
             if !error.is_empty() {
                 crate::log::note("error", error);
             }
             error.clone_into(&mut self.error);
             self.emit(changed::ERROR);
+        }
+        // The error may have said it instead: that YouTube can't be reached.
+        if error.is_empty() && self.awaiting_stream {
+            self.set_loading(true);
         }
     }
 
@@ -4162,11 +4231,6 @@ pub struct Options {
     pub demo: Option<Option<Arc<Cover>>>,
 }
 
-enum Inbox {
-    Message(Message),
-    Quit(Sender<()>),
-}
-
 /// The engine's thread. Dropping the handle stops it and mpv.
 pub struct Handle {
     sender: CommandSender,
@@ -4176,18 +4240,9 @@ pub struct Handle {
 impl Handle {
     /// Starts the engine, which calls `observer` after each change.
     pub fn start(i18n: I18n, settings: settings::Shared, observer: Observer, options: Options) -> Self {
-        let (send, receive) = mpsc::channel::<Message>();
-        let (inbox, mailbox) = mpsc::channel::<Inbox>();
-        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         // Messages from the workers and commands from the window go through one queue.
-        let forward = inbox.clone();
-        thread::spawn(move || {
-            for message in receive {
-                if forward.send(Inbox::Message(message)).is_err() {
-                    return;
-                }
-            }
-        });
+        let (send, mailbox) = mpsc::channel::<Message>();
+        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let io = RealIo {
             send: send.clone(),
             mpv: None,
@@ -4214,7 +4269,7 @@ impl Handle {
             .name("engine".into())
             .spawn(move || run(backend, &mailbox, &shared, &observer, demo))
             .expect("the engine thread starts");
-        Self { sender: CommandSender { inbox, snapshot }, thread: Some(thread) }
+        Self { sender: CommandSender { send, snapshot }, thread: Some(thread) }
     }
 
     /// Asks the engine for something.
@@ -4245,14 +4300,14 @@ impl Drop for Handle {
 /// Sends commands from any thread, and reads the latest state.
 #[derive(Clone)]
 pub struct CommandSender {
-    inbox: Sender<Inbox>,
+    send: Sender<Message>,
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
 }
 
 impl CommandSender {
     /// Asks the engine for something.
     pub fn send(&self, command: Command) {
-        let _ = self.inbox.send(Inbox::Message(Message::Command(command)));
+        let _ = self.send.send(Message::Command(command));
     }
 
     /// The latest state.
@@ -4263,7 +4318,7 @@ impl CommandSender {
     /// Stops the engine and mpv, saving where the track is, and waits until they are.
     pub fn stop(&self) {
         let (done, wait) = mpsc::channel();
-        if self.inbox.send(Inbox::Quit(done)).is_ok() {
+        if self.send.send(Message::Quit(done)).is_ok() {
             let _ = wait.recv_timeout(Duration::from_secs(2));
         }
     }
@@ -4271,7 +4326,7 @@ impl CommandSender {
 
 fn run(
     mut backend: Backend<RealIo>,
-    mailbox: &Receiver<Inbox>,
+    mailbox: &Receiver<Message>,
     shared: &Mutex<Arc<Snapshot>>,
     observer: &Observer,
     demo: bool,
@@ -4291,7 +4346,7 @@ fn run(
         let message = if demo {
             match mailbox.recv_timeout(Duration::from_secs(1)) {
                 Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) => Inbox::Message(Message::Tick),
+                Err(RecvTimeoutError::Timeout) => Message::Tick,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         } else {
@@ -4304,14 +4359,14 @@ fn run(
         let (mut next, mut handled) = (Some(message), 0);
         while let Some(message) = next {
             match message {
-                Inbox::Message(message) => backend.handle(message),
-                Inbox::Quit(done) => {
+                Message::Quit(done) => {
                     backend.shutdown();
                     // Ends mpv.
                     drop(backend);
                     let _ = done.send(());
                     return;
                 }
+                message => backend.handle(message),
             }
             // A window that never empties still sees changes.
             handled += 1;

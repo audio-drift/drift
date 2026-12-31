@@ -22,6 +22,7 @@ use drift_core::share_link;
 use serde_json::{Value, json};
 
 use crate::engine::{Snapshot, changed};
+use crate::net::cover_url;
 use crate::settings;
 
 /// Drift's application in Discord's developer portal; its name is what
@@ -59,7 +60,7 @@ fn activity(id: &str, title: &str, artist: &str, position: i64, duration: i64, n
         "type": 2, // Listening
         "status_display_type": 2, // the member list names the song rather than "Drift"
         "details": text(title),
-        "assets": {"large_image": format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")},
+        "assets": {"large_image": cover_url(id)},
         // Discord takes two buttons at most, and only web links: the first is docs/index.html,
         // which passes the track on to the viewer's own Drift as drift://play/<id>.
         "buttons": [

@@ -27,11 +27,13 @@ play "Radio from all of them", where they take turns as a playlist's songs do. T
 your computer, in `likes.json` beside the settings (`~/.config/drift`,
 `%APPDATA%\drift` on Windows, `~/Library/Application Support/drift` on macOS).
 
-The window has five layouts, picked under Layout in Settings (T): Classic, the
+The window has eight layouts, picked under Layout in Settings (T): Classic, the
 default, with the track and its controls on top and tabs under them;
-Spotify-like, with a menu on the left and the player along the bottom; and three
-that show the track alone over the background picture. All do the same, and the
-keys are the same.
+Spotify-like, with a menu on the left and the player along the bottom; three
+that show the track alone over the background picture; Terminal, all in text;
+Palette, one field for everything; and Glass, with panels of frosted glass over the
+track's cover. All do the same, and the keys are the same, but
+in Palette, where letters are typed into the field.
 
 - Quiet: the track's name, its artist and a thin line of progress. The buttons and
   the search field come while the mouse is in the window.
@@ -41,8 +43,26 @@ keys are the same.
   type to narrow them down, with moods and genres among them, or to search YouTube
   Music. The arrows pick, Enter plays.
 
-In these three the button in the corner opens the menu, and Esc goes to Up next
-and back. A theme's picture or the track's cover as the background suits them.
+- Terminal: the track in one frame, with a cover of a few large pixels, and the page
+  in another as a list of rows, in the system's monospace font. J and K go through
+  the rows and Enter plays or opens one, so the mouse is not needed. Up next says at
+  what time each song starts, and Home how often each liked song played. The search
+  is the window's last line.
+- Palette: a field, and under it a list of what to play, open and do. Type to find
+  your own songs, moods, commands and settings at once, and Enter searches YouTube
+  Music for the rest. The arrows pick, Enter takes, Tab opens what else can be done
+  with a song, and Esc goes a step back, from the first list to the mini player.
+  With nothing typed, Space pauses and ← → seek. In the list of themes each is shown
+  as you come to it.
+- Glass: the menu, the search field and the player float over the cover of the track
+  playing, blurred, and take its colours. The dots in the player have the rest: the
+  volume where there is no room for it, the link, "never play again". In a narrow
+  window the menu is a row of icons under the player. Under Background in Settings
+  another picture or none can be behind it.
+
+In Quiet, Poster and One line the track's buttons and the volume are along the bottom, the button
+in the corner opens the menu, and Esc goes to Up next and back. A theme's picture or
+the track's cover as the background suits them.
 
 In the Spotify-like layout the menu on the left has Home, Up next, Liked and, at the bottom, Settings; the
 search's results and an artist join them while they are open. In a narrow window
@@ -103,6 +123,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
+| J K | Next or previous row, in the Terminal layout |
+| Tab | What else to do with the song, in the Palette layout |
 | / or Ctrl+F | Search or change playlist (Ctrl+L too) |
 | G | Home: your most played, moods and genres |
 | Esc | Close the artist or the search results, go to Up next, leave the field |

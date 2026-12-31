@@ -14,6 +14,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod glass;
 mod instance;
 #[cfg(target_os = "macos")]
 mod links;
@@ -21,8 +22,10 @@ mod links;
 mod mpris;
 #[cfg(target_os = "macos")]
 mod nowplaying;
+mod palette;
 #[cfg(windows)]
 mod smtc;
+mod terminal;
 #[cfg(windows)]
 mod tray;
 
@@ -203,7 +206,7 @@ fn run(options: Options, listener: Option<interprocess::local_socket::Listener>)
     #[cfg(target_os = "linux")]
     mpris::start(app.sender(), &others, || post(|app| app.show()), || post(|_| drop(slint::quit_event_loop())));
     #[cfg(windows)]
-    let _media = smtc::start(app.sender(), &others);
+    smtc::start(app.sender(), &others);
     #[cfg(windows)]
     tray::start(&app);
     #[cfg(target_os = "macos")]

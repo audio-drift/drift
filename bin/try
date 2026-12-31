@@ -1,0 +1,120 @@
+#!/bin/sh
+# Builds this checkout's Drift and runs it where nobody sees it: in a sandbox (bwrap) with a
+# virtual display (Xvfb), its own home, processes and temporary files, and no network. It can't
+# meet the Drift that runs, its settings or the desktop, so an agent may start it without asking.
+# Linux only.
+#
+#   bin/try [--seconds N] [--size WxH] [--lang CODE] [--keys "KEY..."] [--shot FILE.png] [--] [drift's arguments]
+#
+#   --seconds N   how long Drift runs before the keys and the picture (5)
+#   --size WxH    the display (1280x800); Drift's window keeps its own size on it
+#   --lang CODE   the language, as Omarchy names it (en)
+#   --keys KEYS   keys to press one after another, as xdotool names them: "question Escape t"
+#   --shot FILE   a picture of the display at the end
+#
+# Drift gets --demo unless arguments are given. It fails if Drift ends before its time, unless
+# a key was meant to end it (the exit code is then Drift's own).
+# Needs bubblewrap and Xvfb (Arch: xorg-server-xvfb); --keys needs xdotool, --shot ImageMagick.
+set -eu
+
+fail() { echo "bin/try: $*" >&2; exit 2; }
+
+# The second half of this file, inside the sandbox.
+if [ "${1-}" = --inside ]; then
+    shift
+    # Checked, not trusted: without the sandbox this would be the user's display and settings.
+    [ "$HOME" = /tmp/home ] && [ -z "${DISPLAY-}${WAYLAND_DISPLAY-}${DBUS_SESSION_BUS_ADDRESS-}" ] ||
+        fail "not in its sandbox"
+    [ "$(ls /sys/class/net 2>/dev/null)" = lo ] || [ "$(awk 'NR > 2 { print $1 }' /proc/net/dev)" = lo: ] ||
+        fail "the sandbox has a network"
+
+    Xvfb :1 -screen 0 "${TRY_SIZE}x24" -nolisten tcp >/tmp/xvfb.log 2>&1 &
+    tries=0
+    until [ -S /tmp/.X11-unix/X1 ]; do
+        tries=$((tries + 1))
+        [ $tries -lt 100 ] || { cat /tmp/xvfb.log >&2; fail "Xvfb didn't start"; }
+        sleep 0.1
+    done
+    export DISPLAY=:1
+
+    "$TRY_DRIFT" "$@" &
+    drift=$!
+    sleep "$TRY_SECONDS"
+    kill -0 $drift 2>/dev/null || { wait $drift || code=$?; fail "Drift ended early, with ${code-0}"; }
+
+    if [ -n "$TRY_KEYS" ]; then
+        # No window manager gives the window the keyboard.
+        window=$(xdotool search --onlyvisible --name . | tail -n 1)
+        [ -n "$window" ] || fail "no window to press keys in"
+        xdotool windowfocus --sync "$window"
+        for key in $TRY_KEYS; do
+            xdotool key "$key"
+            sleep 0.5
+        done
+    fi
+    if [ -n "$TRY_SHOT" ]; then
+        import -window root "png:$TRY_SHOT"
+    fi
+    if kill -0 $drift 2>/dev/null; then
+        kill $drift
+        echo "Drift ran and was stopped"
+    else
+        code=0
+        wait $drift || code=$?
+        echo "Drift ended by itself, with $code"
+        exit $code
+    fi
+    exit 0
+fi
+
+seconds=5 size=1280x800 lang=en keys= shot=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --seconds | --size | --lang | --keys | --shot)
+            [ $# -gt 1 ] || fail "$1 needs a value"
+            case $1 in
+                --seconds) seconds=$2 ;;
+                --size) size=$2 ;;
+                --lang) lang=$2 ;;
+                --keys) keys=$2 ;;
+                --shot) shot=$2 ;;
+            esac
+            shift 2
+            ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || set -- --demo
+
+[ "$(uname)" = Linux ] || fail "works on Linux only"
+command -v bwrap >/dev/null || fail "needs bubblewrap"
+command -v Xvfb >/dev/null || fail "needs Xvfb"
+[ -z "$keys" ] || command -v xdotool >/dev/null || fail "--keys needs xdotool"
+[ -z "$shot" ] || command -v import >/dev/null || fail "--shot needs ImageMagick"
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cargo build --release --locked -p drift-slint --manifest-path "$ROOT/rust/Cargo.toml"
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+mkdir -p "$out/omarchy"
+echo "$lang" > "$out/omarchy/language"
+
+# The system read-only, over it an empty /tmp, /run, /home and /root; only $out can be written.
+set -- --die-with-parent --new-session --unshare-all --clearenv \
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /home --tmpfs /root --tmpfs /var/tmp \
+    --dir /tmp/home/.config --dir /tmp/.X11-unix --perms 0700 --dir /tmp/runtime \
+    --ro-bind "$out/omarchy" /tmp/home/.config/omarchy --bind "$out" /tmp/out \
+    --ro-bind "$ROOT/rust/target/release/drift" /tmp/drift --ro-bind "$ROOT/bin/try" /tmp/try --chdir /tmp \
+    --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv USER try --setenv PATH "$PATH" \
+    --setenv TRY_DRIFT /tmp/drift --setenv TRY_SECONDS "$seconds" --setenv TRY_SIZE "$size" \
+    --setenv TRY_KEYS "$keys" --setenv TRY_SHOT "${shot:+/tmp/out/shot.png}" \
+    /bin/sh /tmp/try --inside "$@"
+code=0
+bwrap "$@" || code=$?
+if [ -n "$shot" ] && [ -f "$out/shot.png" ]; then
+    cp "$out/shot.png" "$shot"
+    echo "$shot"
+fi
+exit $code

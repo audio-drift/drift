@@ -6,6 +6,11 @@ on:
   pull_request:
   push:
     branches: [master]
+    # Only what the systems differ in; the rest was checked in its pull request.
+    paths:
+      - rust/**
+      - pkgbuild/drift.ico
+      - .github/workflows/checks.yml
   workflow_dispatch:
 
 concurrency:
@@ -20,17 +25,59 @@ defaults:
     working-directory: rust
 
 jobs:
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      systems: ${{ steps.scope.outputs.systems }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A pull request's merge commit and its parents, for the diff below.
+          fetch-depth: 2
+
+      # A pull request without Rust in it needs only Linux, where the tests check the documents' links.
+      # Runners for macOS are scarce: a job may wait for one for 15 minutes, then fail.
+      # The paths are those of the push above.
+      - name: Scope
+        id: scope
+        if: github.event_name == 'pull_request'
+        run: |
+          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+          echo "$files"
+          if ! grep -qE '^(rust/|pkgbuild/drift\.ico$|\.github/workflows/checks\.yml$)' <<< "$files"; then
+            echo 'systems=["ubuntu-22.04"]' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Actionlint
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= .github/workflows/*.yml
+
   checks:
+    needs: workflows
+    # What actionlint finds says nothing about the code.
+    if: ${{ !cancelled() }}
     strategy:
       # A failure on one system says nothing about the others.
       fail-fast: false
       matrix:
-        # Ubuntu as the .deb is built on.
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # Ubuntu as the .deb is built on. All three unless Scope said otherwise.
+        os: ${{ fromJSON(needs.workflows.outputs.systems || '["ubuntu-22.04", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # Nobody debugs these builds: without debug info they link faster and the caches are smaller.
+      # A panic still says its file and line.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Rust
         run: |
@@ -41,9 +88,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+          # A pull request restores master's cache; one of its own would push the others out of the 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Format
         if: runner.os == 'Linux'
