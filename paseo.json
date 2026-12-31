@@ -1,0 +1,19 @@
+{
+  "worktree": {
+    "setup": "cargo fetch --locked --manifest-path rust/Cargo.toml --target \"$(rustc --print host-tuple)\""
+  },
+  "scripts": {
+    "checks": {
+      "command": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+    },
+    "tests": {
+      "command": "cd rust && cargo test --workspace --locked"
+    },
+    "release build": {
+      "command": "cd rust && cargo build --release --locked -p drift-slint"
+    },
+    "screenshot": {
+      "command": "mkdir -p dist && bin/try --shot dist/screenshot.png"
+    }
+  }
+}
