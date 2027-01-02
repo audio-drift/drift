@@ -375,7 +375,7 @@ mod tests {
     fn every_string_is_in_every_catalog() {
         let (mut plain, mut counted) = (Vec::new(), Vec::new());
         for (file, code) in sources() {
-            for function in ["tr(", "Tr.arg("] {
+            for function in ["tr(", "tr_with(", "Tr.arg("] {
                 plain.extend(first_arguments(&code, function).into_iter().map(|text| (file.clone(), text)));
             }
             counted.extend(first_arguments(&code, "trn(").into_iter().map(|text| (file.clone(), text)));
@@ -383,6 +383,21 @@ mod tests {
         // These reach tr() by name, not as literals.
         plain.push(("engine.rs".into(), crate::engine::UNREACHABLE.into()));
         plain.extend(crate::engine::MORE_GENRES.iter().map(|(title, _)| ("engine.rs".into(), (*title).into())));
+        let undo = [
+            "This track won't play again",
+            "Removed from Up next",
+            "“%1” won't play again",
+            "“%1” removed from Up next",
+        ];
+        plain.extend(undo.map(|text| ("app.rs".into(), text.into())));
+        let lyrics = [
+            "These lyrics come without times, so they don't follow the song",
+            "Nothing is playing",
+            "Loading…",
+            "YouTube Music has no lyrics for this track",
+            "Couldn't load the lyrics. Press W twice to try again.",
+        ];
+        plain.extend(lyrics.map(|text| ("terminal.rs".into(), text.into())));
         assert!(plain.len() > 100 && !counted.is_empty(), "the search finds the strings no more");
 
         let mut missing = Vec::new();

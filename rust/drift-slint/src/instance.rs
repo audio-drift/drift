@@ -1,6 +1,6 @@
 //! One Drift at a time, as `main.cpp` keeps it with a QLocalServer: a second
-//! launch hands the running one its `drift://play/<id>` link (or an empty
-//! line) and quits, and the running one shows its window and plays the link.
+//! launch hands the running one its link (what `asked` takes, or an empty line)
+//! and quits, and the running one shows its window, if it has one, and plays the link.
 //! A Unix socket in the user's runtime folder, or a named pipe on Windows.
 
 use std::io::{BufRead, BufReader, Read, Write};

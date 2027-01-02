@@ -22,15 +22,21 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 /// MPRIS counts microseconds.
 const SECOND: i64 = 1_000_000;
 
+/// Brings up Drift's window.
+pub type Raise = Box<dyn Fn() + Send + Sync>;
+
 struct Root {
-    raise: Box<dyn Fn() + Send + Sync>,
+    /// None in a terminal, which Drift can't bring up.
+    raise: Option<Raise>,
     quit: Box<dyn Fn() + Send + Sync>,
 }
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
     fn raise(&self) {
-        (self.raise)();
+        if let Some(raise) = &self.raise {
+            raise();
+        }
     }
 
     fn quit(&self) {
@@ -44,7 +50,7 @@ impl Root {
 
     #[zbus(property)]
     fn can_raise(&self) -> bool {
-        true
+        self.raise.is_some()
     }
 
     #[zbus(property)]
@@ -235,17 +241,13 @@ impl Player {
     async fn seeked(emitter: &zbus::object_server::SignalEmitter<'_>, position: i64) -> zbus::Result<()>;
 }
 
-/// Registers Drift on the session bus; `raise` shows the window, `quit` ends Drift.
+/// Registers Drift on the session bus; `raise` shows the window, if there is one, `quit` ends Drift.
 /// Without a session bus there is nothing to register with, and nothing happens.
-pub fn start(
-    engine: CommandSender,
-    others: &Others,
-    raise: impl Fn() + Send + Sync + 'static,
-    quit: impl Fn() + Send + Sync + 'static,
-) {
+pub fn start(engine: CommandSender, others: &Others, raise: Option<Raise>, quit: impl Fn() + Send + Sync + 'static) {
+    let windowed = raise.is_some();
     let connection = (|| -> zbus::Result<Connection> {
         let connection = Connection::session()?;
-        connection.object_server().at(PATH, Root { raise: Box::new(raise), quit: Box::new(quit) })?;
+        connection.object_server().at(PATH, Root { raise, quit: Box::new(quit) })?;
         connection.object_server().at(PATH, Player { engine })?;
         connection.request_name("org.mpris.MediaPlayer2.drift")?;
         Ok(connection)
@@ -253,7 +255,10 @@ pub fn start(
     let connection = match connection {
         Ok(connection) => connection,
         Err(e) => {
-            eprintln!("drift: couldn't register on the session bus: {e}");
+            // Without a window the screen Drift draws is where this would be printed.
+            if windowed {
+                eprintln!("drift: couldn't register on the session bus: {e}");
+            }
             drift_radio::log::note("mpris", &format!("couldn't register on the session bus: {e}"));
             return;
         }
