@@ -12,7 +12,7 @@
 
 ## The system's look
 
-`theme.rs` and `watch.rs`: the system's look, which a theme's `auto` takes: the accent (Omarchy's from `~/.local/state/omarchy/current` on Linux, DWM's `AccentColor` on Windows, `AppleAccentColor` on macOS) and Hyprland's window rounding (`default_radius` elsewhere, 8 px), followed live (inotify), as is the language.
+`theme.rs` and `watch.rs`: the system's look, which a theme's `auto` takes: the accent (Omarchy's from `~/.local/state/omarchy/current` on Linux, DWM's `AccentColor` on Windows, `AppleAccentColor` on macOS) and Hyprland's window rounding (`default_radius` elsewhere, 8 px), followed live (inotify), as is the language. In the terminal (`--tui`) only the language is followed: the colours are the terminal's.
 
 ## Themes and the background
 

@@ -1,5 +1,6 @@
 //! The Terminal layout's page: Home, Up next, Liked, an artist's card, the lyrics or the search's results as one flat
-//! list of rows, so that one cursor goes through all of them, and the font it is all written in.
+//! list of rows, so that one cursor goes through all of them, and the font it is all written in. `--tui` lists the same
+//! rows in a real terminal.
 
 use std::collections::HashMap;
 
@@ -158,7 +159,7 @@ impl Page<'_> {
     }
 
     /// `drawn` lends the artists' names, as a model only equals itself.
-    fn liked(&mut self, drawn: &HashMap<SharedString, (SharedString, ModelRc<Singer>)>) {
+    fn liked(&mut self, drawn: &Drawn) {
         let (view, tr) = (self.view, self.tr);
         if view.likes.is_empty() {
             self.add(TermKind::Note, tr("Press H or the heart while a track plays to keep it here"));
@@ -286,6 +287,83 @@ pub fn lyrics_or_note(view: &Snapshot) -> Result<&Lyrics, &'static str> {
     }
 }
 
+/// The artists' names on the Liked page as they were drawn, by the song's id, each with the text they are from.
+type Drawn = HashMap<SharedString, (SharedString, ModelRc<Singer>)>;
+
+/// The rows of a page, each with its number and where the cursor goes from it, and how many the cursor can be on.
+/// `started` is what [`started`] gave, `drawn` lends the names the page before had.
+pub fn rows(
+    section: Section,
+    view: &Snapshot,
+    tr: &dyn Fn(&str) -> SharedString,
+    started: i32,
+    drawn: &Drawn,
+) -> (Vec<TermRow>, i32) {
+    let mut page = Page { view, tr, rows: Vec::new() };
+    match section {
+        Section::Home => page.home(),
+        Section::Liked => page.liked(drawn),
+        Section::Artist => page.artist(),
+        Section::Lyrics => page.lyrics(),
+        Section::Results => page.results(),
+        Section::UpNext | Section::Track => page.up_next(started),
+    }
+    let mut rows = page.rows;
+    let mut total = 0;
+    for row in rows.iter_mut().filter(|row| picks(row)) {
+        total += 1;
+        row.nth = total;
+    }
+    lead(&mut rows);
+    (rows, total)
+}
+
+/// Where the cursor was before the page was listed again.
+pub struct Was<'a> {
+    /// What it was on; nothing on a page that has just opened.
+    pub row: Option<&'a TermRow>,
+    /// The place of that row.
+    pub place: usize,
+    /// The user has moved it since the page opened.
+    pub moved: bool,
+}
+
+/// Where the cursor goes as the page is listed again.
+pub struct Goes {
+    /// Its row, if there is one it can be on.
+    pub to: Option<usize>,
+    /// What it was on isn't there any more, so an Enter on its way was not meant for the row it is on now.
+    pub gone: bool,
+    /// It follows the song through the lyrics.
+    sung: bool,
+}
+
+/// Keeps the cursor on what it was on, wherever that has gone among `rows`.
+pub fn cursor(section: Section, view: &Snapshot, rows: &[TermRow], was: &Was<'_>) -> Goes {
+    // A song may be in the queue twice, so the nearest of those alike.
+    let same = |picked: &TermRow| {
+        let alike = rows.iter().enumerate().filter(|(_, row)| key(row) == key(picked));
+        alike.map(|(at, _)| at).min_by_key(|at| at.abs_diff(was.place))
+    };
+    // The search's songs, artists and playlists come in any order, and another search has others: the cursor waits on
+    // the first row for all of them, until it is moved.
+    let waits = section == Section::Results && !was.moved;
+    let found = was.row.filter(|_| !waits).and_then(same);
+    // What was picked is gone: the row now in its place, or the last one.
+    let near = |from: usize| {
+        let after = rows.iter().enumerate().skip(from).find(|(_, row)| picks(row));
+        after.or_else(|| rows.iter().enumerate().rfind(|(_, row)| picks(row))).map(|(at, _)| at)
+    };
+    // In the lyrics it goes with the song until it is moved, past the blank lines, and waits on the first one.
+    let follows = section == Section::Lyrics && !was.moved;
+    let line = view.lyrics_line.map_or(NEVER, at);
+    let sung = rows.iter().rposition(|row| row.kind == TermKind::Lyric && row.index <= line);
+    let sung = sung.or_else(|| rows.iter().position(picks)).filter(|_| follows);
+    let to = sung.or(found).or_else(|| near(if waits || was.row.is_none() { 0 } else { was.place }));
+    let gone = was.row.is_some_and(|picked| to.is_none_or(|at| key(&rows[at]) != key(picked)));
+    Goes { to, gone, sung: sung.is_some() }
+}
+
 /// Notes on each row which one the cursor goes to from it, up and down: past the headings, or nowhere at the ends.
 fn lead(rows: &mut [TermRow]) {
     let mut last = None;
@@ -304,11 +382,15 @@ pub fn at(index: usize) -> i32 {
     i32::try_from(index).unwrap_or(i32::MAX)
 }
 
+/// The search has found something.
+pub fn found(view: &Snapshot) -> bool {
+    !(view.results.is_empty() && view.playlists.is_empty() && view.artists.is_empty())
+}
+
 /// The page there is something for: without results, Up next has the search's place.
-fn page(section: Section, view: &Snapshot) -> Section {
-    let found = !(view.results.is_empty() && view.playlists.is_empty() && view.artists.is_empty());
+pub fn page(section: Section, view: &Snapshot) -> Section {
     match section {
-        Section::Results if !found => Section::UpNext,
+        Section::Results if !found(view) => Section::UpNext,
         Section::Track => Section::UpNext,
         section => section,
     }
@@ -335,14 +417,18 @@ const LISTED: u32 = changed::CURRENT
 
 /// Brings the rows up to date after a change of the snapshot.
 pub fn refresh(window: &MainWindow, view: &Snapshot, all: bool) {
-    if window.get_layout() != WindowLayout::Terminal || !(all || view.changed(LISTED)) {
+    if window.get_layout() != WindowLayout::Terminal {
         return;
     }
-    // Each second only the position changes, and with it nothing here as long as the track plays on.
-    let rest = LISTED & !changed::POSITION;
-    if all || view.changed(rest) || started(view, window.get_started(), now()) != window.get_started() {
+    if all || relists(view, window.get_started(), now()) {
         list(window, view);
     }
+}
+
+/// Whether the rows change with this snapshot, the times in them being from `before`.
+pub fn relists(view: &Snapshot, before: i32, now: NaiveDateTime) -> bool {
+    // Each second only the position changes, and with it nothing here as long as the track plays on.
+    view.changed(LISTED & !changed::POSITION) || (view.changed(LISTED) && started(view, before, now) != before)
 }
 
 pub fn now() -> NaiveDateTime {
@@ -365,53 +451,18 @@ pub fn list(window: &MainWindow, view: &Snapshot) {
 
     let global = window.global::<Tr>();
     let tr = |text: &str| global.invoke_tr(text.into());
-    let mut page_rows = Page { view, tr: &tr, rows: Vec::new() };
     let section = page(window.get_section(), view);
-    match section {
-        Section::Home => page_rows.home(),
-        Section::Liked => {
-            let named = shown.iter().filter(|row| row.unlikes);
-            page_rows.liked(&named.map(|row| (row.id, (row.details, row.singers))).collect());
-        }
-        Section::Artist => page_rows.artist(),
-        Section::Lyrics => page_rows.lyrics(),
-        Section::Results => page_rows.results(),
-        Section::UpNext | Section::Track => page_rows.up_next(started),
-    }
-    let mut rows = page_rows.rows;
-    let mut total = 0;
-    for row in rows.iter_mut().filter(|row| picks(row)) {
-        total += 1;
-        row.nth = total;
-    }
-    lead(&mut rows);
+    let named = shown.iter().filter(|row| section == Section::Liked && row.unlikes);
+    let drawn = named.map(|row| (row.id, (row.details, row.singers))).collect();
+    let (rows, total) = rows(section, view, &tr, started, &drawn);
 
     let same_page = window.get_rows_section() == section;
     let before = window.get_cursor();
     let picked = usize::try_from(before).ok().and_then(|at| shown.row_data(at)).filter(|_| same_page);
     let moved = rows.len() < shown.row_count() || shown.iter().zip(&rows).any(|(old, new)| key(&old) != key(new));
     let place = usize::try_from(before).unwrap_or(0);
-    // A song may be in the queue twice, so the nearest of those alike.
-    let same = |picked: &TermRow| {
-        let alike = rows.iter().enumerate().filter(|(_, row)| key(row) == key(picked));
-        alike.map(|(at, _)| at).min_by_key(|at| at.abs_diff(place))
-    };
-    // The search's songs, artists and playlists come in any order, and another search has others: the cursor waits on
-    // the first row for all of them, until it is moved.
-    let waits = section == Section::Results && !window.get_cursor_moved();
-    let found = picked.as_ref().filter(|_| !waits).and_then(same);
-    // What was picked is gone: the row now in its place, or the last one.
-    let near = |from: usize| {
-        let after = rows.iter().enumerate().skip(from).find(|(_, row)| picks(row));
-        after.or_else(|| rows.iter().enumerate().rfind(|(_, row)| picks(row))).map(|(at, _)| at)
-    };
-    // In the lyrics it goes with the song until it is moved, past the blank lines, and waits on the first one.
-    let follows = section == Section::Lyrics && !window.get_cursor_moved();
-    let line = view.lyrics_line.map_or(NEVER, at);
-    let sung = rows.iter().rposition(|row| row.kind == TermKind::Lyric && row.index <= line);
-    let sung = sung.or_else(|| rows.iter().position(picks)).filter(|_| follows);
-    let cursor = sung.or(found).or_else(|| near(if waits || picked.is_none() { 0 } else { place }));
-    let gone = picked.as_ref().is_some_and(|picked| cursor.is_none_or(|at| key(&rows[at]) != key(picked)));
+    let was = Was { row: picked.as_ref(), place, moved: window.get_cursor_moved() };
+    let Goes { to: cursor, gone, sung } = cursor(section, view, &rows, &was);
     let seen = window.invoke_cursor_in_sight();
 
     window.set_cursor(cursor.map_or(-1, at));
@@ -424,7 +475,7 @@ pub fn list(window: &MainWindow, view: &Snapshot) {
         window.invoke_rows_moved(gone, seen);
     }
     // Who scrolled away from the cursor is left there. Lyrics that have just come had no cursor.
-    if sung.is_some() && (!same_page || picked.is_none() || (seen && cursor.map(at) != Some(before))) {
+    if sung && (!same_page || picked.is_none() || (seen && cursor.map(at) != Some(before))) {
         window.invoke_center_cursor();
     }
 }

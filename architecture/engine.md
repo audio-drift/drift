@@ -8,7 +8,7 @@
 
 ## The engine's thread
 
-`engine.rs` (tests in `engine_tests.rs`) runs on a thread of its own; the window and media controls send it `Command`s and read `Snapshot`s with `changed` bits. Everything it does to the world goes through the `Io` trait, and answers come back as `Message`s (those to `post`, `fetch_playlist` and `resolve` carry the request's token). The tests run `Backend<FakeIo>`, which records what was asked and answers nothing: a test feeds the `Message`s itself.
+`engine.rs` (tests in `engine_tests.rs`) runs on a thread of its own; the window, or the terminal with `--tui`, and media controls send it `Command`s and read `Snapshot`s with `changed` bits. Everything it does to the world goes through the `Io` trait, and answers come back as `Message`s (those to `post`, `fetch_playlist` and `resolve` carry the request's token). The tests run `Backend<FakeIo>`, which records what was asked and answers nothing: a test feeds the `Message`s itself.
 
 ## Queue logic
 

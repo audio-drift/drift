@@ -63,6 +63,7 @@ git worktree remove .claude/worktrees/<name>   # from the main checkout
 cd rust
 cargo run --release -p drift-slint              # rust/target/release/drift
 cargo run --release -p drift-slint -- --demo    # made-up tracks, no network or mpv
+cargo run --release -p drift-slint -- --tui --demo   # the same in this terminal, without a window
 cargo test --workspace && cargo clippy --workspace --all-targets
 cargo fmt --all --check                         # rustfmt.toml: 120 columns
 cargo test -p drift-radio engine::tests::browsers_take_turns_and_are_saved   # one test; engine_tests.rs is `engine::tests`
@@ -70,7 +71,7 @@ cargo test -p drift-core --test radio_core chain_radio                       # b
 cargo test -p drift-radio youtube_gives_an_artist -- --ignored               # artists' pages, from YouTube Music itself
 ```
 
-Needs Rust 1.95 or later (the MSVC toolchain on Windows). `drift` also takes `--demo <cover.jpg>` (demo with a cover), `--play <file or URL>` (one thing in mpv, outside the radio), `--hide-after <seconds>` (closes the window as its button does) and a `drift://play/<id>` link. Only one Drift runs at a time: a second launch, `--demo` included, only brings up the window of the one running, so quit that first (Q).
+Needs Rust 1.95 or later (the MSVC toolchain on Windows). `drift` also takes `--demo <cover.jpg>` (demo with a cover), `--play <file or URL>` (one thing in mpv, outside the radio), `--hide-after <seconds>` (closes the window as its button does), `--tui` (in the terminal, without a window; Linux and macOS, not with `--hide-after`) and a `drift://play/<id>` link, and with `--tui` or for a Drift that already runs also a link to a song or a playlist on YouTube or YouTube Music. Only one Drift runs at a time: a second launch, `--demo` included, only brings up the window of the one running, so quit that first (Q).
 
 `bin/install` runs `makepkg -fsi` in `pkgbuild/`, which builds the app (Arch package, app launcher entry).
 

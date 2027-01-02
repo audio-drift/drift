@@ -34,6 +34,17 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 
+# The terminal front end (`--tui`).
+[target.'cfg(unix)'.dependencies]
+# The terminal: raw mode, keys and their events. The version ratatui uses.
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
+# Lays out and draws the screen, and writes only what changed of it.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# SIGINT, SIGTERM and SIGHUP without unsafe code, so that the terminal is put back.
+signal-hook = "0.4"
+# Letters as a reader sees them, to cut a text between.
+unicode-segmentation = "1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 # MPRIS on the session bus, in pure Rust.

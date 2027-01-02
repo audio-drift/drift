@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use drift_core::{Artist, Tile, Track, is_link, is_video_id, link_id, share_link, video_link_id};
+use drift_core::{Artist, Tile, Track, is_link, is_video_id, share_link, video_link_id};
 use drift_radio::backdrop::{self, Frost, Picture};
 use drift_radio::discord::Discord;
 use drift_radio::engine::{GenreSection as EngineSection, LyricsState, PHOTO, Undo, changed};
@@ -43,7 +43,7 @@ use winit::event::WindowEvent as SystemEvent;
 use crate::{
     GenreButton, GenreSection, Glass, GlassPlace, HomeSong, LikedRow, LyricsAlign, LyricsLook, LyricsNote, MainWindow,
     MiniWindow, Mute, PosterLine, Section, Shortcuts, Singer, SongRow, Suggestion, Theme, ThemeCard, Tr, UpRow,
-    WindowLayout, glass, palette, terminal,
+    WindowLayout, asked, glass, palette, terminal,
 };
 
 /// The sides of the covers' places in `main.slint` that all layouts share: in the player, in the lists and in the
@@ -1125,9 +1125,8 @@ impl App {
 
     /// Another launch's line: show the window, and play its link if it had one.
     pub fn launched(self: &Rc<Self>, line: &str) {
-        let id = link_id(line);
-        if !id.is_empty() {
-            self.engine.send(Command::PlayId(id));
+        if let Some(command) = asked(line) {
+            self.engine.send(command);
         }
         self.show();
     }
@@ -1509,7 +1508,7 @@ fn set_offer(window: &MainWindow, offer: &Offer) {
 
 /// A key's letter where it sits on a US keyboard, for the Russian layout's
 /// letters, so the single-key shortcuts work on either; lowercase.
-fn latin(text: &str) -> SharedString {
+pub fn latin(text: &str) -> SharedString {
     const RUSSIAN: &str = "йцукенгшщзфывапролдячсмитьхъжэбю";
     const LATIN: &str = "qwertyuiopasdfghjklzxcvbnm[];',.";
     let lower = text.to_lowercase();
@@ -1522,7 +1521,7 @@ fn latin(text: &str) -> SharedString {
     lower.into()
 }
 
-fn clock(seconds: f64) -> SharedString {
+pub fn clock(seconds: f64) -> SharedString {
     let s = seconds.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60).into()
 }
@@ -1869,19 +1868,25 @@ pub fn link_to_share(track: &Track) -> String {
     if is_video_id(&track.id) { share_link(&track.id) } else { String::new() }
 }
 
-/// What the undo bar says was done.
-fn undo_text(tr: &Tr, undo: &Undo) -> SharedString {
+/// What is said of something that can be undone, to be translated, and the title that goes into it, empty for a song
+/// known only by its id.
+pub fn undo_words(undo: &Undo) -> (&'static str, String) {
     if undo.title.is_empty() {
         let text = if undo.disliked { "This track won't play again" } else { "Removed from Up next" };
-        return tr.invoke_tr(text.into());
+        return (text, String::new());
     }
     let mut title: String = undo.title.chars().take(TITLE_IN_UNDO).collect();
     if title.len() < undo.title.len() {
         title.truncate(title.trim_end().len());
         title.push('…');
     }
-    let text = if undo.disliked { "“%1” won't play again" } else { "“%1” removed from Up next" };
-    tr.invoke_arg(text.into(), title.into())
+    (if undo.disliked { "“%1” won't play again" } else { "“%1” removed from Up next" }, title)
+}
+
+/// What the undo bar says was done.
+fn undo_text(tr: &Tr, undo: &Undo) -> SharedString {
+    let (text, title) = undo_words(undo);
+    if title.is_empty() { tr.invoke_tr(text.into()) } else { tr.invoke_arg(text.into(), title.into()) }
 }
 
 /// The same for the mini player's one line, which has no room for the title.
@@ -2111,16 +2116,19 @@ fn copy_mini(window: &MiniWindow, view: &Snapshot, all: bool) {
 /// Observers on the engine's thread besides Discord.
 pub type Others = Arc<std::sync::Mutex<Vec<drift_radio::engine::Observer>>>;
 
-/// The engine's observer: Discord on the engine's thread, the rest on Slint's.
-/// `others` (MPRIS, the system's media controls) can be added once the engine runs.
-pub fn observer(discord: Discord, others: Others) -> drift_radio::engine::Observer {
+/// The engine's observer: Discord on the engine's thread, then `shows`, which takes the snapshot to the thread that
+/// draws. `others` (MPRIS, the system's media controls) can be added once the engine runs.
+pub fn observer(
+    discord: Discord,
+    others: Others,
+    shows: impl Fn(Arc<Snapshot>) + Send + Sync + 'static,
+) -> drift_radio::engine::Observer {
     Arc::new(move |view: &Arc<Snapshot>| {
         discord.notify(view);
         for other in others.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
             other(view);
         }
-        let view = Arc::clone(view);
-        post(move |app| app.apply(&view));
+        shows(Arc::clone(view));
     })
 }
 

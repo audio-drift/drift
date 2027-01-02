@@ -123,7 +123,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | ↑ ↓ | Volume |
 | L | Level the loudness of tracks, on by default |
 | Enter | Search, or play the picked song |
-| J K | Next or previous row, in the Terminal layout |
+| J K | Next or previous row, in the Terminal layout and in the terminal |
 | Tab | What else to do with the song, in the Palette layout |
 | / or Ctrl+F | Search or change playlist (Ctrl+L too) |
 | G | Home: your most played, moods and genres |
@@ -135,6 +135,8 @@ reads the playlist, so the whole thing stays around 200 MB.
 | I | Mini player and back |
 | ? | Show shortcuts |
 | Q | Quit |
+
+The terminal (`drift --tui`) has all of these but T, I, B and Tab.
 
 ## Themes and background
 
@@ -223,6 +225,44 @@ back a closed window, pauses, skips and quits, and Alt+X (play or pause),
 Alt+C (next) and Alt+V / Alt+B (volume down / up) work from any app, games
 included. On macOS closing the window minimizes it to the Dock instead, where a
 click brings it back.
+
+## In the terminal
+
+On Linux and macOS Drift also runs in a terminal, without its window:
+
+```sh
+drift --tui
+/Applications/Drift.app/Contents/MacOS/Drift --tui   # on macOS, where it is inside the app
+```
+
+It needs no display, so it works over SSH and on a bare console too; the sound
+comes from the computer Drift runs on. The colours are the terminal's own.
+
+The settings, the likes and the place in the track are the window's. Drift opens on
+Up next if something plays, and on Home otherwise. The pages and the keys are those
+of the Terminal layout: J and K go through the rows, Enter plays or opens one,
+`/` takes a search or a link, and `?` lists the keys. C asks the terminal to copy
+the link to the track and shows it as well, as some terminals don't take it. There
+are no covers, themes, Settings, mini player, bug reports or news of updates, and
+what the window does with the mouse alone, such as taking a song out of Up next, is
+left to it.
+
+Q, Ctrl+C or closing the terminal ends Drift: unlike the window, it doesn't play on
+once closed. The next launch, in the window or in the terminal, goes on from the
+same second.
+
+Only one Drift runs at a time. If there is one already, `drift --tui` says so and
+ends, and a link given to it plays in the one running. A Drift link opened while
+Drift is in the terminal plays there.
+
+After `--tui` there can be a link to a song or a playlist on YouTube or YouTube
+Music, which then plays instead of the last track, `--demo` for made-up tracks, or
+`--play <file or URL>` for one thing outside the radio. Put the link in quotes, as
+shells have their own use for `?` and `&`:
+
+```sh
+drift --tui "https://music.youtube.com/playlist?list=..."
+```
 
 ## Premium quality
 
