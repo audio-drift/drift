@@ -91,7 +91,7 @@ fn finish(image: DynamicImage, blur: u32) -> Picture {
     let longest = image.width().max(image.height());
     let max = if blur > 0 { MAX_BLURRED_SIDE } else { MAX_SIDE };
     let image = if longest > max { image.resize(max, max, FilterType::Triangle) } else { image };
-    let mut rgba = image.to_rgba8();
+    let mut rgba = image.into_rgba8();
     if blur > 0 {
         // As much of the picture as the window's blur covers, the picture filling the window's width.
         let sigma = blur as f32 * rgba.width().max(rgba.height()) as f32 / WINDOW_WIDTH / 2.0;

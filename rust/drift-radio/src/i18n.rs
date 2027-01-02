@@ -64,13 +64,23 @@ impl Catalog {
     }
 }
 
-/// `%1`, `%2`… replaced by the arguments, as `QString::arg` does.
+/// `%1`, `%2`… replaced by the arguments, as `QString::arg` does. In one pass: an argument may have
+/// a "%2" of its own, as an encoded link does.
 pub fn arg(text: &str, args: &[&str]) -> String {
-    let mut out = text.to_owned();
-    for (i, value) in args.iter().enumerate() {
-        out = out.replace(&format!("%{}", i + 1), value);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let number = rest.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(0) as usize;
+        if let Some(value) = number.checked_sub(1).and_then(|i| args.get(i)) {
+            out.push_str(value);
+            rest = &rest[1..];
+        } else {
+            out.push('%');
+        }
     }
-    out
+    out + rest
 }
 
 /// The catalog in use, shared by the engine and the window.
@@ -266,6 +276,14 @@ mod tests {
         assert_eq!(catalog.trn("%n tracks in playlist", 3), "3 трека в плейлисте");
         assert_eq!(catalog.trn("%n tracks in playlist", 12), "12 треков в плейлисте");
         assert_eq!(arg(&catalog.tr("Volume %1%"), &["40"]), "Громкость 40%");
+    }
+
+    #[test]
+    fn an_argument_is_put_in_as_it_is() {
+        assert_eq!(arg("Couldn't load %1: %2", &["100%2F", "why"]), "Couldn't load 100%2F: why");
+        assert_eq!(arg("%2: %1", &["100%2F", "%1"]), "%1: 100%2F");
+        assert_eq!(arg("Volume %1%", &["40"]), "Volume 40%");
+        assert_eq!(arg("%1, %3, %0, %é", &["a", "b"]), "a, %3, %0, %é");
     }
 
     #[test]

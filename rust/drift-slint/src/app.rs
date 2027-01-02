@@ -1311,7 +1311,7 @@ fn tab_to_reopen(last: (Section, i32), view: &Snapshot) -> (Section, i32) {
 
 /// Notes why a window couldn't be made.
 fn no_window(e: &slint::PlatformError) {
-    eprintln!("drift: {e}");
+    crate::complain(&e.to_string());
     drift_radio::log::note("window", &e.to_string());
 }
 

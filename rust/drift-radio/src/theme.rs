@@ -177,19 +177,26 @@ pub fn default_radius() -> u32 {
 /// configuration reload on its event socket. Nothing without Hyprland.
 #[cfg(unix)]
 pub fn on_hyprland_reload(reloaded: impl Fn() + Send + 'static) {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     let Some(signature) = hyprland() else { return };
     let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
     let path = PathBuf::from(runtime).join("hypr").join(signature).join(".socket2.sock");
     let Ok(socket) = std::os::unix::net::UnixStream::connect(path) else { return };
     let _ = thread::Builder::new().name("hyprland".into()).spawn(move || {
-        for line in BufReader::new(socket).lines() {
-            let Ok(line) = line else { return };
-            if line.starts_with("configreloaded>>") {
-                reloaded();
-            }
-        }
+        follow_reloads(BufReader::new(socket), reloaded);
     });
+}
+
+/// Reads Hyprland's events to their end.
+#[cfg(unix)]
+fn follow_reloads(events: impl std::io::BufRead, reloaded: impl Fn()) {
+    // Bytes rather than Strings: a window's title comes cut at a length, maybe in the middle of a letter.
+    for line in events.split(b'\n') {
+        let Ok(line) = line else { return };
+        if line.starts_with(b"configreloaded>>") {
+            reloaded();
+        }
+    }
 }
 
 /// Hyprland is Linux's.
@@ -233,5 +240,15 @@ mod tests {
         assert_eq!(rounding_of(&serde_json::json!({"option": "decoration:rounding", "int": 8})), Some(8));
         assert_eq!(rounding_of(&serde_json::json!({"int": -1})), None);
         assert_eq!(rounding_of(&serde_json::json!({})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_title_cut_in_a_letter_doesnt_end_the_reloads() {
+        let title = "windowtitlev2>>55d0,Тест".as_bytes();
+        let events = [&title[..title.len() - 1], b"\nconfigreloaded>>\nworkspace>>configreloaded>>\n"].concat();
+        let reloads = std::cell::Cell::new(0);
+        follow_reloads(&events[..], || reloads.set(reloads.get() + 1));
+        assert_eq!(reloads.get(), 1);
     }
 }

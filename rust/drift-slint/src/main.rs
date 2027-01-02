@@ -40,6 +40,7 @@ mod tui_field;
 #[cfg(unix)]
 mod tui_state;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -78,9 +79,10 @@ struct Options {
 }
 
 /// Reads the arguments after the program's name.
-fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
+fn options(args: impl Iterator<Item = OsString>) -> Result<Options, String> {
     let mut options = Options::default();
-    let mut args = args.peekable();
+    // Lossy: a file's name may be no UTF-8, which `std::env::args` would panic about.
+    let mut args = args.map(|arg| arg.to_string_lossy().into_owned()).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => {
@@ -95,8 +97,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 options.demo = Some(image);
             }
             "--hide-after" => {
-                let seconds = args.next().and_then(|s| s.parse::<f64>().ok()).ok_or("--hide-after <seconds>")?;
-                options.hide_after = Some(Duration::from_secs_f64(seconds));
+                let seconds = args.next().and_then(|s| s.parse().ok());
+                let after = seconds.and_then(|s| Duration::try_from_secs_f64(s).ok());
+                options.hide_after = Some(after.ok_or("--hide-after <seconds>")?);
             }
             "--play" => options.play = Some(args.next().ok_or("--play <file or URL>")?),
             "--from-setup" => options.from_setup = true,
@@ -121,13 +124,13 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Says why Drift ends. Its terminal may be gone by then, which `eprintln!` would panic about.
+/// Says what went wrong. The terminal may be gone by then, which `eprintln!` would panic about.
 fn complain(why: &str) {
     let _ = writeln!(std::io::stderr(), "drift: {why}");
 }
 
 fn main() {
-    let options = options(std::env::args().skip(1)).unwrap_or_else(|e| {
+    let options = options(std::env::args_os().skip(1)).unwrap_or_else(|e| {
         complain(&e);
         std::process::exit(2);
     });
@@ -371,7 +374,7 @@ mod tests {
     use super::*;
 
     fn read(args: &str) -> Result<Options, String> {
-        options(args.split_whitespace().map(str::to_owned))
+        options(args.split_whitespace().map(OsString::from))
     }
 
     #[cfg(unix)]
@@ -387,6 +390,24 @@ mod tests {
         for args in ["--tui --hide-after 5", "--hide-after 5 --tui"] {
             assert_eq!(read(args).err().as_deref(), Some("--hide-after is the window's"));
         }
+    }
+
+    #[test]
+    fn only_a_time_that_can_be_waited_hides_the_window() {
+        assert_eq!(read("--hide-after 1.5").expect("options").hide_after, Some(Duration::from_millis(1500)));
+        for seconds in ["", "soon", "-1", "nan", "1e30"] {
+            let said = read(&format!("--hide-after {seconds}")).err();
+            assert_eq!(said.as_deref(), Some("--hide-after <seconds>"), "{seconds:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_no_utf_8_is_complained_about() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = OsString::from_vec(b"/nowhere/\xff.jpg".to_vec());
+        let said = options(["--demo".into(), name].into_iter()).err().expect("an error");
+        assert!(said.starts_with("/nowhere/\u{fffd}.jpg: "), "{said}");
     }
 
     #[cfg(not(unix))]
@@ -469,7 +490,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_terminal_refuses_what_it_can_t_play() {
-        let refused = |args: &[&str]| refused(&options(args.iter().map(|&arg| arg.to_owned())).expect("options"));
+        let refused = |args: &[&str]| refused(&options(args.iter().map(OsString::from)).expect("options"));
         for args in [&["--tui", "abba"][..], &["--tui", ""], &["https://example.com/?list=PL1", "--tui", "--demo"]] {
             assert!(refused(args), "{args:?}");
         }

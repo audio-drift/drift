@@ -257,7 +257,7 @@ pub fn start(engine: CommandSender, others: &Others, raise: Option<Raise>, quit:
         Err(e) => {
             // Without a window the screen Drift draws is where this would be printed.
             if windowed {
-                eprintln!("drift: couldn't register on the session bus: {e}");
+                crate::complain(&format!("couldn't register on the session bus: {e}"));
             }
             drift_radio::log::note("mpris", &format!("couldn't register on the session bus: {e}"));
             return;

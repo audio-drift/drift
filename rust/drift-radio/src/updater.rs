@@ -418,9 +418,12 @@ impl Updater {
             if !previous.is_empty() && Path::new(&previous) != path {
                 let _ = std::fs::remove_file(previous);
             }
-            s.set("update/version", release.version.as_str());
-            s.set("update/installer", path.to_string_lossy().as_ref());
-            s.set("update/sha256", release.sha256.as_str());
+            let record = vec![
+                ("update/version", release.version.as_str().into()),
+                ("update/installer", path.to_string_lossy().as_ref().into()),
+                ("update/sha256", release.sha256.as_str().into()),
+            ];
+            s.update(record, &[]);
         }
         crate::log::note("update", &format!("{} is ready to install", release.version));
         self.offer_release(&release, Some(path));
@@ -566,7 +569,12 @@ mod tests {
         // The next try gets it.
         assert!(updater.found(release("99.0.1"), true, |_, _| Ok(())));
         assert_eq!(updater.offer(), Offer { version: "99.0.1".into(), ready: true });
-        assert_eq!(updater.settings.lock().string("update/version"), "99.0.1");
+        {
+            let s = updater.settings.lock();
+            assert_eq!(s.string("update/version"), "99.0.1");
+            assert!(s.string("update/installer").ends_with(&format!("Drift-99.0.1-{INSTALLER}")));
+            assert_eq!(s.string("update/sha256"), "0".repeat(64));
+        }
         // Already waiting for the button.
         assert!(updater.found(release("99.0.1"), true, |_, _| panic!("downloaded again")));
         // A newer one that can't be had yet doesn't take that away.
