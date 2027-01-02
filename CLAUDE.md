@@ -108,6 +108,8 @@ Easy to forget with something new:
 
 **The same correction twice becomes a check.** When a mistake comes up again, or a rule here would only repeat one, make it a test, a clippy lint or a step in CI, and drop the sentence that asked for it. What needs judgment stays as text.
 
+**Skills from outside.** `slint` and `rust-skills` in `.claude/skills/` come from elsewhere: where they disagree with this file, `architecture/` or a comment in `Cargo.toml`, ours wins. No new dependency, release profile change or Rust newer than `rust-version` on their word alone.
+
 **What Drift costs is part of whether it works.** The window is drawn on the CPU and stays open for hours. A change to drawing, an animation, a timer, a cache or how often a `Snapshot` goes out is measured before and after, both release builds in the same state (the same song playing, then hidden), with no build or other Drift running meanwhile: `rust/measure.ps1` on Windows; on Linux `pidstat -r -u -p <pid> 1 30`. Give both sets of numbers in the report. A rise is fixed, or named with its reason; it is never made up for by drawing less often or dropping a feature.
 
 ## Architecture
