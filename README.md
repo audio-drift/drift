@@ -121,7 +121,7 @@ reads the playlist, so the whole thing stays around 200 MB.
 | W | This track's lyrics, or back to Up next |
 | ← → | Seek 10 seconds |
 | ↑ ↓ | Volume |
-| L | Level the loudness of tracks, on by default |
+| L | Level the loudness of tracks, off by default |
 | Enter | Search, or play the picked song |
 | J K | Next or previous row, in the Terminal layout and in the terminal |
 | Tab | What else to do with the song, in the Palette layout |

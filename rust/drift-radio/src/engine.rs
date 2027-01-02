@@ -853,7 +853,7 @@ impl<I: Io> Backend<I> {
             (
                 s.string("playlistUrl"),
                 s.int("volume", 80).clamp(0, 100),
-                s.bool("normalize", true),
+                s.bool("normalize", false),
                 s.bool("repeat", false),
                 s.strings("disliked"),
                 s.string("cookies"),
