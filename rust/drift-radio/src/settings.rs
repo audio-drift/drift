@@ -342,7 +342,8 @@ fn unescape_key(key: &str) -> String {
         match bytes[i] {
             b'\\' => out.push(b'/'),
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&key[i + 1..i + 3], 16) {
+                // No such slice if it would end inside a letter.
+                if let Some(Ok(byte)) = key.get(i + 1..i + 3).map(|hex| u8::from_str_radix(hex, 16)) {
                     out.push(byte);
                     i += 2;
                 } else {
@@ -426,6 +427,13 @@ mod tests {
         assert_eq!(values["playlistUrl"], "https://music.youtube.com/playlist?list=PLx");
         assert_eq!(values["disliked"], serde_json::json!(["aaaaaaaaaaa", "bbbbbbbbbbb"]));
         assert_eq!(values["last/position"], 42);
+    }
+
+    #[test]
+    fn a_percent_before_a_letter_of_two_bytes_is_kept() {
+        let raw = parse_ini("[General]\n%aé=1\nvolume=65\n");
+        assert_eq!(raw["%aé"], ["1"]);
+        assert_eq!(raw["volume"], ["65"]);
     }
 
     #[test]
