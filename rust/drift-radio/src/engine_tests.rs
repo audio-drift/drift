@@ -1897,10 +1897,16 @@ fn volume_and_leveling_are_saved() {
     assert_eq!(backend.view().volume, 80);
     backend.command(Command::ChangeVolume(30));
     assert_eq!(backend.view().volume, 100);
+    // Leveling is off until it is asked for.
+    assert!(!backend.view().normalize);
+    assert!(backend.io().commands.contains(&json!(["set_property", "af", ""])));
+    backend.command(Command::SetNormalize(true));
+    assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "af", NORMALIZE])));
+    let later = backend_view(&settings);
+    assert_eq!((later.volume, later.normalize), (100, true));
     backend.command(Command::SetNormalize(false));
     assert_eq!(backend.io().commands.last(), Some(&json!(["set_property", "af", ""])));
-    let later = backend_view(&settings);
-    assert_eq!((later.volume, later.normalize), (100, false));
+    assert!(!backend_view(&settings).normalize);
 }
 
 #[test]
@@ -2772,6 +2778,7 @@ fn shows_the_format_of_the_stream_playing() {
 fn a_restarted_mpv_is_set_up_again() {
     let settings = settings();
     settings.lock().set("volume", 30);
+    settings.lock().set("normalize", true);
     settings.lock().set("repeat", true);
     settings.lock().set("cookies", "firefox");
     let mut backend = fresh(&settings);

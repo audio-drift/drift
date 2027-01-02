@@ -3121,7 +3121,7 @@ mod tests {
         window.window().set_size(PhysicalSize::new(600, 1200));
         assert_eq!(screen.click_on("Settings"), "themes");
         assert!(window.get_settings());
-        assert_eq!(screen.click_on("Level the loudness of tracks"), "normalize false");
+        assert_eq!(screen.click_on("Level the loudness of tracks"), "normalize true");
         assert_eq!(screen.click_on("Show the track in Discord"), "discord false");
         assert_eq!(screen.click_on("Sign in"), "browser");
         screen.hear(&Snapshot { cookies: "Firefox".to_owned(), changed: changed::COOKIES, ..Snapshot::default() });
@@ -5062,7 +5062,7 @@ mod tests {
         window.on_seek(tells(&screen.heard, "seek"));
         window.on_change_volume(tells(&screen.heard, "change-volume"));
         window.set_volume(70);
-        let done = ["pause", "volume 0", "normalize false", "repeat true", "discord false", "browser", "report"];
+        let done = ["pause", "volume 0", "normalize true", "repeat true", "discord false", "browser", "report"];
         act_once_a_press(&screen, done);
 
         // In the search field they are typed, as often as they repeat.
